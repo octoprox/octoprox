@@ -1149,7 +1149,8 @@ class TestAnswers:
         tokens = authenticated_client.get("/api/v1/users/me/tokens", headers=ghost)
         identities = authenticated_client.get("/api/v1/users/me/identities", headers=ghost)
 
-        assert (tokens.status_code, tokens.json()) == (200, {"tokens": []})
+        mcp = {"enabled": True, "url": None, "app_sign_in": False}
+        assert (tokens.status_code, tokens.json()) == (200, {"tokens": [], "mcp": mcp})
         assert (identities.status_code, identities.json()) == (200, {"identities": []})
 
     def test_a_new_user_has_no_sign_ins_and_no_tokens(self, authenticated_client: TestClient) -> None:

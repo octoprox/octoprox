@@ -1,0 +1,38 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "com.octoprox/octoprox",
+  "title": "Octoprox",
+  "description": "Ask your self-hosted Octoprox what needs attention, why requests fail and what each pool costs.",
+  "version": "6.9.8",
+  "websiteUrl": "https://www.octoprox.com/mcp",
+  "repository": {
+    "url": "https://github.com/octoprox/octoprox",
+    "source": "github",
+    "id": "1154913995"
+  },
+  "icons": [
+    {
+      "src": "https://www.octoprox.com/assets/favicon/favicon.svg",
+      "mimeType": "image/svg+xml",
+      "sizes": ["any"]
+    },
+    {
+      "src": "https://www.octoprox.com/assets/favicon/web-app-manifest-512x512.png",
+      "mimeType": "image/png",
+      "sizes": ["512x512"]
+    }
+  ],
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://{host}/mcp",
+      "variables": {
+        "host": {
+          "description": "The host name you open your Octoprox web UI at",
+          "isRequired": true,
+          "placeholder": "proxy.example.com"
+        }
+      }
+    }
+  ]
+}

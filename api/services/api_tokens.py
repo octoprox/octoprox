@@ -65,12 +65,13 @@ class ApiTokenService:
                 expires_at=utc_now() + timedelta(days=data.expires_in_days)
                 if data.expires_in_days
                 else None,
+                mcp_only=data.mcp_only,
             )
             await ApiTokenRepository(session).create(token)
             await actor.token_issued(session, token)
             await session.commit()
         logger.info(
-            "API token created", user_id=user_id, token_id=token.id, name=token.name, by=actor.name
+            "API token created", user_id=user_id, token_id=token.id, name=token.name, by=actor.name, mcp_only=token.mcp_only
         )
         return IssuedToken(token=token, secret=secret)
 

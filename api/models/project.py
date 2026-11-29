@@ -219,6 +219,12 @@ class Project(Audited):
     def audit_project(self) -> str | None:
         return self.id
 
+    def match_rank(self, ref: str) -> int:
+        """How well ``ref`` names this project: 2 for its id or exact name, 1 for its name in any case, 0 for neither."""
+        if ref in (self.id, self.name):
+            return 2
+        return 1 if ref.strip().casefold() == self.name.casefold() else 0
+
     @property
     def location_rules(self) -> LocationRules:
         return LocationRules(self.location_contradicted, self.location_unknown)
@@ -636,8 +642,9 @@ class ProjectLoadResponse(BaseModel):
     projects: list[ProjectLoadEntry]
 
     @classmethod
-    def of(cls, range: str, bucket_seconds: int, loads: list["ProjectLoad"]) -> "ProjectLoadResponse":
-        """Every project's load over ``range`` in buckets of ``bucket_seconds``, in the order given."""
+    def of(cls, range: str, loads: list["ProjectLoad"]) -> "ProjectLoadResponse":
+        """Every project's load over ``range`` in its buckets (``LOAD_RANGES``), in the order given."""
+        _span, bucket_seconds = LOAD_RANGES[range]
         return cls(range=range, bucket_seconds=bucket_seconds, projects=[ProjectLoadEntry.of(load) for load in loads])
 
 

@@ -92,6 +92,8 @@ class AuditAction(StrEnum):
     # A line of the project's Needs attention card muted or unmuted.
     MUTED = "muted"
     UNMUTED = "unmuted"
+    # A proxy let out of its rate limit's quarantine by hand.
+    UNQUARANTINED = "unquarantined"
 
 
 class Audited(BaseModel):

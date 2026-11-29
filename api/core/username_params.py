@@ -184,15 +184,18 @@ def parse_username_params(raw_username: str) -> UsernameParams:
     return UsernameParams(username, values["sessid"], location or None, error, proxy_id, tag)
 
 
-def format_username_params(username: str, sessid: str | None, location: LocationTarget | None) -> str:
+def format_username_params(
+    username: str, sessid: str | None, location: LocationTarget | None, tag: str | None = None
+) -> str:
     """The proxy username for ``username`` with these routing parameters, the inverse of the parser.
 
     Normalised values in the spelling the docs use: lower-case country and
-    state codes, the city slug, then the session.
+    state codes, the city slug, then the session, then the tag.
 
     Examples:
         ('myuser', None, None) -> 'myuser'
         ('myuser', 'job-1', LocationTarget('US', 'NY', 'new_york')) -> 'myuser-cc-us-st-ny-city-new_york-sessid-job-1'
+        ('myuser', None, None, 'job42') -> 'myuser-tag-job42'
     """
     parts = [username]
     if location is not None:
@@ -204,6 +207,8 @@ def format_username_params(username: str, sessid: str | None, location: Location
             parts.append(f"{CITY_SEPARATOR}{location.city}")
     if sessid:
         parts.append(f"{SESSID_SEPARATOR}{sessid}")
+    if tag:
+        parts.append(f"{TAG_SEPARATOR}{tag}")
     return "".join(parts)
 
 

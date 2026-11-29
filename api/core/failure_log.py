@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import re
 import socket
 from collections import Counter
 from collections.abc import Callable, Sequence
@@ -25,6 +24,7 @@ import structlog
 from python_socks import ProxyConnectionError, ProxyError
 
 from api.core import utc_now
+from api.core.logging import scrubbed
 from api.core.publishers import BatchPublisher
 from api.core.stats import FailureCountKey, FailureExample, FailureKind
 from api.core.workers import WorkerName
@@ -43,9 +43,6 @@ logger = structlog.get_logger()
 FAILURE_LOG_INTERVAL_SECONDS = 5.0
 # Long exception texts (a vendor's HTML error page) are cut here.
 MAX_MESSAGE_CHARS = 500
-# The query of any URL an error text quotes (rnet names the full request URL):
-# it is where tokens travel, so it never reaches the log.
-_URL_QUERY = re.compile(r"(https?://[^\s\"'?#]*)\?[^\s\"']*")
 # python-socks' texts for a SOCKS5 upstream refusing the credentials, which
 # carry no reply code: the SOCKS counterpart of an HTTP 407.
 _SOCKS_AUTH_REFUSALS = ("authentication failure", "no acceptable authentication methods")
@@ -148,9 +145,9 @@ def build_failure(
     if proxy is not None:
         message = _scrub(message, proxy)
         upstream_message = _scrub(upstream_message, proxy) if upstream_message else upstream_message
-    message = _URL_QUERY.sub(r"\1", message)
+    message = scrubbed(message)
     if upstream_message:
-        upstream_message = _URL_QUERY.sub(r"\1", upstream_message)[:MAX_MESSAGE_CHARS]
+        upstream_message = scrubbed(upstream_message)[:MAX_MESSAGE_CHARS]
     return RequestFailure(
         project_id=project_id,
         kind=kind,

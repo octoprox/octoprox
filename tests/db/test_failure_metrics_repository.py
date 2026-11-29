@@ -191,6 +191,47 @@ class TestFailureMetrics:
         assert await metrics_repo.project_window([], since) == {}
         assert await metrics_repo.connector_requests_since([], since) == {}
 
+    async def test_counts_and_totals_between_two_times(
+        self,
+        metrics_repo: MetricsRepository,
+        project_repo: ProjectRepository,
+        credential_repo: CredentialRepository,
+        connector_repo: ConnectorRepository,
+        db_session: AsyncSession,
+    ) -> None:
+        """What a diagnosis compares: the window from ``since`` up to, not including, ``until``, rows of any
+        granularity, the project's own."""
+        project, connector = await _project_with_connector(project_repo, credential_repo, connector_repo, db_session)
+        other, _ = await _project_with_connector(project_repo, credential_repo, connector_repo, db_session, suffix="-2")
+        until = utc_now().replace(microsecond=0)
+        since = until - timedelta(hours=1)
+        await _insert(db_session, project.id, connector.id, "upstream_timeout", since, count=3)
+        await _insert(db_session, project.id, None, "no_proxy_available", until - timedelta(minutes=1), count=5)
+        await _insert(db_session, project.id, connector.id, "upstream_timeout", since + timedelta(minutes=1), count=4,
+                      granularity=3600)
+        await _insert(db_session, project.id, connector.id, "upstream_rejected", until, count=100)
+        await _insert(db_session, project.id, connector.id, "upstream_rejected", since - timedelta(seconds=1), count=100)
+        await _insert(db_session, other.id, None, "no_proxy_available", since, count=100)
+        for at, requests, successes, latency in ((since, 10, 8, 100.0), (until - timedelta(minutes=1), 20, 12, 50.0)):
+            db_session.add(ProjectMetricsModel(
+                project_id=project.id, timestamp=at, request_count=requests, success_count=successes,
+                failure_count=requests - successes, avg_latency_ms=latency, bytes_sent=1, bytes_received=2,
+                granularity=60,
+            ))
+        db_session.add(ProjectMetricsModel(project_id=project.id, timestamp=until, request_count=999, granularity=60))
+        await db_session.commit()
+
+        counts = await metrics_repo.get_failure_counts_between(project.id, since, until)
+        totals = await metrics_repo.get_project_totals_between(project.id, since, until)
+
+        assert list(counts.items()) == [("upstream_timeout", 7), ("no_proxy_available", 5)]
+        assert (totals.request_count, totals.success_count, totals.failure_count) == (30, 20, 10)
+        assert (totals.latency_sum_ms, totals.bytes_sent, totals.bytes_received) == (1400.0, 2, 4)
+        assert await metrics_repo.get_failure_counts_between(project.id, until, until + timedelta(hours=1)) == {
+            "upstream_rejected": 100
+        }
+        assert (await metrics_repo.get_project_totals_between(other.id, since, until)).request_count == 0
+
     async def test_compaction_keeps_the_sums(
         self,
         metrics_repo: MetricsRepository,

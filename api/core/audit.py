@@ -171,6 +171,18 @@ class Actor:
         )
         await self._log.record(session, [entry])
 
+    async def acted_on(
+        self,
+        session: AsyncSession,
+        action: str,
+        entities: Sequence[Audited],
+        *,
+        project_id: str | None = None,
+        details: Mapping[str, Any] | None = None,
+    ) -> None:
+        """Record ``action`` on each of ``entities`` with no field changed, such as a quarantine lifted: one statement."""
+        await self._log.record(session, [self._entry(action, entity, {}, project_id, details) for entity in entities])
+
     async def token_issued(self, session: AsyncSession, token: ApiToken) -> None:
         """Tell the log of a personal access token this actor created, in the transaction that stores it."""
         await self._log.token_issued(session, self, token)

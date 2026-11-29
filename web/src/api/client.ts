@@ -73,6 +73,11 @@ export function isNotFound(error: unknown): boolean {
   return axios.isAxiosError(error) && error.response?.status === 404
 }
 
+/** Whether the server refused a call for good (403 or 404), so asking again gives the same answer. */
+export function isRefused(error: unknown): boolean {
+  return axios.isAxiosError(error) && (error.response?.status === 403 || error.response?.status === 404)
+}
+
 // Every response names the server's release, so an open UI notices a new one.
 api.interceptors.response.use(
   (response) => {
@@ -3661,20 +3666,43 @@ export interface AuthIdentity {
   last_login_at: string | null
 }
 
+/** The app an app connection is for; `host` vouches for its name, null for an app that registered itself. */
+export interface ConnectedApp {
+  name: string
+  host: string | null
+}
+
 export interface ApiTokenSummary {
   id: string
   name: string
   token_prefix: string
   created_by: string | null
+  /** An app connection's: it stays connected until then, and each use moves it on. */
   expires_at: string | null
   last_used_at: string | null
   created_at: string
   expired: boolean
+  /** Works only for AI assistants (at /mcp); the API refuses it. */
+  mcp_only: boolean
+  connected_app: ConnectedApp | null
 }
 
 export interface ApiTokenCreate {
   name: string
   expires_in_days: number | null
+  mcp_only: boolean
+}
+
+/** How AI assistants reach this install; `url` is null when no public URL is set, so the browser's address stands in. */
+export interface McpAccess {
+  enabled: boolean
+  url: string | null
+  app_sign_in: boolean
+}
+
+export interface ApiTokenList {
+  tokens: ApiTokenSummary[]
+  mcp: McpAccess
 }
 
 /** The one response that carries the secret. */
@@ -3706,8 +3734,8 @@ export const updateAuthProvider = async (kind: AuthProviderKind, doc: AuthProvid
 const tokensBase = (userId?: string) => (userId ? `/users/${userId}/tokens` : '/users/me/tokens')
 const identitiesBase = (userId?: string) => (userId ? `/users/${userId}/identities` : '/users/me/identities')
 
-export const fetchApiTokens = async (userId?: string): Promise<ApiTokenSummary[]> =>
-  (await api.get(tokensBase(userId))).data.tokens
+export const fetchApiTokens = async (userId?: string): Promise<ApiTokenList> =>
+  (await api.get(tokensBase(userId))).data
 export const createApiToken = async (data: ApiTokenCreate, userId?: string): Promise<ApiTokenCreated> =>
   (await api.post(tokensBase(userId), data)).data
 export const deleteApiToken = async (tokenId: string, userId?: string): Promise<void> => {
@@ -3719,6 +3747,36 @@ export const fetchAuthIdentities = async (userId?: string): Promise<AuthIdentity
 export const deleteAuthIdentity = async (identityId: string, userId?: string): Promise<void> => {
   await api.delete(`${identitiesBase(userId)}/${identityId}`)
 }
+
+// App sign-in (docs/mcp.md): the consent page reads a waiting sign-in and sends the person's answer. The browser
+// that started the sign-in holds a cookie for these calls, sent with them by itself.
+
+/** A tool the app could call as the person; `changes` marks the ones that change something. */
+export interface OAuthTool {
+  name: string
+  title: string
+  changes: boolean
+}
+
+/** A waiting app sign-in as the consent page shows it. */
+export interface OAuthRequest {
+  app: string
+  /** The host that vouches for the app's name; null for an app that registered itself. */
+  host: string | null
+  /** Scheme and host the browser goes back to after the answer. */
+  redirect_to: string
+  username: string
+  role: UserRole
+  tools: OAuthTool[]
+  /** Days the connection lasts after its last use. */
+  connected_days: number
+}
+
+export const fetchOAuthRequest = async (requestId: string): Promise<OAuthRequest> =>
+  (await api.get(`/oauth/requests/${encodeURIComponent(requestId)}`)).data
+/** The answer, once: the address to send the browser to, back to the app. */
+export const decideOAuthRequest = async (requestId: string, approve: boolean): Promise<string> =>
+  (await api.post(`/oauth/requests/${encodeURIComponent(requestId)}/decision`, { approve })).data.redirect_url
 
 // ---------------------------------------------------------------------------
 // Audit log (docs/audit-log.md): each entity's History and the retention, the
@@ -3757,7 +3815,8 @@ export interface AuditEntry {
   changes: Record<string, [AuditValue, AuditValue]>
   /**
    * What else the action carries: `via` (upload, invite), `hosts_added`, `auth_token` and `auth_token_id` for the
-   * personal access token the actor used, and on Enterprise `method`, `client_ip`, `user_agent`, `reason`.
+   * personal access token the actor used, `channel` 'mcp' when that token was an AI assistant's, and on Enterprise
+   * `method`, `client_ip`, `user_agent`, `reason`.
    */
   details: Record<string, AuditValue>
 }

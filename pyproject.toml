@@ -40,6 +40,8 @@ dependencies = [
     "dpkt==1.9.8",
     "jmespath==1.1.0",
     "maxminddb==3.2.0",
+    "mcp==2.3.0",
+    "httpx2==2.16.2",
     # Unpinned on purpose: each release ships the newest Public Suffix List, almost daily, so every build takes it.
     "publicsuffixlist",
 ]
@@ -52,7 +54,6 @@ dev = [
     "ruff==0.17.1",
     "mypy==2.4.0",
     "httpx==0.28.1",
-    "httpx2==2.14.0",
     "testcontainers[postgres,redis]==4.15.0",
     "types-jmespath==1.1.0.20260724",
     "mmdb_writer==0.2.7",

@@ -286,6 +286,16 @@ class TestTheActor:
         assert (entry.action, entry.entity_type, entry.entity_id, entry.entity_name) == ("imported", "backup", "1", "Backup")
         assert (entry.changes, entry.details, entry.actor) == ({}, {"n": 1}, "ivan")
 
+    async def test_an_action_on_many_entities_is_one_record_of_an_entry_each(self, log: Recorder, actor: Actor) -> None:
+        gadgets = [Gadget(id=f"g{n}", name=f"gadget {n}") for n in range(3)]
+
+        await actor.acted_on(SESSION, AuditAction.UNQUARANTINED, gadgets, project_id="p2")
+
+        assert len(log.calls) == 1
+        assert [(e.action, e.entity_id, e.entity_name, e.project_id, e.changes, e.actor) for e in log.entries] == [
+            ("unquarantined", f"g{n}", f"gadget {n}", "p2", {}, "ivan") for n in range(3)
+        ]
+
     async def test_the_actors_details_go_on_every_entry_with_the_calls(self, log: Recorder) -> None:
         actor = log.actor("u1", "ivan", None, details={"auth_token": "ci", "auth_token_id": "t1"})
 
@@ -319,3 +329,14 @@ class TestActorOf:
         actor = actor_of(self._request(Recorder(), None), user)
 
         assert (actor.request_id, actor.details) == (None, {"auth_token": "ci", "auth_token_id": "t1"})
+
+    def test_a_token_made_for_ai_assistants_names_the_mcp_channel(self) -> None:
+        user = CurrentUser(
+            id="u1", username="ivan", role=UserRole.EDITOR, auth_method="token", token_id="t1", token_name="claude",
+            mcp_only=True,
+        )
+
+        actor = user.actor(Recorder(), "req-9")
+
+        assert (actor.id, actor.name, actor.request_id) == ("u1", "ivan", "req-9")
+        assert actor.details == {"auth_token": "claude", "auth_token_id": "t1", "channel": "mcp"}

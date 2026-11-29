@@ -2,10 +2,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { useState, useEffect, useMemo } from 'react'
-import { BrowserRouter, Routes, Route, Navigate, useParams } from 'react-router'
+import { BrowserRouter, Routes, Route, Navigate, useMatch, useParams } from 'react-router'
 import SetPassword from './components/SetPassword'
 import SsoComplete from './components/SsoComplete'
 import Login from './components/Login'
+import OAuthConsent, { ConsentGate } from './components/OAuthConsent'
 import ProjectSelection from './components/ProjectSelection'
 import RequireAdmin from './components/RequireAdmin'
 import { ReloadOnNewVersion } from './components/NewVersion'
@@ -65,6 +66,7 @@ function AuthenticatedApp() {
   const [isLoading, setIsLoading] = useState(true)
   const [loginError, setLoginError] = useState<string | null>(null)
   const { applyServerTheme } = useTheme()
+  const onConsentPage = useMatch('/oauth/consent') !== null
 
   const refreshAuth = async () => {
     try {
@@ -135,7 +137,9 @@ function AuthenticatedApp() {
   }
 
   if (!authStatus?.authenticated) {
-    return <Login onLogin={handleLogin} error={loginError} />
+    const signIn = <Login onLogin={handleLogin} error={loginError} />
+    // An app's sign-in that could not start shows its reason before anyone signs in.
+    return onConsentPage ? <ConsentGate signedIn={signIn} /> : signIn
   }
 
   return (
@@ -147,6 +151,9 @@ function AuthenticatedApp() {
           <Routes>
             {/* Project selection page */}
             <Route path="/" element={<ProjectSelection />} />
+
+            {/* An AI app's sign-in waiting for the person's answer: no app shell around it */}
+            <Route path="/oauth/consent" element={<OAuthConsent onLogout={handleLogout} />} />
 
             {/* Your own account: no project in scope */}
             <Route path="/account" element={<AppShell area="account" onLogout={handleLogout} />}>

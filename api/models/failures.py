@@ -5,11 +5,13 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, NamedTuple
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel, Field
 
@@ -117,6 +119,23 @@ class FailureRecord(BaseModel):
             last_at=_iso(row.last_ms),
         )
 
+    def matches(self, connector_id: str | None, host: str | None, place: str | None) -> bool:
+        """Whether the example is of the connector, went to the host and asked for the place, each None matching any.
+
+        The host is compared in any case and without its port; a place matches itself and the places within it (US
+        matches US/NY).
+        """
+        if connector_id is not None and self.connector_id != connector_id:
+            return False
+        if host is not None:
+            wanted = _host_of(host)
+            if wanted is None or self.target is None or _host_of(self.target) != wanted:
+                return False
+        if place is None:
+            return True
+        asked, location = place.strip().casefold(), (self.location or "").casefold()
+        return location == asked or location.startswith(f"{asked}/")
+
 
 class FailureLogResponse(BaseModel):
     """A page of a project's examples, the ones seen last first."""
@@ -172,6 +191,15 @@ class FailureSeries(BaseModel):
     points: list[FailureSeriesPoint]
 
 
+class FailureCounts(BaseModel):
+    """A project's counted failures from ``since`` up to ``until``, by kind, from the flushed history."""
+
+    since: datetime
+    until: datetime
+    total: int
+    kinds: dict[str, int] = Field(description="Failures by kind, most first")
+
+
 class FailureSummaryResponse(BaseModel):
     """Every failure of the window, counted: by kind, vendor status and connector, and over time by kind."""
 
@@ -185,6 +213,25 @@ class FailureSummaryResponse(BaseModel):
         description="One per kind seen, most first, each with every bucket of the window"
     )
     enabled: bool
+
+
+def _host_of(target: str) -> str | None:
+    """The host of ``host:port``, ``[IPv6]:port``, a bare host or IP, or a URL, in lower case and an IP in its short
+    form; None when there is none."""
+    text = target.strip()
+    try:
+        host = text if _is_ip(text) else urlsplit(text if "://" in text else f"//{text}").hostname
+    except ValueError:
+        return None
+    return str(ipaddress.ip_address(host)) if host and _is_ip(host) else host
+
+
+def _is_ip(text: str) -> bool:
+    try:
+        ipaddress.ip_address(text)
+    except ValueError:
+        return False
+    return True
 
 
 def _iso(epoch_ms: int) -> str:

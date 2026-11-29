@@ -35,6 +35,7 @@ Backend (Python):
 - Pydantic (MIT License) - https://github.com/pydantic/pydantic
 - Pydantic Settings (MIT License) - https://github.com/pydantic/pydantic-settings
 - httpx (BSD License) - https://github.com/encode/httpx
+- httpx2 (BSD License) - https://github.com/pydantic/httpx2
 - httpx-socks (Apache 2.0 License) - https://github.com/romis2012/httpx-socks
 - python-socks (Apache 2.0 License) - https://github.com/romis2012/python-socks
 - SQLAlchemy (MIT License) - https://github.com/sqlalchemy/sqlalchemy
@@ -58,6 +59,7 @@ Backend (Python):
 - azure-mgmt-network (MIT License) - https://github.com/Azure/azure-sdk-for-python
 - azure-identity (MIT License) - https://github.com/Azure/azure-sdk-for-python
 - dpkt (BSD License) - https://github.com/kbandla/dpkt
+- MCP Python SDK (MIT License) - https://github.com/modelcontextprotocol/python-sdk
 
 Frontend (TypeScript/JavaScript):
 - React (MIT License) - https://github.com/facebook/react

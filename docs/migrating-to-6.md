@@ -7,21 +7,24 @@ description: "Upgrade a 5.x install to Octoprox 6.0 with a short downtime: befor
 
 # Migrating to 6.0
 
-<p class="subtitle">6.0 splits Octoprox into roles that share Postgres and Redis and never talk to each other. A single instance stays one process; a cluster runs gateways, workers, the api and a controller pair, each scaled on its own. The upgrade from 5.x is a short downtime: stop 5.x, start 6.0. The two never serve at once, and the way back is 5.0.11 on the same database, once one SQL statement has set its schema version back.</p>
+<p class="subtitle">6.0 splits Octoprox into roles that share Postgres and Redis and never talk to each other. A single instance stays one process; a cluster runs gateways, workers, the api and a controller pair, each scaled on its own. The upgrade from 5.x is a short downtime: stop 5.x, start 6.0. The two never serve at once, and the way back is the backup you take before the upgrade.</p>
 
-## Why the way back is short
+> **5.x upgrades straight to the current release with this guide.**
 
-- **Separate Redis keys.** Every key 6.0 writes starts with `o6:`, and 5.x's have no prefix: 6.0 never reads a key 5.x left, and 5.0.11 never reads one of 6.0's.
-- **A migration that only adds.** Migration `048` adds the proxies' `status` and `status_changed_at` columns and the `metric_totals` and `metric_flushes` tables, and drops nothing: the `version` columns 5.x writes stay. 6.0 records it in `alembic_version`, as 5.x records its migrations, and 5.x does not start on a revision it does not know; since 048 only adds, setting the version back to 047 with one statement is all 5.0.11 needs (see [The way back](#the-way-back)). 048 runs online: each statement is a transaction of its own, waits at most half a second for a lock, and tries again after a pause when it has to wait (logged as `Migration statement waiting for a lock; retrying`), so 5.x processes still stopping at the switch can go on working on the database.
+## Postgres and Redis at the switch
+
+- **Separate Redis keys.** Every key 6.0 writes starts with `o6:`, and 5.x's have no prefix: 6.0 never reads a key 5.x left, and 5.x never reads one of 6.0's.
+- **A migration that runs online.** Migration `048` adds the proxies' `status` and `status_changed_at` columns and the `metric_totals` and `metric_flushes` tables. It runs online: each statement is a transaction of its own, waits at most half a second for a lock, and tries again after a pause when it has to wait (logged as `Migration statement waiting for a lock; retrying`), so 5.x processes still stopping at the switch can go on working on the database.
+- **No way back on the same database.** 6.0 records its revision in `alembic_version`, as 5.x records its migrations, and 5.x does not start on a revision it does not know. The releases since 6.0 have also dropped columns and a table 5.x writes, so setting the version back by hand does not bring 5.x back: the way back is the backup (see [The way back](#the-way-back)).
 
 ## Before you start
 
-1. **Take a backup**, from **Administration → Backup & Migration** (tick *Include history* to keep the metrics, unless the install keeps a long observation log: 5.x builds the export whole in memory, every IP observation included), or a snapshot of the database, and keep it outside the install. The way back is one SQL statement and a redeploy (see [The way back](#the-way-back)), so the backup is the last resort.
+1. **Take a backup**, from **Administration → Backup & Migration** (tick *Include history* to keep the metrics, unless the install keeps a long observation log: 5.x builds the export whole in memory, every IP observation included), or a snapshot of the database, and keep it outside the install. It is the way back to 5.x (see [The way back](#the-way-back)), and what changes after it is lost on that way, so take it just before the switch.
 2. **Choose an internal secret**: a long random string, different from `OCTOPROX_JWT_SECRET`. It goes on every 6.0 api, gateway and controller, the same value on each (on a single instance, its one service).
 3. **Check Redis**, unless it is the `redis:7-alpine` the shipped compose files run: 6.0 needs Redis 7.2 or later (`redis-cli INFO server` shows it as `redis_version`), and opens every connection with `HELLO 3`, so a proxy between Octoprox and Redis must pass `HELLO` through.
 4. **Fetch the 6.0 image ahead**, so its download is not part of the downtime: with Docker Compose, pull it while 5.x serves (below); on Kubernetes, pull it on the nodes the 6.0 pods will run on.
 5. **For a cluster**, decide where each role runs and how many of each (see [Deployment & Scaling]({{ site.baseurl }}/deployment) or [Running on Kubernetes]({{ site.baseurl }}/kubernetes)). Gateways need `OCTOPROX_INTERNAL_API_URL`, the address they reach the api at; the api needs `OCTOPROX_PROXY_PUBLIC_URL` when clients reach the proxy at another host than the web UI.
-6. **Releases before 5.0.6.** 6.0 brings their database through 047, the schema of 5.0.6 and later, to 048, and the way back sets it to 047, on which the release you came from cannot start. So the way back is 5.0.11, whatever release you came from.
+6. **Releases before 5.0.6.** The upgrade brings their database through 047, the schema of 5.0.6 and later. An import refuses a backup of another `schema_version`, so their backup goes back to the release that made it, or another at the same schema, not to 5.0.11.
 7. **Plan the downtime.** The proxy is down from the stop of 5.x until 6.0 has migrated the database and published its first routing feed, and on Kubernetes until the balancer has the gateways: seconds, or minutes when 048 fills the totals from a long metrics history. On a Docker Compose cluster the proxy can take up to about 10 s more to answer after 6.0 is ready: the gateways refuse connections while they start, and nginx leaves out for 10 s a gateway that refused three (`max_fails=3 fail_timeout=10s`, as in 5.x). On a cluster with a small metrics history the switch took 25 to 28 s in all, from `down` to the first answered request.
 
 ## With Docker Compose
@@ -100,9 +103,9 @@ The 6.0 roles run as Deployments of their own, under new names (see [Running on 
    ```
 
 2. **The switch.** One release deletes the 5.x Deployment and creates the api, gateway, controller and worker Deployments under their new names. In the same release the proxy Service selects the gateways (and a tunnel Service the tunnel gateways), and the web UI's Ingress or Service the api. The first api, controller or worker pod to start runs 048; give their startup probes room for it (see [Probes]({{ site.baseurl }}/kubernetes#probes)), and a `helm upgrade --wait` a `--timeout` that covers it. The proxy is down until the gateways are ready (once they have the first routing feed) and the balancer has them.
-   - **Leave `--atomic` off** on every release until one on 6.0 has deployed, fix-forward releases included. Until then the last deployed release is 5.x's, and the automatic rollback would start 5.x on the migrated database, where 5.x does not start. If the release fails once 048 has run, run the [way back](#the-way-back)'s `UPDATE` first, then roll back.
+   - **Leave `--atomic` off** on every release until one on 6.0 has deployed, fix-forward releases included. Until then the last deployed release is 5.x's, and the automatic rollback would start 5.x on the migrated database, where 5.x does not start. If the release fails once 048 has run, fix it forward, or go back to 5.x with the backup (see [The way back](#the-way-back)).
 
-**After the [checks](#checks), delete 5.x's keys.** 6.0 never reads them, but until they go, [the way back](#the-way-back) finds them: 5.0.11 resumes with its proxy statuses and flushes the counts it left unflushed. A Redis that keeps no data loses them in a restart, which 6.0 repairs on its own; otherwise, on a Redis that holds nothing but Octoprox:
+**After the [checks](#checks), delete 5.x's keys.** 6.0 never reads them, but until they go, a 5.x restored by [the way back](#the-way-back) on the same Redis finds them: it resumes with the proxy statuses 5.x left there. A Redis that keeps no data loses them in a restart, which 6.0 repairs on its own; otherwise, on a Redis that holds nothing but Octoprox:
 
 ```bash
 redis-cli --scan --count 1000 | grep -v '^o6:' | tr '\n' '\0' | xargs -0 -r -n 500 redis-cli unlink
@@ -144,15 +147,11 @@ What 5.x kept in Redis starts afresh, since 6.0 does not read it:
 
 ## The way back
 
-Stop 6.0, set the schema version back to 047, then start 5.0.11 on the same database. 6.0 recorded 048 in `alembic_version`, and 5.0.11, which brings the schema to its head at every start, stops at its start while the version says 048 (`Can't locate revision identified by '048'`). Setting it back is safe, since 048 only adds:
+The way back to 5.x is the backup you took before the upgrade, imported on an empty database: 5.x does not start on the one the upgrade migrated (see [Postgres and Redis at the switch](#postgres-and-redis-at-the-switch)). What changed after the backup is lost, the counts and IP observations since included.
 
-```sql
-UPDATE alembic_version SET version_num = '047' WHERE version_num = '048';
-```
+Find the release in the backup file (its envelope is plain JSON around the encrypted part, so `head -n 6 octoprox-backup-<date>.opbak` shows its `app_version` and `schema_version` without the passphrase), start that release on an empty database with the image pinned to it, sign in with the admin it seeds and import the backup from **Administration → Backup & Migration**, with *Keep my current account* unticked to get every user back as it was. The import refuses a backup whose `schema_version` differs from the install's, so it takes that release or another at the same schema (a backup of 5.0.6 or later imports on 5.0.11), not 6.0. No 6.0 api, controller or worker may start on the empty database: one that starts migrates it, and 5.x then does not start on it. A database snapshot goes back the way your Postgres restores one, with 5.0.11 started on it.
 
-It changes only a version of 048, so it never labels an older schema 047: a 6.0 start that stopped before 048 left the version where it found it, and 5.0.11 brings that schema to 047 itself. No 6.0 api, controller or worker may start after the statement: one that starts runs 048 again.
-
-- **Docker Compose:** stop 6.0 with its file, put the 5.x files back, pin their image to `ghcr.io/octoprox/octoprox:5.0.11` (the cluster file names it in `x-octoprox-base`, a single instance in its `octoprox` service), start Postgres alone, set the version, and start the rest. For a cluster:
+- **Docker Compose:** stop 6.0 with its file, put the 5.x files back, pin their image to the backup's release (the cluster file names it in `x-octoprox-base`, a single instance in its `octoprox` service), remove the `postgres_data` volume, which holds the migrated database, so that Postgres starts empty, and start 5.x. Snapshot the volume first if you want to keep it. For a cluster:
 
   ```bash
   docker compose -f docker-compose.cluster.ghcr.yml down
@@ -160,32 +159,21 @@ It changes only a version of 048, so it never labels an older schema 047: a 6.0 
   mv docker-compose.cluster.ghcr.yml.5x docker-compose.cluster.ghcr.yml
   mv nginx/nginx.conf nginx/nginx.conf.new
   mv nginx/nginx.conf.5x nginx/nginx.conf
-  # Pin the image in docker-compose.cluster.ghcr.yml: ghcr.io/octoprox/octoprox:5.0.11
-  docker compose -f docker-compose.cluster.ghcr.yml up -d --wait postgres
-  docker compose -f docker-compose.cluster.ghcr.yml exec postgres psql -U octoprox octoprox -c "UPDATE alembic_version SET version_num = '047' WHERE version_num = '048';"
+  # Pin the image in docker-compose.cluster.ghcr.yml to the backup's release, such as ghcr.io/octoprox/octoprox:5.0.11
+  docker volume rm <project>_postgres_data
   docker compose -f docker-compose.cluster.ghcr.yml up -d
   ```
 
-  Use your database's user and name in `psql`. A single instance does the same with `docker-compose.ghcr.yml`, without the nginx config. The 6.0 files are back as `.new`, ready for another try. In a checkout, stop 6.0 (`make cluster-down`, or `docker compose down` for a single instance), check out `v5.0.11` with your edits, start its Postgres and set the version as above (with `docker-compose.cluster.yml`, or `docker-compose.yml` for a single instance), and start it (`make cluster-up`, or `docker compose up -d --build`).
-- **Kubernetes:** set the version with `psql` against the database, then redeploy your 5.x release with the image `ghcr.io/octoprox/octoprox:5.0.11`, by a `helm rollback` to the last revision before 6.0 when that one ran it. The rollback replaces the 6.0 pods; should 5.x's pods still stop at their start, a 6.0 pod started in between and ran 048 again: set the version again, and they start at their next restart.
+  `docker volume ls` shows the volume's name. A single instance does the same with `docker-compose.ghcr.yml`, without the nginx config. The 6.0 files are back as `.new`, ready for another try. In a checkout, stop 6.0 (`make cluster-down`, or `docker compose down` for a single instance), check out the backup's release (such as `v5.0.11`) with your edits, remove the volume as above, and start it (`make cluster-up`, or `docker compose up -d --build`).
+- **Kubernetes:** scale the 6.0 api, controller and worker Deployments to zero, give 5.x an empty database (drop the migrated one and create it again, after a snapshot if you want to keep it), then redeploy your 5.x release with the image of the backup's release, by a `helm rollback` to the last revision before 6.0 when that one ran it.
 
-5.x runs on the database as 6.0 left it, its version set back to 047: what 048 added is invisible to it. What 6.0 had not flushed is lost: the counts since its last metrics flush, up to a minute at the default `OCTOPROX_METRICS_FLUSH_INTERVAL`. 6.0's keys, in a Redis that keeps them, harm nothing; delete them if you will not try again soon:
+6.0's keys, in a Redis that keeps them, harm nothing; delete them if you will not try again soon:
 
 ```bash
 redis-cli --scan --count 1000 --pattern 'o6:*' | tr '\n' '\0' | xargs -0 -r -n 500 redis-cli unlink
 ```
 
-**Upgrading again.** First reset what the first attempt left, while 5.x runs and no 6.0 process does. The next 6.0 start runs 048 again, since the version says 047, but 048 keeps the totals and proxy statuses it finds: without the reset, `metric_totals` misses everything 5.x flushed in between, and a drain 5.x started in between is not carried over:
-
-```sql
-SET lock_timeout = '2s';
-DROP TABLE IF EXISTS metric_flushes, metric_totals;
-ALTER TABLE proxies DROP COLUMN IF EXISTS status, DROP COLUMN IF EXISTS status_changed_at;
-```
-
-Run it again if a statement gives up waiting for its lock. On Docker Compose, `docker compose -f <your file> exec postgres psql -U octoprox octoprox` opens a session, with your database's user and name.
-
-**The backup is the last resort**, when the data itself went wrong. Find the release in the backup file (its envelope is plain JSON around the encrypted part, so `head -n 6 octoprox-backup-<date>.opbak` shows its `app_version` and `schema_version` without the passphrase), start that release on an empty database with the image pinned to it, sign in with the admin it seeds and import the backup from **Administration → Backup & Migration**, with *Keep my current account* unticked to get every user back as it was. The import refuses a backup whose `schema_version` differs from the install's, so it takes that release or another at the same schema, not 6.0. A database snapshot goes back the way your Postgres restores one, with 5.0.11 started on it.
+**Upgrading again** follows this guide from the start, with a new backup: the restored database has 5.x's schema and nothing the first attempt added.
 
 ## What changes
 

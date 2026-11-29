@@ -181,6 +181,62 @@ class TestDefaultStrategy:
         assert _settings(default_strategy="Health_Based").default_strategy == "health_based"
 
 
+class TestMcp:
+    def test_on_at_sixty_requests_a_minute_unless_told_otherwise(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.delenv("OCTOPROX_MCP_ENABLED", raising=False)
+        monkeypatch.delenv("OCTOPROX_MCP_REQUESTS_PER_MINUTE", raising=False)
+        assert (_settings().mcp_enabled, _settings().mcp_requests_per_minute) == (True, 60)
+
+    def test_a_limit_of_nothing_is_refused(self) -> None:
+        with pytest.raises(ValidationError, match="mcp_requests_per_minute"):
+            _settings(mcp_requests_per_minute=0)
+
+    def test_the_cors_origins_and_the_public_url_s_may_call_it(self) -> None:
+        settings = _settings(cors_origins=["http://localhost:5173/", "HTTPS://Tools.Example"], public_url="https://proxy.example.com/")
+        assert settings.mcp_origins == {"http://localhost:5173", "https://tools.example", "https://proxy.example.com"}
+
+    def test_cors_open_to_any_origin_opens_it_too(self) -> None:
+        assert _settings(cors_origins=["*"], public_url="https://proxy.example.com").mcp_origins is None
+
+    @pytest.mark.parametrize(
+        ("public_url", "url"),
+        [("https://proxy.example.com/", "https://proxy.example.com/mcp"), ("http://10.0.0.5:8000", "http://10.0.0.5:8000/mcp"), ("", None)],
+    )
+    def test_assistants_connect_at_the_public_url(self, public_url: str, url: str | None) -> None:
+        assert _settings(public_url=public_url).mcp_url == url
+
+    @pytest.mark.parametrize(
+        ("public_url", "issuer"),
+        [("https://proxy.example.com/", "https://proxy.example.com"), ("http://localhost:8000", "http://localhost:8000"), ("", None)],
+    )
+    def test_apps_sign_in_with_the_public_url_as_issuer(self, public_url: str, issuer: str | None) -> None:
+        assert _settings(public_url=public_url).mcp_issuer == issuer
+
+    @pytest.mark.parametrize(
+        ("overrides", "on"),
+        [
+            ({"public_url": "https://proxy.example.com"}, True),
+            ({"public_url": "http://localhost:8000"}, True),
+            ({"public_url": "http://127.0.0.1:8000"}, True),
+            ({"public_url": "http://[::1]:8000"}, True),
+            # OAuth needs https away from the person's own machine.
+            ({"public_url": "http://proxy.example.com"}, False),
+            ({"public_url": "http://10.0.0.5:8000"}, False),
+            ({"public_url": ""}, False),
+            ({"public_url": "https://proxy.example.com", "mcp_oauth_enabled": False}, False),
+            ({"public_url": "https://proxy.example.com", "mcp_enabled": False}, False),
+        ],
+    )
+    def test_apps_sign_in_with_mcp_and_app_sign_in_on_at_an_https_or_loopback_url(
+        self, overrides: dict[str, Any], on: bool
+    ) -> None:
+        assert _settings(**overrides).mcp_app_sign_in is on
+
+    def test_app_sign_in_is_on_unless_told_otherwise(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.delenv("OCTOPROX_MCP_OAUTH_ENABLED", raising=False)
+        assert _settings().mcp_oauth_enabled is True
+
+
 class TestRetiredSettings:
     def test_a_5x_file_that_sets_the_observation_flush_still_loads(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path

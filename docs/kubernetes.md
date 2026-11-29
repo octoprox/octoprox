@@ -9,7 +9,7 @@ description: "Run Octoprox on Kubernetes: one Deployment per role, Services for 
 
 <p class="subtitle">One Deployment per role, all from the same image: gateways behind the proxy load balancer, the api behind the web UI, a controller pair and a worker pool, sharing one Postgres and one Redis.</p>
 
-This guide describes the layout and what each piece needs, with manifests to adapt to your own charts. It assumes the [architecture]({{ site.baseurl }}/architecture): every process runs `uvicorn api.main:app` on port 8000, and `OCTOPROX_ROLE` decides what it runs. Pin an image release (`ghcr.io/octoprox/octoprox:6.0.0`, not `latest`) so every role runs the same one.
+This guide describes the layout and what each piece needs, with manifests to adapt to your own charts. It assumes the [architecture]({{ site.baseurl }}/architecture): every process runs `uvicorn api.main:app` on port 8000, and `OCTOPROX_ROLE` decides what it runs. Pin an image release (`ghcr.io/octoprox/octoprox:7.0.0`, not `latest`) so every role runs the same one.
 
 ## Layout
 
@@ -48,7 +48,7 @@ flowchart TD
 - **Internal.** A ClusterIP Service named `octoprox-internal-api` on port 8000, which gateways use as `OCTOPROX_INTERNAL_API_URL` (`http://octoprox-internal-api:8000`) to fetch IP database files. The internal endpoint (`/internal/v1/...`) requires a token derived from `OCTOPROX_INTERNAL_SECRET`; since only gateways call it, you may also keep `/internal/` off the public Ingress, and `/metrics` too, which Prometheus scrapes from inside the cluster.
 - **Proxy.** A LoadBalancer Service (an L4 balancer: AWS NLB, GCP passthrough, Azure LB) on the gateways' port 8080. Point the balancer's target health check at port 8000, path `/ready`: a gateway answers 503 until it has a routing feed, and a gateway is the only role that needs to be checked for proxy traffic. A balancer that terminates TLS in front of 8080 makes it an HTTPS proxy; set `OCTOPROX_PROXY_PUBLIC_URL` on the api to the URL clients use (see [Connecting Clients]({{ site.baseurl }}/connecting#endpoint)).
 - **Tunnels.** A LoadBalancer Service for UDP 51820 and UDP or TCP 1194 on the tunnel gateways, with `externalTrafficPolicy: Local` so a device's source address reaches the gateway, and `sessionAffinity: ClientIP` so a device stays on one gateway.
-- **Echo.** Health checks and preflight request the echo URL *through* the proxies, from the vendors' exits, so it must be reachable from the internet. Either expose `/echo` on the api's public address, or run the echo role behind a public Service and point `echo_url` (**Administration → IP attribution**) at it. List the balancer's addresses in `geo.echo.trusted_proxies` so the client address is read from `X-Forwarded-For`. An L4 LoadBalancer Service adds no such header, and passes the client's own address to the pod only with `externalTrafficPolicy: Local`: with the default, `Cluster`, a pod sees a node's address. The same holds for the Web UI and API Service, where Octoprox Enterprise records the address of each sign-in (see [Audit Log]({{ site.baseurl }}/audit-log#client-addresses)). Let workers reach the echo URL directly too: a failed health check against an echo that does not answer is not counted (see [Echo endpoint]({{ site.baseurl }}/deployment#echo-endpoint)).
+- **Echo.** Health checks and preflight request the echo URL *through* the proxies, from the vendors' exits, so it must be reachable from the internet. Either expose `/echo` on the api's public address, or run the echo role behind a public Service and point `echo_url` (**Administration → IP attribution**) at it. List the balancer's addresses in `geo.echo.trusted_proxies` so the client address is read from `X-Forwarded-For`. An L4 LoadBalancer Service adds no such header, and passes the client's own address to the pod only with `externalTrafficPolicy: Local`: with the default, `Cluster`, a pod sees a node's address. The same holds for the Web UI and API Service, where Octoprox Enterprise records the address of each sign-in (see [Audit Log]({{ site.baseurl }}/audit-log#client-addresses)) and the per-address limits of [AI assistants]({{ site.baseurl }}/mcp#safety) count by it. Let workers reach the echo URL directly too: a failed health check against an echo that does not answer is not counted (see [Echo endpoint]({{ site.baseurl }}/deployment#echo-endpoint)).
 - **Names to avoid.** A Service named `octoprox-api`, `octoprox-proxy` or `octoprox-db` stops every role at start. Kubernetes gives each pod in the namespace variables named after every Service (for `octoprox-api`, `OCTOPROX_API_PORT=tcp://10.0.0.12:8000`), and Octoprox reads one as its own setting when the name matches (`api_port`, `proxy_port`, `db_port`).
 
 ## Probes
@@ -83,7 +83,7 @@ Give each role only what it reads. Gateways in particular face the internet and 
 | Database: `OCTOPROX_DB_*`, `PGSSLMODE`, `PGSSLROOTCERT` | yes | | yes | yes | |
 | `OCTOPROX_REDIS_URL`, `OCTOPROX_REDIS_REQUEST_TIMEOUT` | yes | yes | yes | yes | |
 | `OCTOPROX_INTERNAL_SECRET` (the same value on each) | yes | yes | yes | | |
-| `OCTOPROX_JWT_SECRET`, `OCTOPROX_AUTH_*`, `OCTOPROX_PUBLIC_URL` | yes | | | | |
+| `OCTOPROX_JWT_SECRET`, `OCTOPROX_AUTH_*`, `OCTOPROX_PUBLIC_URL`, `OCTOPROX_MCP_*` | yes | | | | |
 | `OCTOPROX_PROXY_PUBLIC_URL` | yes | | | | |
 | `OCTOPROX_INTERNAL_API_URL` | | yes | | | |
 | MITM CA at `/app/data/ca` | certificate | certificate and key | | | |
@@ -157,7 +157,7 @@ spec:
             matchLabels: {app.kubernetes.io/name: octoprox, app.kubernetes.io/component: gateway}
       containers:
         - name: gateway
-          image: ghcr.io/octoprox/octoprox:6.0.0
+          image: ghcr.io/octoprox/octoprox:7.0.0
           env:
             - {name: OCTOPROX_ROLE, value: gateway}
             - {name: OCTOPROX_ENV, value: production}
@@ -300,10 +300,12 @@ Add PodDisruptionBudgets so a node drain never takes the last of a role: `maxUna
 
 A rolling update of each Deployment keeps the install serving: gateways leave the balancer one at a time, the controller hands its lease over within a second of a clean stop (periodic job messages pause for that second, and work asked for now goes on), and a stopping worker leaves what it could not finish to be reclaimed by another (see the stop grace above). The first Postgres role of a new release to start runs its migrations, one process at a time through the migration lock. A process of the older release that starts after that finds a schema revision it does not know and does not start, so let a roll finish rather than restarting the old pods.
 
-The upgrade from 5.x is not rolling: one release deletes the 5.x Deployment and creates the 6.0 ones, a short downtime; see [Migrating to 6.0]({{ site.baseurl }}/migrating-to-6#on-kubernetes). Leave `--atomic` off that release: once 6.0 has migrated the database, 5.x starts on it only after its schema version is set back to 047, so a failed release is rolled back by hand, the version first ([the way back]({{ site.baseurl }}/migrating-to-6#the-way-back)).
+The upgrade from 5.x is not rolling: one release deletes the 5.x Deployment and creates the 6.0 ones, a short downtime; see [Migrating to 6.0]({{ site.baseurl }}/migrating-to-6#on-kubernetes). Leave `--atomic` off that release: once 6.0 has migrated the database, 5.x does not start on it, so a failed release is fixed forward or goes back to 5.x with the backup taken before the upgrade ([the way back]({{ site.baseurl }}/migrating-to-6#the-way-back)).
 
 An upgrade from 6.3 or earlier can roll as usual, but while old and new pods run together some IP observations are retried or lost, and the observation log page fails on an old api pod (see [Restarts and upgrades]({{ site.baseurl }}/deployment#restarts-and-upgrades)). To lose none, scale the api, controller, worker and gateway Deployments to zero before applying the new release.
 
 An upgrade from 6.7 or earlier changes the routing feed's layout for [exit reputation]({{ site.baseurl }}/exit-reputation), and a gateway routes only on a feed of its own release's layout. It rolls as usual, with no controller stop. Once a new controller pod leads and publishes, gateway pods of the new release become ready, and gateway pods of the old release route on the feed they have until they are replaced, without the quarantines, traffic blocks and changes made meanwhile. Roll the gateway Deployment with `maxUnavailable: 0`, so an old pod leaves only once a new one is ready. Leave `--atomic` off this release: once it has migrated the database, 6.7 does not start on it, so a failed release is rolled back by hand, the schema version first (see [Restarts and upgrades]({{ site.baseurl }}/deployment#restarts-and-upgrades)).
 
 The same release makes `-tag-` a reserved delimiter: change any project username or session ID that contains it first (see [Restarts and upgrades]({{ site.baseurl }}/deployment#restarts-and-upgrades)).
+
+The upgrade to 7.0 rolls as usual. Leave `--atomic` off this release: once it has migrated the database, 6.9 does not start on it, so a failed release is rolled back by hand, downgrading the database with the 7.0 image first (see [Restarts and upgrades]({{ site.baseurl }}/deployment#restarts-and-upgrades)).

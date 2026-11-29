@@ -31,6 +31,7 @@ from api.core.stats import (
 from api.db.audit_repository import AuditRepository, SystemSettingsRepository
 from api.db.models import (
     AlertModel,
+    ApiTokenModel,
     AuditLogModel,
     ConnectorExitIpModel,
     ConnectorMetricsModel,
@@ -38,9 +39,11 @@ from api.db.models import (
     HostMetricsModel,
     IpObservationModel,
     MetricFlushModel,
+    OAuthClientModel,
     ProjectMetricsModel,
     ProxyMetricsModel,
     TunnelPeerMetricsModel,
+    UserModel,
 )
 from api.db.openvpn_repository import OpenVpnPeerRepository
 from api.db.redis import (
@@ -952,6 +955,43 @@ class TestCompaction:
             await session.commit()
         await compaction.run(COMPACTION)
         assert (None, "c") in await alert_keys(sessions)
+
+    async def test_lapsed_app_connections_and_apps_never_connected_go(
+        self, compaction: CompactionJob, sessions: async_sessionmaker[AsyncSession]
+    ) -> None:
+        now = utc_now()
+
+        def token(token_id: str, **fields: Any) -> ApiTokenModel:
+            return ApiTokenModel(id=token_id, user_id="u1", name=token_id, token_hash=token_id, token_prefix="octo_x", **fields)
+
+        def app(client_id: str, created_days: float, granted: bool = False) -> OAuthClientModel:
+            created = now - timedelta(days=created_days)
+            return OAuthClientModel(
+                id=client_id, client_name=client_id, redirect_uris=[], created_at=created, granted_at=created if granted else None
+            )
+
+        await stored(sessions, UserModel(id="u1", username="alice"))
+        await stored(
+            sessions,
+            token("lapsed", mcp_only=True, oauth_client_id="c1", refresh_expires_at=now - timedelta(minutes=1)),
+            # Between its hourly access tokens: still connected.
+            token("live", mcp_only=True, oauth_client_id="c2", expires_at=now - timedelta(minutes=5), refresh_expires_at=now + timedelta(days=1)),
+            # An expired token a person made stays until someone removes it.
+            token("made", expires_at=now - timedelta(days=400)),
+            app("unused-old", created_days=1.1),
+            app("unused-new", created_days=0.9),
+            app("connected-once", created_days=40, granted=True),
+        )
+
+        with structlog.testing.capture_logs() as logs:
+            await compaction.run(COMPACTION)
+
+        async with sessions() as session:
+            tokens = set((await session.execute(select(ApiTokenModel.id))).scalars())
+            apps = set((await session.execute(select(OAuthClientModel.id))).scalars())
+        assert (tokens, apps) == ({"live", "made"}, {"unused-new", "connected-once"})
+        [log] = [log for log in logs if log["event"] == "Metrics compaction complete"]
+        assert (log["app_connections_deleted"], log["app_clients_deleted"]) == (1, 1)
 
 
 def stored_alert(

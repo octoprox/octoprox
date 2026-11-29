@@ -488,6 +488,25 @@ class TestOnTheDatabase:
         assert tokens == {"kt": "kept-user", "t-follows": copy}
         assert [conflict.original_username for conflict in result.summary.user_conflicts] == ["kept"]
 
+    async def test_an_app_connection_stays_with_the_install_that_granted_it(self, db_session: AsyncSession) -> None:
+        """It is bound to this install's public URL and key; its app signs in to the other install again."""
+        db_session.add(UserModel(id="u1", username="alice"))
+        await db_session.flush()
+        db_session.add_all(
+            [
+                ApiTokenModel(id="made", user_id="u1", name="ci", token_hash="h1", token_prefix="p", mcp_only=True),
+                ApiTokenModel(
+                    id="app", user_id="u1", name="Tool", token_hash="h2", token_prefix="p", mcp_only=True,
+                    oauth_client_id="https://app.example.com/client", refresh_token_hash="r",
+                ),
+            ]
+        )
+        await db_session.commit()
+
+        payload = await BackupRepository(db_session).export(include_metrics=False)
+
+        assert [(row["id"], row["mcp_only"]) for row in payload["api_tokens"]] == [("made", True)]
+
 
 class TestTheInstallsOwnRowsStay:
     """An import keeps the install's audit trail and settings, and adds the backup's to them."""

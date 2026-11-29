@@ -18,6 +18,7 @@ from api.core.username_params import (
     RESERVED_SEPARATORS,
     SESSID_SEPARATOR,
     STATE_SEPARATOR,
+    TAG_SEPARATOR,
     format_username_params,
     parse_username_params,
 )
@@ -29,7 +30,7 @@ if TYPE_CHECKING:
     from api.db.session import SessionFactory
     from api.feed.preview import RoutingPreview
 
-_SEPARATORS = (COUNTRY_SEPARATOR, STATE_SEPARATOR, CITY_SEPARATOR, SESSID_SEPARATOR)
+_SEPARATORS = (COUNTRY_SEPARATOR, STATE_SEPARATOR, CITY_SEPARATOR, SESSID_SEPARATOR, TAG_SEPARATOR)
 # Every reserved delimiter in a string, overlapping ones included: "-sessid-st-ny" holds two.
 _DELIMITERS = re.compile(
     "(?=" + "|".join(re.escape(separator) for separator in RESERVED_SEPARATORS) + ")"
@@ -62,8 +63,9 @@ class ConnectService:
         state: str | None,
         city: str | None,
         sessid: str | None,
+        tag: str | None = None,
     ) -> ConnectInfo:
-        """The proxy endpoint, the username for the place and session, and the connectors it would spread over.
+        """The proxy endpoint, the username for the place, session and tag, and the connectors it would spread over.
 
         A refusal is the one the proxy would answer the username with, and then nothing routes.
         """
@@ -74,7 +76,7 @@ class ConnectService:
 
         values = [
             (separator, value.strip())
-            for separator, value in zip(_SEPARATORS, (country, state, city, sessid), strict=True)
+            for separator, value in zip(_SEPARATORS, (country, state, city, sessid, tag), strict=True)
             if value and value.strip()
         ]
         composed = project.username + "".join(f"{separator}{value}" for separator, value in values)
@@ -90,6 +92,8 @@ class ConnectService:
         elif params.sessid and ":" in params.sessid:
             # Basic auth splits user and password at the first colon.
             error = "A session ID cannot contain a colon"
+        elif params.tag and ":" in params.tag:
+            error = "A tag cannot contain a colon"
         location = params.location
         preview = await self._preview.project(project_id)
         countries, any_country, places = preview.served_places(project_id)
@@ -100,7 +104,7 @@ class ConnectService:
             endpoint=ConnectEndpoint(scheme=scheme, host=host, port=port),
             username=composed
             if error
-            else format_username_params(project.username, params.sessid, location),
+            else format_username_params(project.username, params.sessid, location, params.tag),
             sessid=params.sessid,
             location=ConnectLocation(
                 country=location.country, state=location.state, city=location.city

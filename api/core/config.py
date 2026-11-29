@@ -17,6 +17,7 @@ from pydantic_settings import BaseSettings, NoDecode, PydanticBaseSettingsSource
 
 from api.core.logging import LOG_FORMATS
 from api.core.roles import JobKind, Role
+from api.models.oauth import LOOPBACK_HOSTS
 
 
 def _load_yaml_config(config_path: Path) -> dict[str, Any]:
@@ -501,12 +502,67 @@ class Settings(BaseSettings):
         return "http", None, self.proxy_port
 
     @property
+    def mcp_origins(self) -> frozenset[str] | None:
+        """The browser origins that may call /mcp: the CORS origins and the public URL's; None when CORS allows any."""
+        origins = {origin.rstrip("/").lower() for origin in self.cors_origins}
+        if "*" in origins:
+            return None
+        if self.public_url:
+            parts = urlsplit(self.public_url)
+            origins.add(f"{parts.scheme}://{parts.netloc}".lower())
+        return frozenset(origins)
+
+    @property
+    def mcp_url(self) -> str | None:
+        """The address AI assistants connect to, the public URL with /mcp; None when the public URL is unset."""
+        public_url = self.public_url.rstrip("/")
+        return f"{public_url}/mcp" if public_url else None
+
+    @property
+    def mcp_issuer(self) -> str | None:
+        """The OAuth issuer AI apps sign in with, the public URL without a trailing slash; None when it is unset.
+
+        The resource they sign in for is :attr:`mcp_url`.
+        """
+        return self.public_url.rstrip("/") or None
+
+    @property
+    def mcp_app_sign_in(self) -> bool:
+        """Whether AI apps may sign in to /mcp: MCP and app sign-in on, with a public URL on https or on http at a
+        loopback host."""
+        if not (self.mcp_enabled and self.mcp_oauth_enabled and self.public_url):
+            return False
+        parts = urlsplit(self.public_url)
+        return parts.scheme == "https" or (parts.scheme == "http" and parts.hostname in LOOPBACK_HOSTS)
+
+    @property
     def debug(self) -> bool:
         """Debug mode is enabled when log level is DEBUG."""
         return self.log_level.upper() == "DEBUG"
 
     # CORS
-    cors_origins: list[str] = Field(default=["http://localhost:3000", "http://localhost:5173"])
+    cors_origins: list[str] = Field(
+        default=["http://localhost:3000", "http://localhost:5173"],
+        description="Browser origins allowed to call the API cross-origin; they may also call /mcp",
+    )
+
+    # AI assistant access over MCP (api.mcp), on the api role.
+    mcp_enabled: bool = Field(
+        default=True,
+        description="Serve AI assistants at /mcp; off answers a 404 there and never loads the MCP library",
+    )
+    mcp_requests_per_minute: int = Field(
+        default=60,
+        ge=1,
+        description="Requests each MCP-only token may make to /mcp a minute, counted across every api in Redis",
+    )
+    mcp_oauth_enabled: bool = Field(
+        default=True,
+        description=(
+            "Let AI apps such as claude.ai and ChatGPT sign in to /mcp through Octoprox (OAuth); off keeps pasted "
+            "MCP-only tokens working and refuses the apps' connections"
+        ),
+    )
 
     # Proxy settings
     default_strategy: str = Field(default="round_robin")
@@ -664,7 +720,10 @@ class Settings(BaseSettings):
         default="",
         description=(
             "The URL users reach this install at (scheme and host, no trailing slash), as written into "
-            "invite links and registered with sign-in providers as the redirect URI. Behind a load "
+            "invite links, registered with sign-in providers as the redirect URI and shown as the "
+            "AI assistant address (<public URL>/mcp), whose origin may call /mcp. It is the issuer AI "
+            "apps sign in with, so it must be https (or http on localhost) for app sign-in, and "
+            "changing it disconnects the apps. Behind a load "
             "balancer or reverse proxy the request's own Host header names the wrong place; empty "
             "means use it anyway"
         ),

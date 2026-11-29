@@ -21,7 +21,7 @@ Request bodies are JSON, and a request that sends one must say so with `Content-
 
 ## Authentication
 
-All API endpoints except `/api/v1/auth/*`, `/api/v1/edition` ([Edition](#edition)) and the ops endpoints (`/live`, `/ready`, `/health`, `/metrics`, see [Health Check](#health-check)) require a bearer token: either a session token from a login, or a personal access token. Mutation endpoints require at least Editor role; user management requires Admin role. Exit reports are the exception: any signed-in role may send them, a viewer included, so a scraper can report with the token of a viewer [service account](#users-and-service-accounts) that can change nothing else (see [Exit reputation]({{ site.baseurl }}/exit-reputation)).
+All API endpoints except `/api/v1/auth/*`, `/api/v1/edition` ([Edition](#edition)) and the ops endpoints (`/live`, `/ready`, `/health`, `/metrics`, see [Health Check](#health-check)) require a bearer token: either a session token from a login, or a personal access token. A token made for AI assistants is refused here with `403` `This token is for AI assistants and works only at /mcp` (see [AI Assistants (MCP)](#ai-assistants-mcp)). Mutation endpoints require at least Editor role; user management requires Admin role. Exit reports are the exception: any signed-in role may send them, a viewer included, so a scraper can report with the token of a viewer [service account](#users-and-service-accounts) that can change nothing else (see [Exit reputation]({{ site.baseurl }}/exit-reputation)).
 
 The API is served by the api role (or a single instance); any api process answers any request, a write included, since every one reads the entities from Postgres on each request, and the provider catalog (`GET /api/v1/providers`, `GET /api/v1/providers/{provider_id}`) and the attribution settings (`GET /api/v1/geo/settings`) as well. Each api also keeps the custom provider descriptors, the attribution settings and the IP database list in memory for its other routes (credential checks, previews, lookups); those follow a change made through another api as soon as the change stream announces it.
 
@@ -67,8 +67,8 @@ A token (`octo_...`) is sent exactly like a session token and acts as its user w
 
 | Method | Path | Description |
 |---|---|---|
-| GET | `/users/me/tokens` | The caller's tokens: `id`, `name`, `token_prefix`, `expires_at`, `last_used_at`, `expired` |
-| POST | `/users/me/tokens` | Create one from `{name, expires_in_days}` (`expires_in_days` null for no expiry). Returns `{token, api_token}`. Refused (403) when the caller is itself a token |
+| GET | `/users/me/tokens` | The caller's tokens and how AI assistants reach the install: `{tokens, mcp}`. A token is `id`, `name`, `token_prefix`, `created_by`, `expires_at`, `last_used_at`, `created_at`, `expired`, `mcp_only` and `connected_app` |
+| POST | `/users/me/tokens` | Create one from `{name, expires_in_days, mcp_only}` (`expires_in_days` null for no expiry; `mcp_only` false when left out). Returns `{token, api_token}`. Refused (403) when the caller is itself a token |
 | DELETE | `/users/me/tokens/{id}` | Revoke |
 | GET | `/users/{user_id}/tokens` | A user's tokens (admin) |
 | POST | `/users/{user_id}/tokens` | Issue a token on a user's behalf (admin); how a [service account](#users-and-service-accounts) gets one |
@@ -81,6 +81,8 @@ curl -X POST -H "Authorization: Bearer <session token>" -H "Content-Type: applic
 
 curl -H "Authorization: Bearer octo_..." http://localhost:8000/api/v1/projects
 ```
+
+`mcp_only` true makes a token for AI assistants: it works at `/mcp` and nowhere else, and every route under `/api/v1` answers it with `403`. It is fixed when the token is made, and admins can issue such tokens to service accounts too. `connected_app` is `{name, host}` for an app connected by [signing in]({{ site.baseurl }}/mcp#connect-an-app-with-just-the-address), with `host` the site that vouches for the app's name (null for an app that registered itself), and null for any other token. For a connected app, `expires_at` is when it disconnects unless it is used again, 30 days after its last use, and `DELETE` disconnects it. `mcp` is `{enabled, url, app_sign_in}`: whether `/mcp` is on, its address (`OCTOPROX_PUBLIC_URL` with `/mcp`, null without the setting) and whether apps can sign in.
 
 `last_used_at` is set by the token's first authenticated call, even one that is then refused (a viewer's token trying a write gets 403 and is still used), and moves at most once a minute after that. A change made with a token is recorded in the [audit log](#audit-log) with the token's name and ID, as `auth_token` and `auth_token_id` in the entry's `details`.
 
@@ -239,7 +241,7 @@ A cloud connector whose credential no longer works holds the deletion, with the 
 
 ### Connect
 
-What a client sends to use the project's proxy for a place and session, and where it would go. This is what the [Connect page]({{ site.baseurl }}/connecting) shows. Every query parameter is optional:
+What a client sends to use the project's proxy for a place, session and tag, and where it would go. This is what the [Connect page]({{ site.baseurl }}/connecting) shows. Every query parameter is optional; `tag` adds `-tag-<tag>`, which names a request for an [exit report](#exit-reports):
 
 ```bash
 GET /api/v1/projects/{project_id}/connect?country=us&state=ny&city=New%20York&sessid=job-1
@@ -268,7 +270,7 @@ The username is composed from the project's and the parameters, then read by the
 |-------|---------|
 | `endpoint` | Where clients reach the proxy, from `OCTOPROX_PROXY_PUBLIC_URL`: `scheme` (`http` or `https`), `host`, and `port`, which is `null` when the URL names none (clients use the scheme's default: 443 for `https`, which URLs then leave out, and 80 for `http`, which they should name, since curl reads a bare `http://` proxy as port 1080). Without the setting: `http`, `host` `null` (the host the web UI is reached at) and `server.proxy_port` |
 | `username` | The username to send, normalised; as composed when it cannot be read |
-| `error` | The proxy's `400` message for the username, or `null`. A value containing a reserved delimiter (or forming one with the dash before or after it), or a session ID with a colon, is refused here too |
+| `error` | The proxy's `400` message for the username, or `null`. A value containing a reserved delimiter (or forming one with the dash before or after it), or a session ID or tag with a colon, is refused here too |
 | `routes` | The enabled connectors a request with the username would reach now, with the routable proxies of each and the expected share of requests by weight. `dynamic` marks a dynamic-sessions gateway, `on_demand` an "All countries" pool that would create sessions for the country on the first request. Empty means the proxy would refuse the request: `502`, or `429` while the proxies that could serve it are rate limited, or the traffic-limit status (`509` by default) while their connectors are over their limit. No destination is known, so domain filters are not applied |
 | `countries` | Countries the project serves: every connector's declared list and the known country of every healthy exit |
 | `any_country` | A country outside `countries` is served too: a dynamic-sessions connector or residential pool lists no countries |
@@ -862,7 +864,7 @@ Forcefully remove a proxy from quarantine:
 POST /api/v1/projects/{project_id}/proxies/{proxy_id}/unquarantine
 ```
 
-Returns `200` with `{"status": "ok", "proxy_id": "..."}` on success, `400` if the proxy is not quarantined. Every gateway routes to the proxy again within moments, through the routing feed.
+Returns `200` with `{"status": "ok", "proxy_id": "..."}` on success, `400` if the proxy is not quarantined. Every gateway routes to the proxy again within moments, through the routing feed. The lift is recorded in the proxy's [History](#audit-log) as `unquarantined`.
 
 ### Get Connector Options
 
@@ -1076,6 +1078,7 @@ GET /api/v1/projects/{project_id}/metrics/traffic-split?range=1h&site=www.google
       "expected_share": 75.0,
       "excluded_reason": null,
       "observed_requests": 880,
+      "observed_successes": 862,
       "observed_share": 73.33,
       "observed_bytes": 18400000000,
       "cost": 147.2,
@@ -1093,6 +1096,7 @@ GET /api/v1/projects/{project_id}/metrics/traffic-split?range=1h&site=www.google
       "expected_share": 25.0,
       "excluded_reason": null,
       "observed_requests": 320,
+      "observed_successes": 301,
       "observed_share": 26.67,
       "observed_bytes": 6100000000,
       "cost": null,
@@ -1109,7 +1113,7 @@ GET /api/v1/projects/{project_id}/metrics/traffic-split?range=1h&site=www.google
 }
 ```
 
-`expected_share` (0-100) is what an untargeted request sees right now: every enabled connector with at least one eligible proxy takes `weight / total_weight`. A connector taking nothing has `excluded_reason` set to `disabled`, `traffic_limit` (blocked by its [traffic limit]({{ site.baseurl }}/traffic-limits)), `reserved_only` (it serves only requests naming a country it [reserves]({{ site.baseurl }}/routing-strategies#reserved-and-excluded-countries), so no untargeted ones) or `no_eligible_proxies`. `observed_share` is the connector's part of the requests in the window, `null` when there were none. It counts every request through the connector in the window, whatever its site or place: `site` and `place` narrow none of the observed figures. `observed_bytes` is its traffic in the window and `cost` what that traffic costs at the connector's price per GB (`null` when unpriced). The observed figures come from the connector's own metrics history, so they survive proxy rotation. The response also carries `observed_bytes` for the whole project.
+`expected_share` (0-100) is what an untargeted request sees right now: every enabled connector with at least one eligible proxy takes `weight / total_weight`. A connector taking nothing has `excluded_reason` set to `disabled`, `traffic_limit` (blocked by its [traffic limit]({{ site.baseurl }}/traffic-limits)), `reserved_only` (it serves only requests naming a country it [reserves]({{ site.baseurl }}/routing-strategies#reserved-and-excluded-countries), so no untargeted ones) or `no_eligible_proxies`. `observed_share` is the connector's part of the requests in the window, `null` when there were none, and `observed_successes` how many of its requests succeeded. It counts every request through the connector in the window, whatever its site or place: `site` and `place` narrow none of the observed figures. `observed_bytes` is its traffic in the window and `cost` what that traffic costs at the connector's price per GB (`null` when unpriced). The observed figures come from the connector's own metrics history, so they survive proxy rotation. The response also carries `observed_bytes` for the whole project.
 
 #### Effective shares
 
@@ -1918,14 +1922,14 @@ curl -X PUT -H "Authorization: Bearer <admin token>" -H "Content-Type: applicati
 
 - `id`: the entry's ID, kept by backups.
 - `created_at`: when, in UTC.
-- `action`: `created`, `updated`, `deleted`, `imported`, `traffic_reset`, `invited`, `invite_reissued`, `rotated`, `muted` or `unmuted`; on Octoprox Enterprise also `signed_in`, `sign_in_failed`, `token_issued`, `token_first_used`, `token_revoked` and `identity_unlinked`.
+- `action`: `created`, `updated`, `deleted`, `imported`, `traffic_reset`, `invited`, `invite_reissued`, `rotated`, `muted`, `unmuted` or `unquarantined` (a proxy let out of its rate limit's quarantine by hand); on Octoprox Enterprise also `signed_in`, `sign_in_failed`, `token_issued`, `token_first_used`, `token_revoked` and `identity_unlinked`.
 - `entity_type`, `entity_id`: what the entry is about. `entity_id` is empty for a sign-in under a name no user has.
 - `entity_name`: its name at the time.
 - `project_id`: the project, for a project's entities; null otherwise.
 - `actor_id`, `actor`: the user who acted, by ID and by username at the time. `actor` is empty when nobody was signed in (a sign-in refused under an unknown name), and `actor_id` is null then, and for provider entries carried over from releases before the audit log, which kept only the username.
 - `request_id`: the request's `X-Request-ID` (see [Request IDs](#request-ids)).
 - `changes`: each changed field as `[before, after]`: a created entity's fields as `[null, value]`, a deleted one's as `[value, null]`, settings kept as a set of keys one key down (`routing_config.weight`), and a secret as `"********"` while set and `null` while empty.
-- `details`: what else the action carries: for an entry made with a personal access token, the token's name and ID as `auth_token` and `auth_token_id`; how an entity was created as `via` (`upload`, `invite`); a provider change's `hosts_added` and `hosts_removed`, the Countries page's `country`, an OpenVPN CA rotation's `devices_reissued`, and a restore's `backup_created_at`, `app_version`, `includes_metrics` and `kept_current_user`. On Octoprox Enterprise also a sign-in's `method`, `provider`, `linked`, `reason`, `client_ip` and `user_agent`, a token event's `token_id`, `token_name`, `token_prefix` and `expires_at` (the token issued, used or revoked; `auth_token` names the token a revocation was made with), and an unlinked account's `provider` and `email`.
+- `details`: what else the action carries: for an entry made with a personal access token, the token's name and ID as `auth_token` and `auth_token_id`, and `channel` `mcp` when it was made through an AI assistant; how an entity was created as `via` (`upload`, `invite`); a provider change's `hosts_added` and `hosts_removed`, the Countries page's `country`, an OpenVPN CA rotation's `devices_reissued`, and a restore's `backup_created_at`, `app_version`, `includes_metrics` and `kept_current_user`. On Octoprox Enterprise also a sign-in's `method`, `provider`, `linked`, `reason`, `client_ip` and `user_agent`, a token event's `token_id`, `token_name`, `token_prefix` and `expires_at` (the token issued, used or revoked; `auth_token` names the token a revocation was made with), and an unlinked account's `provider` and `email`.
 
 The former `GET /api/v1/providers/{id}/audit` is gone: a provider's history is `GET /api/v1/audit/provider/{id}`, with field changes in place of descriptor snapshots.
 
@@ -2606,6 +2610,38 @@ profile, which carries the device's key, so downloading it needs an editor
   "server_configured": true
 }
 ```
+
+## AI Assistants (MCP)
+
+AI assistants reach the install at `/mcp`, outside `/api/v1`: the Model Context Protocol over streamable HTTP, served by the api role. See [AI Assistants (MCP)]({{ site.baseurl }}/mcp) for the tools and how to connect each client.
+
+- **Requests.** `POST /mcp` only, answered in JSON; any other method gets `405` with `Allow: POST`. With `OCTOPROX_MCP_ENABLED=false` it answers `404` `MCP is turned off on this install`.
+- **Tokens.** Only a token made for AI assistants (`mcp_only`, see [Personal Access Tokens](#personal-access-tokens)) or an app connected by signing in. Anything else gets `401` with a `WWW-Authenticate: Bearer` challenge and the reason: no token `Authentication required`, a session or a script's token `Use a token made for AI assistants (MCP only)`, and an expired or revoked token or a disabled account as on the API. While apps can sign in, the challenge also names `resource_metadata`, where an app learns how.
+- **Limits.** Each access token may make `OCTOPROX_MCP_REQUESTS_PER_MINUTE` requests a minute (60 by default) across every api; beyond that, `429` with `Retry-After`. An address that sends 20 tokens in a minute that match no token, such as guesses or revoked ones, gets `429` until the minute ends.
+- **Origin.** A request whose `Origin` is neither in `OCTOPROX_CORS_ORIGINS` nor the public URL's gets `403`; `["*"]` allows any.
+- **Responses** carry `X-Request-ID`, as on the API, and while Redis is out of reach `/mcp` answers `503` the same way.
+
+**App sign-in.** While `OCTOPROX_MCP_ENABLED` and `OCTOPROX_MCP_OAUTH_ENABLED` are on and `OCTOPROX_PUBLIC_URL` is `https://` (or `http://` on localhost), Octoprox is the sign-in server for its own `/mcp`, with the issuer `OCTOPROX_PUBLIC_URL`. These endpoints sit outside `/api/v1`, are public, and are used by the apps themselves, never by scripts:
+
+| Method | Path | Description |
+|---|---|---|
+| GET | `/.well-known/oauth-protected-resource/mcp` (also without `/mcp`) | Where `/mcp` is signed in for |
+| GET | `/.well-known/oauth-authorization-server` | The sign-in server's endpoints and what it supports: public clients, PKCE with S256, client ID documents and self-registration |
+| GET, POST | `/oauth/authorize` | Starts a sign-in and sends the browser to the consent page, `/oauth/consent` |
+| POST | `/oauth/token` | Trades a code, or a refresh token, for an access token that lasts an hour and a new refresh token |
+| POST | `/oauth/register` | Self-registration for apps without a client ID document; public clients only |
+| POST | `/oauth/revoke` | Ends the app's connection |
+
+The four under `/oauth/` are limited per client address over 10 minutes: 120 sign-ins, 600 token requests, 20 registrations and 120 revocations. Beyond that each answers `429` with `Retry-After`, except `/oauth/authorize`, which sends the browser to the consent page to say so. While app sign-in is off they answer `404`; any other `/.well-known/` path always does.
+
+The consent page reads and answers a waiting sign-in with these, for a signed-in session only (a token gets `403`). Both need the cookie the sign-in set in the browser that started it, so a consent link opened in another browser gets `403`; an expired or answered sign-in, or one while app sign-in is off, gets `404`:
+
+| Method | Path | Description |
+|---|---|---|
+| GET | `/api/v1/oauth/requests/{id}` | The sign-in as the page shows it: `app`, `host` (null for an app that registered itself), `redirect_to`, the signed-in `username` and `role`, the `tools` the role lets the app call (`name`, `title`, `changes`) and `connected_days` |
+| POST | `/api/v1/oauth/requests/{id}/decision` | The answer, `{approve: true}` or `{approve: false}`, once. Returns `{redirect_url}`, where the browser goes back to the app |
+
+An approved app becomes a token of its user with `connected_app` set, listed and disconnected with the [token endpoints](#personal-access-tokens).
 
 ## Release Notes
 

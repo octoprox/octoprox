@@ -48,10 +48,11 @@ from api.jobs.queue import JobQueue
 from api.jobs.traffic import TrafficJob
 from api.models.connector import Connector, ConnectorCreate, ProxyTarget
 from api.models.credential import Credential
-from api.models.project import PoolCounts, Project, ProjectUpdate, ProjectView
+from api.models.project import PoolCounts, Project, ProjectCreate, ProjectUpdate, ProjectView
 from api.models.proxy import HealthSoft, Proxy, ProxyStatus
 from api.providers.registry import ProviderRegistry
 from api.services.connectors import ConnectorService
+from api.services.errors import InputRejectedError, NotFoundError
 from api.services.projects import ProjectService
 from api.services.proxies import ProxyService
 from api.services.read_model import RuntimeView
@@ -220,6 +221,84 @@ class TestProjects:
         assert await view.project(project.id) == empty
         assert await view.projects() == [empty]
         assert await view.project("nope") is None
+
+
+class TestFindProject:
+    """A tool names a project by its id or its name: an exact id or name first, then the name in any case."""
+
+    async def test_by_id_by_name_and_by_name_in_any_case(
+        self, view: RuntimeView, project: Project, other_project: Project
+    ) -> None:
+        assert await view.find_project(project.id) == project
+        assert await view.find_project("Acme") == project
+        assert await view.find_project(" aCME ") == project
+        assert await view.find_project("other") == other_project
+
+    async def test_an_exact_name_wins_over_one_in_another_case(
+        self, view: RuntimeView, project: Project, project_service: ProjectService, actor: Actor
+    ) -> None:
+        lower = await project_service.create(ProjectCreate(name="acme", username="acme2", password="pw"), actor)
+
+        assert await view.find_project("acme") == lower
+        assert await view.find_project("Acme") == project
+
+    async def test_a_name_only_in_another_case_naming_several_is_refused(
+        self, view: RuntimeView, project: Project, project_service: ProjectService, actor: Actor
+    ) -> None:
+        await project_service.create(ProjectCreate(name="acme", username="acme2", password="pw"), actor)
+
+        with pytest.raises(InputRejectedError, match=r"^'ACME' names several projects \(Acme, acme\); use the exact name or id$"):
+            await view.find_project("ACME")
+
+    async def test_no_match_names_the_known_projects(
+        self, view: RuntimeView, project: Project, other_project: Project
+    ) -> None:
+        with pytest.raises(NotFoundError, match=r"^No project is named 'shop'\. Known: Acme, Other$"):
+            await view.find_project("shop")
+
+    async def test_the_known_ones_stop_at_twenty(
+        self, view: RuntimeView, project_service: ProjectService, actor: Actor
+    ) -> None:
+        for n in range(22):
+            await project_service.create(ProjectCreate(name=f"p{n:02d}", username=f"u{n:02d}", password="pw"), actor)
+
+        with pytest.raises(NotFoundError) as missing:
+            await view.find_project("nope")
+
+        assert str(missing.value).endswith("p18, p19 (2 more)")
+
+
+class TestFindConnector:
+    """A tool names a connector of a project as it names a project, and only the project's own."""
+
+    async def test_by_id_by_name_and_by_name_in_any_case(self, view: RuntimeView, world: World) -> None:
+        for ref in (world.isp.id, "ISP", " isp "):
+            assert (await view.find_connector(world.project.id, ref)).id == world.isp.id
+
+    async def test_another_project_s_connector_is_not_found(self, view: RuntimeView, world: World) -> None:
+        with pytest.raises(NotFoundError, match=r"^No connector is named 'Theirs'\. Known: Capped, ISP, Off$"):
+            await view.find_connector(world.project.id, "Theirs")
+        with pytest.raises(NotFoundError):
+            await view.find_connector(world.project.id, world.theirs.id)
+
+
+class TestQuarantinedProxies:
+    async def test_the_connector_s_quarantined_proxies_the_longest_left_first(
+        self, view: RuntimeView, world: World, redis_client: RedisClient
+    ) -> None:
+        await redis_client.client.zadd(
+            QUARANTINE_KEY, {world.healthy.id: time.time() + 1200, world.idle.id: time.time() + 300}
+        )
+
+        held = await view.quarantined_proxies(world.project.id, world.isp.id)
+
+        assert [v.proxy.id for v in held] == [world.healthy.id, world.quarantined.id]
+        assert all(v.connector is not None and v.connector.id == world.isp.id for v in held)
+        assert 1100 < held[0].quarantine_remaining_seconds <= 1200
+        assert [v.proxy.id for v in await view.quarantined_proxies(world.project.id, world.off.id)] == [world.idle.id]
+        assert await view.quarantined_proxies(world.project.id, world.capped.id) == []
+        # Another project's connector is none of this project's.
+        assert await view.quarantined_proxies(world.other.id, world.isp.id) == []
 
 
 class TestCounters:
@@ -530,7 +609,7 @@ class TestWithoutRedis:
                 capped = await view.connector(world.project.id, world.capped.id)
             scaling = await view.scaling(world.project.id)
             with structlog.testing.capture_logs() as load_logs:
-                loads = await view.load(24, 3600)
+                loads = await view.load("24h")
             with structlog.testing.capture_logs() as logs:
                 quarantined = await view.quarantined()
                 blocked = await view.blocked()

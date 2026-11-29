@@ -125,8 +125,8 @@ class TestConnectorMetrics:
             a.id: now - timedelta(days=1),   # only the recent row
             b.id: now - timedelta(days=7),   # both rows
         })
-        assert totals[a.id] == {"request_count": 1, "bytes_sent": 10, "bytes_received": 20}
-        assert totals[b.id] == {"request_count": 12, "bytes_sent": 1100, "bytes_received": 2200}
+        assert totals[a.id] == {"request_count": 1, "success_count": 1, "bytes_sent": 10, "bytes_received": 20}
+        assert totals[b.id] == {"request_count": 12, "success_count": 12, "bytes_sent": 1100, "bytes_received": 2200}
         assert await metrics_repo.get_connector_totals_since({}) == {}
         assert await metrics_repo.get_connector_totals_since({a.id: now + timedelta(days=1)}) == {}
 

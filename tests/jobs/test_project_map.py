@@ -23,6 +23,7 @@ from api.db.repository import ProjectRepository
 from api.db.streams import ChangeKind, ChangeLog
 from api.models.project import ExitReputationMode, Project
 from api.roles.refresh import ProjectMap
+from api.services.errors import InputRejectedError, NotFoundError
 from tests.jobs.conftest import Rows
 from tests.waits import until
 
@@ -133,6 +134,29 @@ class TestStart:
 
         with pytest.raises(OSError):
             await harness.projects.start()
+
+
+class TestFind:
+    async def test_an_id_or_exact_name_first_then_any_case_and_a_case_only_tie_is_refused(
+        self, harness: Harness, sessions: async_sessionmaker[AsyncSession]
+    ) -> None:
+        shop = Project(name="Shop", username="u-shop", password="pw")
+        lower = Project(name="shop", username="u-shop2", password="pw")
+        other = Project(name="Other", username="u-other", password="pw")
+        async with sessions() as session:
+            for project in (shop, lower, other):
+                await ProjectRepository(session).create(project)
+            await session.commit()
+        await harness.projects.start()
+
+        assert harness.projects.find(shop.id).id == shop.id
+        assert harness.projects.find("Shop").id == shop.id
+        assert harness.projects.find("shop").id == lower.id
+        assert harness.projects.find("OTHER").id == other.id
+        with pytest.raises(InputRejectedError, match=r"^'SHOP' names several projects \(Shop, shop\); use the exact name or id$"):
+            harness.projects.find("SHOP")
+        with pytest.raises(NotFoundError, match=r"^No project is named 'none'\."):
+            harness.projects.find("none")
 
 
 class TestFollowing:

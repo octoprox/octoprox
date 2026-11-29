@@ -199,6 +199,15 @@ class TestFormatUsernameParams:
             params = parse_username_params(raw)
             assert format_username_params(params.username, params.sessid, params.location) == raw
 
+    def test_the_tag_comes_last(self) -> None:
+        location = LocationTarget(country="US", state="NY")
+        assert format_username_params("myuser", None, None, "job42") == "myuser-tag-job42"
+        assert format_username_params("myuser", "s1", location, "job42") == "myuser-cc-us-st-ny-sessid-s1-tag-job42"
+        params = parse_username_params("myuser-tag-job42-sessid-s1-cc-us")
+        assert format_username_params(params.username, params.sessid, params.location, params.tag) == (
+            "myuser-cc-us-sessid-s1-tag-job42"
+        )
+
     def test_normalises_what_the_client_typed(self) -> None:
         params = parse_username_params("myuser-sessid-s1-city-New York-st-US-NY-cc-us")
         assert format_username_params(params.username, params.sessid, params.location) == "myuser-cc-us-st-ny-city-new_york-sessid-s1"

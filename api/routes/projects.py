@@ -19,7 +19,6 @@ from pydantic import BaseModel
 from api.core.auth import RequireEditorDep
 from api.models.connect import ConnectInfo
 from api.models.project import (
-    LOAD_RANGES,
     ProjectCreate,
     ProjectListResponse,
     ProjectLoadResponse,
@@ -80,9 +79,7 @@ async def get_projects_load(
     range: Literal["1h", "6h", "24h", "7d", "30d"] = Query("24h", alias="range"),
 ) -> ProjectLoadResponse:
     """Every project's request rate now and its requests, outcomes and bytes over ``range``, oldest first."""
-    span, bucket_seconds = LOAD_RANGES[range]
-    loads = await runtime_view_of(request).load(int(span.total_seconds()) // bucket_seconds, bucket_seconds)
-    return ProjectLoadResponse.of(range, bucket_seconds, loads)
+    return ProjectLoadResponse.of(range, await runtime_view_of(request).load(range))
 
 
 @router.post("", response_model=ProjectResponse, status_code=201)
@@ -108,15 +105,16 @@ async def get_connect_info(
     state: str | None = None,
     city: str | None = None,
     sessid: str | None = None,
+    tag: str | None = None,
 ) -> ConnectInfo:
-    """How a client reaches the project's proxy, for the place and session it asks for.
+    """How a client reaches the project's proxy, for the place, session and tag it asks for.
 
     The username composed from the project's and the parameters is read by the
     parser the proxy listener uses, so the normalised form and any refusal are
     exactly what a client would get, and ``routes`` lists the connectors a
     gateway routing on the project's current rows would spread it over.
     """
-    return await connect_service_of(request).info(project_id, country, state, city, sessid)
+    return await connect_service_of(request).info(project_id, country, state, city, sessid, tag=tag)
 
 
 @router.patch("/{project_id}", response_model=ProjectResponse)

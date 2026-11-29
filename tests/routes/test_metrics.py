@@ -594,6 +594,19 @@ class TestTrafficSplit:
         assert (shares["Priced"]["cost"], shares["Priced"]["currency"]) == (0.0, "USD")
         assert (shares["Plain"]["observed_bytes"], shares["Plain"]["cost"], shares["Plain"]["currency"]) == (50, None, None)
 
+    def test_observed_successes_are_the_connector_s_requests_that_succeeded(
+        self, authenticated_client: TestClient, created_project: dict[str, Any], created_credential: dict[str, Any],
+    ) -> None:
+        connector = _connector(authenticated_client, created_project, created_credential, "Flaky")
+        delta = MetricDelta(request_count=5, success_count=3, failure_count=2)
+        sessions = api_runtime(authenticated_client).session_factory
+        on_app_loop(authenticated_client, _flush_connector, sessions, connector["id"], delta)
+
+        data = authenticated_client.get(f"/api/v1/projects/{created_project['id']}/metrics/traffic-split").json()
+
+        [share] = data["connectors"]
+        assert (share["observed_requests"], share["observed_successes"]) == (5, 3)
+
     def test_a_connector_reserving_every_country_it_lists_takes_no_untargeted_share(
         self, authenticated_client: TestClient, created_project: dict[str, Any], created_credential: dict[str, Any],
     ) -> None:
@@ -888,6 +901,13 @@ async def _save_project_history(session_factory: SessionFactory, project_id: str
     """One flushed window of the project's history, stamped now."""
     async with session_factory() as session:
         await MetricsRepository(session).save_project_metrics_snapshots({project_id: delta})
+        await session.commit()
+
+
+async def _flush_connector(session_factory: SessionFactory, connector_id: str, delta: MetricDelta) -> None:
+    """One flushed window of the connector's history, stamped now."""
+    async with session_factory() as session:
+        await MetricsRepository(session).save_connector_metrics_snapshots({connector_id: delta})
         await session.commit()
 
 

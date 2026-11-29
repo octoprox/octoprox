@@ -4,6 +4,7 @@
 """What the Connect page shows: how a client reaches a project's proxy, and what the proxy makes of a username."""
 
 from typing import Literal
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel
 
@@ -13,7 +14,7 @@ class ConnectEndpoint(BaseModel):
 
     # https when a load balancer terminates TLS in front of the listener.
     scheme: Literal["http", "https"]
-    # None when no public host is configured: the client uses the host it reached the web UI at.
+    # None when no public host is configured: the web UI uses the host it was reached at, and MCP the public URL's.
     host: str | None
     # None when the public URL names no port: clients use the scheme's default, and URLs leave it out.
     port: int | None
@@ -67,3 +68,16 @@ class ConnectInfo(BaseModel):
     # A country outside ``countries`` is served too (a dynamic gateway or pool with no country list).
     any_country: bool
     places: list[ConnectPlace]
+
+    def narrowed(self) -> "ConnectInfo":
+        """This answer with the places of the country the username asks for alone; none when it asks for no country."""
+        country = self.location.country if self.location else None
+        return self.model_copy(update={"places": [place for place in self.places if country and place.country == country]})
+
+    def hosted_at(self, public_url: str) -> "ConnectInfo":
+        """This answer with a missing proxy host taken from the public URL's host name, as the Connect page takes the
+        browser's; the scheme and port stay the proxy's, and an unset public URL leaves the host null."""
+        host = urlsplit(public_url).hostname
+        if self.endpoint.host is not None or not host:
+            return self
+        return self.model_copy(update={"endpoint": self.endpoint.model_copy(update={"host": host})})

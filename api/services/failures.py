@@ -18,6 +18,7 @@ from api.core.stats import FailureKind
 from api.db.repository import ConnectorRepository, MetricsRepository, ProjectRepository
 from api.models.failures import (
     ConnectorFailureCount,
+    FailureCounts,
     FailureCursor,
     FailureKindCount,
     FailureLogHead,
@@ -193,6 +194,14 @@ class FailureLogService:
             ],
             enabled=self._enabled,
         )
+
+    async def counts_between(self, project_id: str, since: datetime, until: datetime) -> FailureCounts:
+        """The project's counted failures by kind from ``since`` up to ``until``, from the flushed history."""
+        async with self._session_factory() as session:
+            if await ProjectRepository(session).get_by_id(project_id) is None:
+                raise NotFoundError("Project not found")
+            kinds = await MetricsRepository(session).get_failure_counts_between(project_id, since, until)
+        return FailureCounts(since=since, until=until, total=sum(kinds.values()), kinds=kinds)
 
     async def get(self, project_id: str, failure_id: str) -> FailureRecord:
         """One example by its id (kind:fingerprint); not found once the log no longer keeps it."""

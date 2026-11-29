@@ -12,7 +12,8 @@ from __future__ import annotations
 
 from fastapi import APIRouter, HTTPException, Request
 
-from api.geo.echo import EchoResponse, build_echo, client_ip, forwarded_for_of, parse_trusted
+from api.core.client_address import client_ip, forwarded_for_of, parse_trusted
+from api.geo.echo import EchoResponse, build_echo
 from api.routes.common import geo_database_store_of, settings_of
 
 router = APIRouter()

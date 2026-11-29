@@ -26,7 +26,13 @@ from api.models.user import (
     UserSelfUpdate,
     UserUpdate,
 )
-from api.routes.common import actor_of, api_token_service_of, external_base_url, user_service_of
+from api.routes.common import (
+    actor_of,
+    api_token_service_of,
+    external_base_url,
+    mcp_access_of,
+    user_service_of,
+)
 
 router = APIRouter(prefix="/users")
 
@@ -64,7 +70,7 @@ async def update_self(request: Request, data: UserSelfUpdate, user: CurrentUserD
 @router.get("/me/tokens", response_model=ApiTokenListResponse)
 async def list_my_tokens(request: Request, user: CurrentUserDep) -> ApiTokenListResponse:
     """The current user's personal access tokens (never the secrets)."""
-    return ApiTokenListResponse.of(await api_token_service_of(request).own(user))
+    return ApiTokenListResponse.of(await api_token_service_of(request).own(user), mcp_access_of(request))
 
 
 @router.post("/me/tokens", response_model=ApiTokenCreatedResponse, status_code=201)
@@ -95,7 +101,7 @@ async def delete_my_identity(request: Request, identity_id: str, user: CurrentUs
 @router.get("/{user_id}/tokens", response_model=ApiTokenListResponse)
 async def list_user_tokens(request: Request, user_id: str, _admin: RequireAdminDep) -> ApiTokenListResponse:
     """A user's tokens (admin only)."""
-    return ApiTokenListResponse.of(await api_token_service_of(request).of_user(user_id))
+    return ApiTokenListResponse.of(await api_token_service_of(request).of_user(user_id), mcp_access_of(request))
 
 
 @router.post("/{user_id}/tokens", response_model=ApiTokenCreatedResponse, status_code=201)

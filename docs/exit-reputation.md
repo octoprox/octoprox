@@ -119,7 +119,7 @@ A site is the exact host a request went to: `www.google.com`, `maps.google.com` 
 
 ## Reporting exits
 
-A client tells Octoprox what a site did with a request by sending exit reports to `POST /api/v1/projects/{project_id}/exit-reports`, up to 1000 in one request. Any signed-in role may send them, a viewer included: give a scraper its own [service account]({{ site.baseurl }}/sso#service-accounts) with the viewer role, so the token that reports can change no setting.
+A client tells Octoprox what a site did with a request by sending exit reports to `POST /api/v1/projects/{project_id}/exit-reports`, up to 1000 in one request. Any signed-in role may send them, a viewer included: give a scraper its own [service account]({{ site.baseurl }}/sso#service-accounts) with the viewer role, so the token that reports can change no setting. An [AI assistant]({{ site.baseurl }}/mcp) can send them too, with the `octoprox_report_exits` tool.
 
 | Field | Required | Meaning |
 |-------|----------|---------|

@@ -72,7 +72,7 @@ If Redis cannot be reached, a gateway lets requests through rather than refuse t
 - **Proxy list** - Quarantined proxies show an orange "quarantined" badge with a countdown showing when the proxy becomes available again.
 - **Dashboard** - The pool metrics section includes a "Quarantined" counter.
 - **Prometheus** - The `octoprox_proxies_quarantined` gauge tracks the number of quarantined proxies per project.
-- **Manual override** - Quarantined proxies can be forcefully released from the proxy list using the unquarantine action.
+- **Manual override** - Quarantined proxies can be forcefully released from the proxy list using the unquarantine action, or by an editor's [AI assistant]({{ site.baseurl }}/mcp). Each release is recorded in the proxy's History as **Unquarantined**.
 
 ## API Reference
 

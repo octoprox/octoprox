@@ -34,6 +34,7 @@ from api.db.streams import ChangeKind, RuntimeSignal
 from api.models.audit import AuditAction
 from api.models.connector import (
     Connector,
+    ConnectorAdjustment,
     ConnectorCreate,
     ConnectorUpdate,
     validate_health_check_config,
@@ -143,13 +144,7 @@ class ConnectorService:
         credential of the project. A connector being deleted takes no edit.
         """
         async with self._session_factory() as session:
-            connectors = ConnectorRepository(session)
-            current = await connectors.get_in_project(project_id, connector_id)
-            if current is None:
-                raise NotFoundError("Connector not found")
-            if current.pending_deletion:
-                raise WriteRejectedError("The connector is being deleted")
-            credential = await CredentialRepository(session).get_by_id(current.credential_id)
+            current, credential = await self._editable(session, project_id, connector_id)
             changes: dict[str, Any] = {}
             if data.name is not None:
                 changes["name"] = data.name
@@ -168,35 +163,22 @@ class ConnectorService:
                 changes["health_check_config"] = validated(validate_health_check_config, data.health_check_config)
             if data.enabled is not None:
                 changes["enabled"] = data.enabled
-            edited = current.model_copy(update=changes)
-            if changes.keys() & {"config", "routing_config", "credential_id"}:
-                # Only an edit of what the check reads, so a connector stored unreadable can still be disabled or renamed.
-                self._check_countries(edited, credential)
-            # Proxies quarantined under the old rate limit are released (read now, lifted after the commit).
-            lifted = (
-                [proxy.id for proxy in await ProxyRepository(session).get_by_connector(connector_id)]
-                if edited.rate_limit_config != current.rate_limit_config
-                else []
-            )
-            try:
-                saved = await self._save(session, edited)
-                masked = self._registry.audit_masked("connector", current.credential_type, saved.credential_type)
-                await actor.updated(session, current, saved, masked=masked)
-                await session.commit()
-            except IntegrityError as exc:
-                raise _taken(exc, edited.name) from None
-        logger.info("Updated connector", connector_id=connector_id, name=saved.name)
-        await self._changes.record(ChangeKind.CONNECTOR, connector_id)
-        if lifted:
-            await self._redis.after_commit(
-                lambda: self._lift(lifted), "lift the connector's quarantines", connector_id=connector_id
-            )
-        await self._start_work(saved)
-        if not saved.parsed_traffic_config.blocks_alike(current.parsed_traffic_config):
-            # Decided again now, so a raised limit lifts a block at once rather than at the next minute's re-check.
-            await self._ask_for_traffic_decision(connector_id)
-        await self._alerts.request(project_id)
-        return saved
+            return await self._apply(session, current, credential, changes, actor)
+
+    async def adjust(
+        self, project_id: str, connector_id: str, actor: Actor, *, enabled: bool | None = None, weight: int | None = None
+    ) -> ConnectorAdjustment:
+        """Pause or resume a connector of the project and set its routing weight, where given, as an edit does.
+
+        Nothing is written, recorded or asked for when neither would change; a connector being deleted takes none.
+        """
+        async with self._session_factory() as session:
+            current, credential = await self._editable(session, project_id, connector_id)
+            cloud = self._registry.is_cloud(current.credential_type)
+            changes = current.adjusted(enabled, weight)
+            if not changes:
+                return ConnectorAdjustment(current, current, cloud)
+            return ConnectorAdjustment(current, await self._apply(session, current, credential, changes, actor), cloud)
 
     async def set_country(
         self, project_id: str, country: str, roles: Mapping[str, CountryRole], actor: Actor
@@ -340,6 +322,57 @@ class ConnectorService:
                     consecutive_errors=connector.consecutive_errors,
                 )
         return connector
+
+    @staticmethod
+    async def _editable(session: AsyncSession, project_id: str, connector_id: str) -> tuple[Connector, Credential | None]:
+        """A connector of the project an edit may change, with its credential; one being deleted takes no edit."""
+        current = await ConnectorRepository(session).get_in_project(project_id, connector_id)
+        if current is None:
+            raise NotFoundError("Connector not found")
+        if current.pending_deletion:
+            raise WriteRejectedError("The connector is being deleted")
+        return current, await CredentialRepository(session).get_by_id(current.credential_id)
+
+    async def _apply(
+        self,
+        session: AsyncSession,
+        current: Connector,
+        credential: Credential | None,
+        changes: dict[str, Any],
+        actor: Actor,
+    ) -> Connector:
+        """Store ``changes`` to ``current`` with its History entry and commit, then announce it and ask for the runs
+        it needs; the saved connector."""
+        connector_id = current.id
+        edited = current.model_copy(update=changes)
+        if changes.keys() & {"config", "routing_config", "credential_id"}:
+            # Only an edit of what the check reads, so a connector stored unreadable can still be disabled or renamed.
+            self._check_countries(edited, credential)
+        # Proxies quarantined under the old rate limit are released (read now, lifted after the commit).
+        lifted = (
+            [proxy.id for proxy in await ProxyRepository(session).get_by_connector(connector_id)]
+            if edited.rate_limit_config != current.rate_limit_config
+            else []
+        )
+        try:
+            saved = await self._save(session, edited)
+            masked = self._registry.audit_masked("connector", current.credential_type, saved.credential_type)
+            await actor.updated(session, current, saved, masked=masked)
+            await session.commit()
+        except IntegrityError as exc:
+            raise _taken(exc, edited.name) from None
+        logger.info("Updated connector", connector_id=connector_id, name=saved.name)
+        await self._changes.record(ChangeKind.CONNECTOR, connector_id)
+        if lifted:
+            await self._redis.after_commit(
+                lambda: self._lift(lifted), "lift the connector's quarantines", connector_id=connector_id
+            )
+        await self._start_work(saved)
+        if not saved.parsed_traffic_config.blocks_alike(current.parsed_traffic_config):
+            # Decided again now, so a raised limit lifts a block at once rather than at the next minute's re-check.
+            await self._ask_for_traffic_decision(connector_id)
+        await self._alerts.request(current.project_id)
+        return saved
 
     @staticmethod
     async def _credential_of(session: AsyncSession, credential_id: str, project_id: str) -> Credential:

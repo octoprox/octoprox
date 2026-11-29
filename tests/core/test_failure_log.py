@@ -182,6 +182,11 @@ class TestBuildFailure:
         assert "SECRET" not in failure.message
         assert 'url: "https://example.com/search"' in failure.message
 
+    def test_credentials_of_quoted_urls_are_cut(self) -> None:
+        message = "login refused at https://admin:hunter2@api.vendor.example/v1"
+        failure = build_failure("project-1", FailureKind.UPSTREAM_ERROR, 502, message)
+        assert failure.message == "login refused at https://api.vendor.example/v1"
+
     def test_long_messages_are_cut(self) -> None:
         failure = build_failure("project-1", FailureKind.UPSTREAM_ERROR, 502, "x" * 5000)
         assert len(failure.message) == MAX_MESSAGE_CHARS

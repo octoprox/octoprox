@@ -76,9 +76,9 @@ class ExitIpService:
             offset=offset,
         )
 
-    async def get(self, project_id: str, ip: str) -> ExitIpReputation:
-        """One exit IP in the project: its sites' records, those in force first, and the project's connectors that
-        handed it out; the project is checked before the IP."""
+    async def get(self, project_id: str, ip: str, *, limit: int | None = None) -> ExitIpReputation:
+        """One exit IP in the project: up to ``limit`` of its sites' records (``MAX_IP_SITES`` by default), those in
+        force first, and the project's connectors that handed it out; the project is checked before the IP."""
         async with self._session_factory() as session:
             project = await _project(session, project_id)
             canonical = canonical_ip(ip)
@@ -89,7 +89,7 @@ class ExitIpService:
             repository = ExitReputationRepository(session)
             # Read through its module, where the answer's description names it too.
             records = await repository.of_ip(
-                project.id, canonical, now, limit=exit_reputation.MAX_IP_SITES
+                project.id, canonical, now, limit=exit_reputation.MAX_IP_SITES if limit is None else limit
             )
             totals = (await repository.summaries(project.id, [canonical], now)).get(canonical)
             names = {

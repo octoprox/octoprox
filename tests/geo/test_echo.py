@@ -5,7 +5,8 @@
 
 from starlette.datastructures import Headers
 
-from api.geo.echo import build_echo, client_ip, forwarded_for_of, parse_trusted
+from api.core.client_address import client_ip, forwarded_for_of, parse_trusted
+from api.geo.echo import build_echo
 
 
 class TestForwardedForOf:
