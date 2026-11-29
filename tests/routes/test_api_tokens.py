@@ -4,9 +4,7 @@
 """Personal access tokens: minted once, hashed at rest, honoured until revoked, and told to the audit log."""
 
 import asyncio
-from collections import defaultdict
-from collections.abc import Iterable, Iterator
-from contextlib import contextmanager
+from collections.abc import Callable, Iterable
 from datetime import datetime, timedelta
 from typing import Any
 from uuid import uuid4
@@ -14,9 +12,7 @@ from uuid import uuid4
 import httpx
 import pytest
 from fastapi import FastAPI, Request
-from sqlalchemy import event
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import ORMExecuteState, Session
 from starlette.testclient import TestClient
 
 import api.core.auth
@@ -24,14 +20,12 @@ import api.models.auth
 from api.core import utc_now
 from api.core.api_tokens import TOKEN_PREFIX
 from api.core.auth import CurrentUser
+from api.core.roles import Role
 from api.db.auth_repository import ApiTokenRepository
 from api.models.auth import ApiToken, TokenUsage
 from api.models.user import User
-from tests.conftest import on_app_loop
+from tests.conftest import Statement, on_app_loop, statements_by_session
 from tests.routes.test_auth import HookRecorder, history, recorded
-
-# An ORM statement as its verb and the tables of its entities, such as ("SELECT", ("api_tokens", "users")).
-Statement = tuple[str, tuple[str, ...]]
 
 
 def _login(client: TestClient, settings: Any) -> dict[str, str]:
@@ -41,22 +35,6 @@ def _login(client: TestClient, settings: Any) -> dict[str, str]:
     )
     assert response.status_code == 200, response.text
     return {"Authorization": f"Bearer {response.json()['access_token']}"}
-
-
-@contextmanager
-def statements_by_session() -> Iterator[defaultdict[Session, list[Statement]]]:
-    """Each ORM statement any session runs while the block runs, by the session that ran it."""
-    seen: defaultdict[Session, list[Statement]] = defaultdict(list)
-
-    def record(state: ORMExecuteState) -> None:
-        tables = tuple(sorted(mapper.class_.__tablename__ for mapper in state.all_mappers))
-        seen[state.session].append((str(state.statement).split(None, 1)[0], tables))
-
-    event.listen(Session, "do_orm_execute", record)
-    try:
-        yield seen
-    finally:
-        event.remove(Session, "do_orm_execute", record)
 
 
 class TestOwnTokens:
@@ -188,6 +166,80 @@ class TestAdminTokens:
     def test_editor_cannot_manage_others(self, editor_client: TestClient) -> None:
         assert editor_client.get("/api/v1/users/anyone/tokens").status_code == 403
         assert editor_client.post("/api/v1/users/anyone/tokens", json={"name": "t"}).status_code == 403
+
+
+class TestMcpOnlyTokens:
+    """A token made for an AI assistant works at /mcp and nowhere else; the list says where /mcp is."""
+
+    def test_own_and_issued_tokens_keep_the_flag(self, async_client: TestClient, test_settings: Any) -> None:
+        headers = _login(async_client, test_settings)
+        mine = async_client.post("/api/v1/users/me/tokens", json={"name": "claude", "mcp_only": True}, headers=headers)
+        full = async_client.post("/api/v1/users/me/tokens", json={"name": "ci"}, headers=headers)
+        account = async_client.post(
+            "/api/v1/users/service-accounts", json={"username": f"assistant-{uuid4().hex[:8]}"}, headers=headers
+        ).json()
+        issued = async_client.post(
+            f"/api/v1/users/{account['id']}/tokens", json={"name": "cursor", "mcp_only": True}, headers=headers
+        )
+
+        assert [r.status_code for r in (mine, full, issued)] == [201, 201, 201]
+        assert (mine.json()["api_token"]["mcp_only"], full.json()["api_token"]["mcp_only"]) == (True, False)
+        listed = async_client.get("/api/v1/users/me/tokens", headers=headers).json()["tokens"]
+        assert {t["name"]: t["mcp_only"] for t in listed} == {"claude": True, "ci": False}
+        [theirs] = async_client.get(f"/api/v1/users/{account['id']}/tokens", headers=headers).json()["tokens"]
+        assert (theirs["name"], theirs["mcp_only"]) == ("cursor", True)
+        for token in listed:
+            async_client.delete(f"/api/v1/users/me/tokens/{token['id']}", headers=headers)
+        async_client.request("DELETE", f"/api/v1/users/{account['id']}", headers=headers)
+
+    def test_rest_refuses_it_and_stamps_no_use(self, async_client: TestClient, test_settings: Any) -> None:
+        headers = _login(async_client, test_settings)
+        created = async_client.post(
+            "/api/v1/users/me/tokens", json={"name": "assistant", "mcp_only": True}, headers=headers
+        ).json()
+        token_headers = {"Authorization": f"Bearer {created['token']}"}
+
+        for path in ("/api/v1/projects", "/api/v1/users"):
+            refused = async_client.get(path, headers=token_headers)
+            assert (refused.status_code, refused.json()["detail"]) == (
+                403, "This token is for AI assistants and works only at /mcp"
+            ), path
+        assert async_client.get("/api/v1/auth/status", headers=token_headers).json()["authenticated"] is False
+        tokens = async_client.get("/api/v1/users/me/tokens", headers=headers).json()["tokens"]
+        [listed] = [t for t in tokens if t["id"] == created["api_token"]["id"]]
+        assert listed["last_used_at"] is None
+        async_client.delete(f"/api/v1/users/me/tokens/{listed['id']}", headers=headers)
+
+    @pytest.mark.parametrize(
+        ("overrides", "mcp"),
+        [
+            (
+                {"public_url": "https://proxy.example.com/"},
+                {"enabled": True, "url": "https://proxy.example.com/mcp", "app_sign_in": True},
+            ),
+            ({"public_url": ""}, {"enabled": True, "url": None, "app_sign_in": False}),
+            (
+                {"public_url": "https://proxy.example.com", "mcp_enabled": False},
+                {"enabled": False, "url": "https://proxy.example.com/mcp", "app_sign_in": False},
+            ),
+            (
+                {"public_url": "https://proxy.example.com", "mcp_oauth_enabled": False},
+                {"enabled": True, "url": "https://proxy.example.com/mcp", "app_sign_in": False},
+            ),
+        ],
+    )
+    def test_the_list_says_where_assistants_connect(
+        self,
+        build_app: Callable[..., FastAPI],
+        auth_headers: dict[str, str],
+        overrides: dict[str, Any],
+        mcp: dict[str, Any],
+    ) -> None:
+        with TestClient(build_app(Role.API, **overrides)) as client:
+            listed = client.get("/api/v1/users/me/tokens", headers=auth_headers)
+
+        assert listed.status_code == 200, listed.text
+        assert listed.json()["mcp"] == mcp
 
 
 class TestExpiredToken:

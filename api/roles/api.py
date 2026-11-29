@@ -21,6 +21,7 @@ from api.attention.history import AlertHistory
 from api.attention.requests import AlertChecks
 from api.attention.service import AttentionService, InstallAttentionService
 from api.attention.settings import AlertSettingsService
+from api.core.api_tokens import rotation_key
 from api.core.demand_tracker import DemandTracker
 from api.core.logging import error_text
 from api.core.roles import Role
@@ -37,6 +38,8 @@ from api.geo.settings import GeoSettingsService, defaults_from_config
 from api.geo.status import GeoStatusService
 from api.jobs.attribution import Attribution
 from api.models.system import ApiSnapshot, GatewaySnapshot, InstanceSnapshot
+from api.oauth.consent import ConsentService
+from api.oauth.grants import AppGrantService
 from api.openvpn.service import OpenVpnService
 from api.reputation.ip_service import ExitIpService
 from api.reputation.reports import ExitReportService
@@ -255,6 +258,12 @@ class ApiRuntime(RoleRuntime):
         # User accounts with their linked sign-ins, and their personal access tokens.
         self.user_service = UserService(session_factory, invite_expiry_hours=settings.invite_token_expiry_hours)
         self.api_token_service = ApiTokenService(session_factory)
+        # App sign-in for AI apps, while it is on: the consent round trip, and the app connections it grants.
+        self.consent_service: ConsentService | None = None
+        self.app_grant_service: AppGrantService | None = None
+        if settings.mcp_app_sign_in and settings.mcp_issuer is not None:
+            self.consent_service = ConsentService(session_factory, redis_client, issuer=settings.mcp_issuer)
+            self.app_grant_service = AppGrantService(session_factory, key=rotation_key(settings.jwt_secret))
         # Every project, kept current from the changes stream: the exit reports route reads no project per call.
         self.project_map = ProjectMap(
             session_factory, redis_client=redis_client, reconcile_interval=settings.reconcile_interval

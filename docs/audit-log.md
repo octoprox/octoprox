@@ -15,14 +15,14 @@ Every edition records changes. [Octoprox Enterprise](#octoprox-enterprise) also 
 
 ## What is recorded
 
-Every change a person makes, in the web UI or through the API:
+Every change a person makes, in the web UI, through the API or through an [AI assistant]({{ site.baseurl }}/mcp):
 
 | What | Recorded when a person |
 |---|---|
 | Project | creates, edits or deletes it, or changes its [alert thresholds]({{ site.baseurl }}/metrics#thresholds), or mutes or unmutes a line of its [Needs attention]({{ site.baseurl }}/metrics#needs-attention) card (with the line, and until when for a mute) |
 | Connector | creates, edits or deletes it, changes its countries on the Countries page (one entry per connector changed, with the country), or resets its traffic usage |
 | Credential | creates, edits or deletes it |
-| Proxy | adds it by hand or in an upload (one entry per proxy), edits or removes it |
+| Proxy | adds it by hand or in an upload (one entry per proxy), edits or removes it, or lets it out of its [rate limit's quarantine]({{ site.baseurl }}/rate-limiting) |
 | WireGuard or OpenVPN device | adds, edits or removes it, or rotates its keys (WireGuard) or certificate (OpenVPN) |
 | WireGuard or OpenVPN settings | saves them, or rotates the server key (WireGuard) or the CA (OpenVPN, with the number of device certificates reissued) |
 | Custom provider | creates, imports, edits (enabling and disabling too) or deletes it, with the vendor hosts each change added or removed |
@@ -32,13 +32,13 @@ Every change a person makes, in the web UI or through the API:
 | System settings | changes the audit log's retention or the install alerts' retention (under Administration → Alerts), or on Octoprox Enterprise the license key |
 | Backup | restores one |
 
-Each entry's action is one of **Created**, **Updated**, **Deleted**, **Imported** (a provider imported, a backup restored), **Traffic reset**, **Invited**, **Invite reissued**, **Rotated**, **Muted** and **Unmuted**; Octoprox Enterprise adds the [sign-in and token events](#sign-ins).
+Each entry's action is one of **Created**, **Updated**, **Deleted**, **Imported** (a provider imported, a backup restored), **Traffic reset**, **Invited**, **Invite reissued**, **Rotated**, **Muted**, **Unmuted** and **Unquarantined**; Octoprox Enterprise adds the [sign-in and token events](#sign-ins).
 
 A delete is recorded when the person asks for it, even when instances are terminated afterwards, as for a cloud connector or proxy, or a project that holds one. Asking again records nothing new.
 
 ## What an entry says
 
-- **Who**: the user, by ID and by their username at the time. A change made with a [personal access token]({{ site.baseurl }}/sso#personal-access-tokens) also names the token, by its name (`auth_token`) and its ID (`auth_token_id`); the History shows such an entry as *Updated by ivan with token deploy*.
+- **Who**: the user, by ID and by their username at the time. A change made with a [personal access token]({{ site.baseurl }}/sso#personal-access-tokens) also names the token, by its name (`auth_token`) and its ID (`auth_token_id`); the History shows such an entry as *Updated by ivan with token deploy*. A change made through an AI assistant, with a token made for assistants or an app connected by signing in, also carries `channel: mcp`, and the History shows *Updated by ivan with token Claude Code through an AI assistant*.
 - **When**: the time, in UTC.
 - **The request**: its `X-Request-ID`, which every server log line written while handling it carries (see [Request IDs]({{ site.baseurl }}/configuration#request-ids)).
 - **What**: the entity's type, ID and name at the time, and its project. The entries of something deleted stay readable.
@@ -123,7 +123,7 @@ Admins set the [retention](#retention) on this page. On the free edition it also
 ## What is not recorded
 
 - **System work**: health checks, provider syncs, cloud provisioning and autoscaling (including the termination that completes a delete a person asked for, and cloud errors), IP attribution (exit lookups, re-attribution, and the location and slot rotation Detect causes), IP database downloads (scheduled and *Download now*), tunnel devices' last sightings, the alert checks (alerts opening, resolving and coming back, and the mutes until a line clears that they end), settings rows created at start or on a first read, the first admin, migrations, and the deletes of compaction and retention.
-- **Actions that store nothing**: lifting a quarantine, clearing MITM captures or the failure log, a re-attribution request, Detect, a backup export, device config downloads, a provider's option lookups, validation and tests, inspecting an IP database file and looking up an IP. A provider sign-in's refresh of the linked account's email and last sign-in is not recorded either.
+- **Actions that store nothing**: clearing MITM captures or the failure log, a re-attribution request, Detect, a backup export, device config downloads, a provider's option lookups, validation and tests, inspecting an IP database file and looking up an IP. A provider sign-in's refresh of the linked account's email and last sign-in is not recorded either.
 - **What a person sets for themselves alone**: their theme and the What's New releases they have seen, which are stored on their user.
 - **Rows deleted with their parent**: a project's credentials and devices, a connector's proxies, a user's tokens and linked sign-ins. The parent's entry covers them.
 - **On the free edition**: sign-ins, token events, linked sign-ins removed, and client addresses. The audit log of a free install never records sign-ins or client addresses. The server's access log lines still name the address each request came from, as they always have.
@@ -184,6 +184,8 @@ What the person sees does not change: the same `Invalid username or password`, t
 - **Token issued**, by the owner, or by an admin for another user, such as a [service account]({{ site.baseurl }}/sso#service-accounts).
 - **Token first used**: the token's first authenticated call, with its address and browser. The call may still be refused, as a viewer's token trying a write is; its first use is recorded all the same, once however many calls arrive together. When recording fails, the server logs `Audit token record failed` and the call goes on.
 - **Token revoked**.
+
+An app connected by [signing in]({{ site.baseurl }}/mcp#connect-an-app-with-just-the-address), such as claude.ai, is a token too. Approving it records **Token issued** by the person who approved it, and its renewals record nothing. **Disconnect** records **Token revoked** by the person who pressed it. A connection that ends on its own is recorded as **Token revoked** by `app sign-in`, which stands for Octoprox itself: when the app used an old renewal or a sign-in code a second time, when connecting the app again replaced the earlier connection, when the app asked to disconnect, or when it tried to renew after the account was disabled.
 
 **Sign-in unlinked** records a provider account unlinked from a user, with the provider and the account's email. All of these show in the user's History (for admins) and on the Activity page. A revocation or an unlink made with a personal access token, as by a script, also names the token it was made with, as `auth_token` and `auth_token_id`, apart from the token revoked.
 

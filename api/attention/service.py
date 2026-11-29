@@ -143,8 +143,9 @@ class AttentionService:
             )
             await session.commit()
 
-    async def unmute(self, project_id: str, key: str, actor: Actor) -> None:
-        """Unmute the project's line ``key``, and record it when a mute was in force; nothing when none was.
+    async def unmute(self, project_id: str, key: str, actor: Actor) -> bool:
+        """Unmute the project's line ``key`` and record it when a mute was in force; whether one was, nothing done when
+        none was.
 
         Raises NotFoundError when there is no such project.
         """
@@ -156,7 +157,7 @@ class AttentionService:
                 raise NotFoundError("Project not found")
             book = MuteBook(stored, utc_now())
             if not book.holds(key):
-                return
+                return False
             await repository.write_attention_mutes(project_id, book.without(key))
             await actor.acted(
                 session,
@@ -168,6 +169,7 @@ class AttentionService:
                 details={"line": book.text_of(key)},
             )
             await session.commit()
+        return True
 
 
 class InstallAttentionService:

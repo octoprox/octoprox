@@ -558,6 +558,12 @@ class Connector(Audited):
     created_at: datetime = Field(default_factory=utc_now)
     updated_at: datetime = Field(default_factory=utc_now)
 
+    def match_rank(self, ref: str) -> int:
+        """How well ``ref`` names this connector: 2 for its id or exact name, 1 for its name in any case, 0 for neither."""
+        if ref in (self.id, self.name):
+            return 2
+        return 1 if ref.strip().casefold() == self.name.casefold() else 0
+
     @property
     def cloud_config(self) -> CloudConnectorConfig | None:
         """Get the cloud config if this is a cloud connector, None otherwise."""
@@ -648,6 +654,16 @@ class Connector(Audited):
         own = self.own_health_check_interval
         return own if own is not None else default
 
+    def adjusted(self, enabled: bool | None, weight: int | None) -> dict[str, Any]:
+        """The edit that pauses or resumes it and sets its routing weight, where given; empty when neither would
+        change, its other routing keys kept."""
+        changes: dict[str, Any] = {}
+        if enabled is not None and enabled != self.enabled:
+            changes["enabled"] = enabled
+        if weight is not None and weight != self.weight:
+            changes["routing_config"] = validate_routing_config({**self.routing_config, "weight": weight})
+        return changes
+
 
 class ConnectorCreate(BaseModel):
     """Schema for creating a new connector."""
@@ -687,6 +703,21 @@ class ProxyTarget(BaseModel):
     on_demand: list[str] = Field(default_factory=list)
     dynamic: bool = False
     exit_sample_percent: int | None = None
+
+
+@dataclass(frozen=True)
+class ConnectorAdjustment:
+    """A connector before and after a pause, resume or weight change, and whether it is a cloud one, whose instances a
+    pause drains and terminates; the same connector twice when nothing would change."""
+
+    before: Connector
+    after: Connector
+    cloud: bool
+
+    @property
+    def changed(self) -> bool:
+        """Whether it was paused, resumed or weighed anew."""
+        return (self.before.enabled, self.before.weight) != (self.after.enabled, self.after.weight)
 
 
 @dataclass(frozen=True)

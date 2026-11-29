@@ -125,6 +125,7 @@ class TrafficSplitService:
                 expected_share=round(expected, 2),
                 excluded_reason=split.excluded_reason(connector),
                 observed_requests=requests,
+                observed_successes=int(observed.get("success_count", 0)),
                 observed_share=round(requests / observed_total * 100, 2)
                 if observed_total
                 else None,

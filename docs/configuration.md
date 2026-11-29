@@ -48,10 +48,10 @@ A saved change reaches the gateways within moments: the controller compiles it a
 | `OCTOPROX_JWT_SECRET` | Secret key for JWT token signing. Read only by the api (and role `all`) | change-me-in-production |
 | `OCTOPROX_JWT_EXPIRY_HOURS` | JWT token expiry in hours | 24 |
 | `OCTOPROX_INVITE_TOKEN_EXPIRY_HOURS` | How long an invite link stays valid, in hours | 168 |
-| `OCTOPROX_PUBLIC_URL` | The URL users reach Octoprox at (scheme and host, no trailing slash): written into invite links and registered with sign-in providers as the redirect URI. Needed behind a load balancer or reverse proxy, where the request's own address is the wrong one | (the request's base URL) |
-| `OCTOPROX_CORS_ORIGINS` | Origins the API accepts browser calls from besides its own, as a JSON list: only needed when the web UI is served from another origin, as by its development server | `["http://localhost:3000", "http://localhost:5173"]` |
+| `OCTOPROX_PUBLIC_URL` | The URL users reach Octoprox at (scheme and host, no trailing slash): written into invite links and registered with sign-in providers as the redirect URI. Needed behind a load balancer or reverse proxy, where the request's own address is the wrong one. With `/mcp` added it is also the address [AI assistants]({{ site.baseurl }}/mcp) connect to, and the address apps such as claude.ai sign in at, which they do only when it is `https://` (or `http://` on localhost). Changing it disconnects connected apps | (the request's base URL) |
+| `OCTOPROX_CORS_ORIGINS` | Origins the API accepts browser calls from besides its own, as a JSON list: only needed when the web UI is served from another origin, as by its development server. The same origins may call `/mcp` and the app sign-in endpoints from a browser, as MCP Inspector does; `["*"]` allows any | `["http://localhost:3000", "http://localhost:5173"]` |
 | `OCTOPROX_PROXY_PORT` | The gateway's proxy listener port (`server.proxy_port`) | 8080 |
-| `OCTOPROX_PROXY_PUBLIC_URL` | The URL clients reach the proxy at: `http://` or `https://`, a host and an optional port, such as `https://proxy.example.com` behind a load balancer that terminates TLS. Read by the api, which shows it on the [Connect page]({{ site.baseurl }}/connecting) and in its examples as given. Without a port clients use the scheme's default: `https://` URLs leave it out (443), `http://` ones name `80`, since curl reads a bare `http://` proxy as port 1080. Set it in a cluster: the api's own host is rarely the proxy's, and an api without it logs `The Connect page names the web UI's host as the proxy's` at start | (`http://` on the host the browser reached the web UI at, port `server.proxy_port`) |
+| `OCTOPROX_PROXY_PUBLIC_URL` | The URL clients reach the proxy at: `http://` or `https://`, a host and an optional port, such as `https://proxy.example.com` behind a load balancer that terminates TLS. Read by the api, which shows it on the [Connect page]({{ site.baseurl }}/connecting) and in its examples as given, and gives it to [AI assistants]({{ site.baseurl }}/mcp). Without a port clients use the scheme's default: `https://` URLs leave it out (443), `http://` ones name `80`, since curl reads a bare `http://` proxy as port 1080. Set it in a cluster: the api's own host is rarely the proxy's, and an api without it logs `The Connect page names the web UI's host as the proxy's` at start | (`http://` on the host the browser reached the web UI at, port `server.proxy_port`; AI assistants get the host of `OCTOPROX_PUBLIC_URL`) |
 | `OCTOPROX_DEFAULT_STRATEGY` | The strategy a project is routed with when no router has the one it stores (saved before names were checked, or since removed): the controller serves it in the feed in that one's place, and the api reports and previews it alike (`proxy.default_strategy`). A name no router has stops every role at start. A new project's strategy is set on the project itself | round_robin (`health_based` in `config/prod.yaml`) |
 | `OCTOPROX_HEALTH_CHECK_INTERVAL` | Seconds between two health checks of a proxy (`proxy.health_check.interval_seconds`): the controller publishes each proxy's check once per interval, spread over it. A connector can set its own on its Routing tab (`health_check_config`), which its proxies use instead | 60 |
 | `OCTOPROX_HEALTH_CHECK_TIMEOUT` | Seconds one health check may take (`proxy.health_check.timeout_seconds`) | 30 |
@@ -113,6 +113,7 @@ In a cluster the first three go to the api alone, which signs users in; `OCTOPRO
 - The `/api/v1/auth/login` and `/api/v1/auth/status` endpoints are always public, as are the `/api/v1/auth/sso/*` endpoints the browser's sign-in round trip uses and `/api/v1/edition`, which tells the login page which edition runs.
 - The `/live`, `/ready`, `/health` and `/metrics` endpoints are always public, on every role, for probes, load balancer health checks and Prometheus. The bundled cluster's nginx refuses `/metrics` on its public port, where it would reach whichever api it picked: scrape each container's port 8000 instead.
 - The internal endpoints under `/internal/v1` take a token derived from `OCTOPROX_INTERNAL_SECRET`, not a sign-in; only gateways call them, and the bundled nginx config refuses them on its public port.
+- `/mcp` takes only tokens made for [AI assistants]({{ site.baseurl }}/mcp), which the rest of the API refuses. While apps may sign in, the sign-in endpoints under `/oauth/` and `/.well-known/` are public, each limited per client address, and the consent page cannot be shown in a frame.
 - All other API endpoints require authentication.
 
 ## YAML Configuration
@@ -146,7 +147,7 @@ tls_mitm:
 | `server.host` | Host address to bind to | 0.0.0.0 |
 | `server.api_port` | Port the `octoprox` command serves on. The image, the compose files and `make run` serve port 8000 | 8000 |
 | `server.proxy_port` | Port of the gateway's proxy listener | 8080 |
-| `server.proxy_public_url` | URL clients reach the proxy at, as shown on the Connect page (`OCTOPROX_PROXY_PUBLIC_URL`) | (empty) |
+| `server.proxy_public_url` | URL clients reach the proxy at, as shown on the Connect page and given to AI assistants (`OCTOPROX_PROXY_PUBLIC_URL`) | (empty) |
 
 ### Proxy Configuration
 
@@ -305,6 +306,18 @@ An example is a few hundred bytes, so a kind that fills its examples at the defa
 
 The [audit log]({{ site.baseurl }}/audit-log) has no setting in the configuration file or the environment. How long it keeps entries is set by an admin under **Administration → Activity** (365 days until one is saved; 0 keeps them forever) and stored in the database, so every process follows the same value and a backup carries it. The hourly compaction, on the workers, applies it. On Octoprox Enterprise the address of a sign-in is read through `geo.echo.trusted_proxies` (see [IP Attribution](#ip-attribution)), and each entry is also an `audit` line in the [log](#logging), written whatever `OCTOPROX_LOG_LEVEL` is set to.
 
+## AI Assistants (MCP)
+
+[AI assistants]({{ site.baseurl }}/mcp) are served at `/mcp` by the api role, on by default. Set these on the api; they have no key in the configuration file.
+
+| Variable | Description | Default |
+|----------|-------------|---------|
+| `OCTOPROX_MCP_ENABLED` | Serve AI assistants at `/mcp`. `false` answers `404` there and on the app sign-in endpoints, and the token dialog no longer offers tokens for assistants | `true` |
+| `OCTOPROX_MCP_OAUTH_ENABLED` | Let apps such as claude.ai and ChatGPT sign in, which also needs an `https://` `OCTOPROX_PUBLIC_URL`. `false` refuses connected apps until it is turned back on; tokens for assistants keep working | `true` |
+| `OCTOPROX_MCP_REQUESTS_PER_MINUTE` | Requests each access token may make to `/mcp` a minute, counted across every api; beyond it, `429` with `Retry-After` | `60` |
+
+The address assistants connect to is `OCTOPROX_PUBLIC_URL` with `/mcp` added. Browser-based clients need their origin in `OCTOPROX_CORS_ORIGINS`. Behind a load balancer, list it in `OCTOPROX_GEO_ECHO_TRUSTED_PROXIES` (see [IP Attribution](#ip-attribution)), so that the per-address limits on refused tokens and on app sign-in count each client's address rather than the balancer's.
+
 ## Database Configuration
 
 Octoprox uses PostgreSQL for persistent storage. The api, controller and worker connect to it (and role `all`); gateways and echo never do.
@@ -343,7 +356,7 @@ In a cluster each role reads only part of the settings. Give each what it reads,
 | Database (`OCTOPROX_DB_*`, `PGSSLMODE`, `PGSSLROOTCERT`) | yes | | yes | yes | |
 | `OCTOPROX_REDIS_URL`, `OCTOPROX_REDIS_REQUEST_TIMEOUT` | yes | yes | yes | yes | |
 | `OCTOPROX_INTERNAL_SECRET` | yes | yes | yes | | |
-| `OCTOPROX_JWT_SECRET`, `OCTOPROX_JWT_EXPIRY_HOURS`, `OCTOPROX_AUTH_*`, `OCTOPROX_PUBLIC_URL`, `OCTOPROX_INVITE_TOKEN_EXPIRY_HOURS`, `OCTOPROX_CORS_ORIGINS` | yes | | | | |
+| `OCTOPROX_JWT_SECRET`, `OCTOPROX_JWT_EXPIRY_HOURS`, `OCTOPROX_AUTH_*`, `OCTOPROX_PUBLIC_URL`, `OCTOPROX_INVITE_TOKEN_EXPIRY_HOURS`, `OCTOPROX_CORS_ORIGINS`, `OCTOPROX_MCP_*` | yes | | | | |
 | `OCTOPROX_PROXY_PUBLIC_URL` | yes | | | | |
 | `OCTOPROX_INTERNAL_API_URL` | | yes | | | |
 | `server.proxy_port` | yes (the Connect page's default) | yes | | | |

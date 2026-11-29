@@ -35,9 +35,10 @@ from api.db.repository import (
 from api.geo.models import META_GEO_COUNTRY, ExitCoverage
 from api.models.connector import ConnectorRow, ProxyTarget, TrafficUsage
 from api.models.metrics import ScalingView
-from api.models.project import PoolCounts, ProjectLoad, ProjectView
+from api.models.project import LOAD_RANGES, PoolCounts, ProjectLoad, ProjectView
 from api.models.proxy import ProxyListView, ProxyStatus, ProxyView
 from api.providers.sdk.provider import DescriptorProvider
+from api.services.errors import InputRejectedError, NotFoundError
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
@@ -48,6 +49,8 @@ if TYPE_CHECKING:
     from api.feed.state import RuntimeStateReader
     from api.models.connector import CloudConnectorConfig, Connector
     from api.models.credential import Credential
+    from api.models.metrics import MetricsRange
+    from api.models.project import Project
     from api.models.proxy import Proxy
     from api.providers.registry import ProviderRegistry
 
@@ -153,12 +156,20 @@ class RuntimeView:
         pools = await self.pools(held)
         return ProjectView.of(project, counts.get(project_id), pools.pool({c.id for c in connectors}))
 
-    async def load(self, buckets: int, bucket_seconds: int) -> list[ProjectLoad]:
-        """Every project's load over the last ``buckets`` buckets of ``bucket_seconds``, oldest project first.
+    async def find_project(self, ref: str) -> Project:
+        """The project ``ref`` names: its id or its exact name first, then its name in any case."""
+        async with self._session_factory() as session:
+            projects = await ProjectRepository(session).get_all()
+        return _by_ref(projects, ref, "project")
+
+    async def load(self, window: MetricsRange) -> list[ProjectLoad]:
+        """Every project's load over ``window`` in its buckets (``LOAD_RANGES``), oldest project first.
 
         The counters and the trend are the flushed history alone: a flush holds the minute before it, so every bucket
         holds its own span's traffic and the newest ends at the last flush, at most a minute ago; the rate covers now.
         """
+        span, bucket_seconds = LOAD_RANGES[window]
+        buckets = int(span.total_seconds()) // bucket_seconds
         now = utc_now()
         async with self._session_factory() as session:
             projects = await ProjectRepository(session).get_all()
@@ -261,6 +272,12 @@ class RuntimeView:
             for c in sorted(connectors, key=lambda c: (c.created_at, c.id))
         ]
 
+    async def find_connector(self, project_id: str, ref: str) -> Connector:
+        """The project's connector ``ref`` names: its id or its exact name first, then its name in any case."""
+        async with self._session_factory() as session:
+            connectors = await ConnectorRepository(session).get_by_project(project_id)
+        return _by_ref(connectors, ref, "connector")
+
     async def connector(self, project_id: str, connector_id: str) -> ConnectorRow | None:
         """One connector of a project with its pool, target and traffic; None when the project has no such connector."""
         now = utc_now()
@@ -319,6 +336,23 @@ class RuntimeView:
             if view.proxy.status == ProxyStatus.HEALTHY and not view.quarantined and view.proxy.connector_id in routable
         )
         return ProxyListView(proxies=views, healthy=healthy)
+
+    async def quarantined_proxies(self, project_id: str, connector_id: str) -> list[ProxyView]:
+        """The connector's proxies a rate limit has in quarantine now, the longest left first; none while Redis cannot
+        be read or when the project has no such connector."""
+        now = utc_now()
+        quarantined = await self.quarantined()
+        if not quarantined:
+            return []
+        async with self._session_factory() as session:
+            connector = await ConnectorRepository(session).get_in_project(project_id, connector_id)
+            if connector is None:
+                return []
+            rows = [p for p in await ProxyRepository(session).get_many(quarantined) if p.connector_id == connector_id]
+            totals = await MetricsRepository(session).get_totals(PROXY_WINDOWS, [p.id for p in rows])
+        views = await self._proxy_views(rows, {connector.id: connector}, totals, now)
+        held = [view for view in views if view.quarantined]
+        return sorted(held, key=lambda view: -view.quarantine_remaining_seconds)
 
     async def proxy(self, project_id: str, proxy_id: str) -> ProxyView | None:
         """One proxy of a project with its runtime state; None when the project has no such proxy."""
@@ -460,3 +494,15 @@ def _sizes(counts: Iterable[ConnectorStatusCount]) -> Counter[str]:
     for row in counts:
         sizes[row.connector_id] += row.count
     return sizes
+
+
+def _by_ref[T: (Project, Connector)](rows: Sequence[T], ref: str, kind: str) -> T:
+    """The row ``ref`` names best by its ``match_rank``; NotFoundError offering the known names, or InputRejectedError
+    when several rows match only in another case."""
+    rank = max((row.match_rank(ref) for row in rows), default=0)
+    if not rank:
+        raise NotFoundError.unknown(kind, ref, (row.name for row in rows))
+    named = [row for row in rows if row.match_rank(ref) == rank]
+    if len(named) > 1:
+        raise InputRejectedError.ambiguous(kind, ref, (row.name for row in named))
+    return named[0]

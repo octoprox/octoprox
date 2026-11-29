@@ -17,6 +17,8 @@ Octoprox has three ways into the management API and the dashboard. Every one of 
 | Sign in with Google, Microsoft or GitHub | Anyone the admin added with the email they use at that provider | Administration, Sign-in |
 | Personal access token | Scripts, CI jobs and API clients, acting as a user or a [service account](#service-accounts) | Account, from your name in the sidebar (or the user's inspector under Administration, Users, for an admin) |
 
+AI assistants such as Claude, ChatGPT and Cursor have a way in of their own, at `/mcp` and nowhere else: a token made for them, or an app connected by signing in from the app. See [AI Assistants (MCP)]({{ site.baseurl }}/mcp).
+
 Proxy traffic on port 8080 is unrelated: proxy clients authenticate with a project's credentials, which have nothing to do with who may open the dashboard.
 
 ## Sign in with a provider
@@ -98,6 +100,7 @@ A refused password sign-in answers `Invalid username or password` whatever the c
 A token lets a script call the API as a user without a password and without the browser round trip, which also makes it the way in for anyone who signs in through a provider.
 
 - **Create one** under Account, API tokens. Give it a name (what will use it) and an expiry: 30 days, 90 days, a year, or never. The secret is shown once; copy it then. Octoprox keeps only a hash.
+- **Choose what it is for.** **Scripts (API)**, the default, works with the API. **AI assistant (MCP)** makes a token that works only at `/mcp`, where no other token works, and that the API refuses with `403`; its expiry starts at 90 days, and the dialog then shows the setup for each assistant. The choice is fixed when the token is made, and the list marks such tokens **MCP**. See [Tokens for assistants]({{ site.baseurl }}/mcp#tokens-for-assistants).
 - **Send it** as a bearer token, exactly like the token the login endpoint returns:
 
   ```bash
@@ -107,6 +110,7 @@ A token lets a script call the API as a user without a password and without the 
 - **It acts as the user is right now.** The role and the active flag are read from the user on every call, so a role change takes effect immediately and disabling the user ends the token at once. This is unlike a session token from a password login, which carries its role until it expires.
 - **Revoke it** from the same list. The next call made with it gets 401. A token cannot create other tokens: something that leaked one should not be able to breed replacements that outlive its revocation.
 - **Automation** that should not run under a person's name gets a [service account](#service-accounts) and its own tokens.
+- **Connected apps** that signed in from the app, such as claude.ai and ChatGPT, are listed with the tokens: the app's name, the site that vouches for it, and *connected until* a date 30 days after the app was last used. **Disconnect** ends one at once. See [Connect an app with just the address]({{ site.baseurl }}/mcp#connect-an-app-with-just-the-address).
 
 The Users inspector shows every token a person holds, when each was last used and when it expires, so an admin can confirm nothing outlives a departure. A token's first authenticated call sets its last use even when that call is refused, such as a viewer's token trying a write; later calls move it at most once a minute.
 
@@ -121,6 +125,8 @@ A service account is a user for a program rather than a person: a scraper, a CI 
 3. **Send the token** as a bearer token, like any other.
 
 Give it the lowest role that does the job: a viewer's token reads everything and changes no setting, and it can send [exit reports]({{ site.baseurl }}/exit-reputation#reporting-exits), which steer routing where the project's exit reputation avoids, so a scraper that reports the requests sites blocked needs no more. The role and the active flag are read on every call, so a new role applies to the next call, and turning the account off refuses its tokens until it is turned back on. Deleting it deletes its tokens.
+
+A service account can hold tokens for AI assistants too, which is how an assistant gets read-only access with a viewer account (see [A read-only assistant]({{ site.baseurl }}/mcp#a-read-only-assistant)). It cannot connect an app by signing in: only a person can.
 
 The *Service accounts* list shows each account's role, how many tokens it holds and when one of them was last used. Its History shows who added it and every change to it, and on Octoprox Enterprise every token issued to it, used for the first time or revoked.
 
@@ -177,5 +183,6 @@ To get a license, [get in touch]({{ site.baseurl }}/enterprise#get-in-touch). [O
 ## Reference
 
 - Settings: `OCTOPROX_PUBLIC_URL` in [Configuration]({{ site.baseurl }}/configuration).
+- AI assistants, their tokens and connected apps: [AI Assistants (MCP)]({{ site.baseurl }}/mcp).
 - API: the sign-in, provider and token endpoints in the [API reference]({{ site.baseurl }}/api#authentication), and the license and Activity endpoints under [Audit Log]({{ site.baseurl }}/api#audit-log).
 - Redis keys `o6:sso:state:*` (ten minutes) and `o6:sso:login_code:*` (one minute) are the only state a sign-in keeps outside the database. The browser carries the same state in a short-lived cookie (`octoprox_sso_state`, scoped to the sign-in endpoints) so a callback can only complete in the browser that started it. An `o6:sso:login_code:*` entry is named by a digest of the one-time code and holds the token sealed with a key drawn from the code, so reading Redis yields no sign-in.

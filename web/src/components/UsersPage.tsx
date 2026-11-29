@@ -646,7 +646,7 @@ function ServiceAccountPanel({ account, onClose, onDelete, onSaved, onCreated }:
           </p>
         )}
       </form>
-      {account && <ApiTokensPanel userId={account.id} />}
+      {account && <ApiTokensPanel userId={account.id} serviceAccount />}
       {account && (
         <InspectorSection title="Details">
           <KeyValue label="Created" value={formatDateTime(account.created_at)} />

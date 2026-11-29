@@ -9,8 +9,8 @@ Each write is one transaction, announced after its commit when it changed a row,
 from __future__ import annotations
 
 import re
-from collections.abc import Collection, Iterable, Mapping, Sequence
-from typing import TYPE_CHECKING, Any, NamedTuple
+from collections.abc import Awaitable, Collection, Iterable, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
 import structlog
 
@@ -20,15 +20,18 @@ from api.db.repository import ConnectorRepository, ProjectRepository, ProxyRepos
 from api.db.streams import ChangeKind, RuntimeSignal
 from api.geo.attributor import ProxyAttributor
 from api.geo.models import MANUAL_SOURCE, META_COUNTRY, META_COUNTRY_SOURCE
+from api.models.audit import AuditAction
 from api.models.credential import CredentialType
 from api.models.location import set_manual_location
 from api.models.proxy import (
+    MAX_QUARANTINE_LIFTS,
     Proxy,
     ProxyCreate,
     ProxyProtocol,
     ProxyStatus,
     ProxyUpdate,
     ProxyUpload,
+    QuarantineLift,
     UploadError,
     metadata_diff,
 )
@@ -254,23 +257,52 @@ class ProxyService:
             await self._jobs.request_now(JobKind.SCALE, [connector.id])
         await self._alerts.request(project_id)
 
-    async def unquarantine(self, project_id: str, proxy_id: str) -> None:
-        """Lift a proxy's quarantine and empty its rate window; refused, touching nothing, when it was not quarantined.
-
-        Both go in one MULTI with the runtime entry announcing them, so gateways route to the proxy again within moments.
-        """
-        async with self._session_factory() as session:
-            if await ProxyRepository(session).get_in_project(project_id, proxy_id) is None:
-                raise NotFoundError("Proxy not found")
-        if await self._redis.client.zscore(QUARANTINE_KEY, proxy_id) is None:
+    async def unquarantine(self, project_id: str, proxy_id: str, actor: Actor) -> None:
+        """Lift a proxy's quarantine as :meth:`lift_quarantines` does; refused, touching nothing, when the project has
+        no such proxy or it was not quarantined."""
+        lift = await self.lift_quarantines(project_id, actor, proxy_ids=[proxy_id])
+        if lift.not_found:
+            raise NotFoundError("Proxy not found")
+        if lift.not_quarantined:
             raise WriteRejectedError("Proxy is not quarantined")
-        pipe = self._redis.client.pipeline(transaction=True)
-        pipe.zrem(QUARANTINE_KEY, proxy_id)
-        pipe.delete(PROXY_REQUESTS_KEY.format(proxy_id=proxy_id))
-        RuntimeSignal.QUARANTINE.append(pipe, proxy_id)
-        await pipe.execute()
-        logger.info("Proxy manually unquarantined", proxy_id=proxy_id)
-        await self._alerts.request(project_id)
+
+    async def lift_quarantines(
+        self,
+        project_id: str,
+        actor: Actor,
+        *,
+        proxy_ids: Collection[str] = (),
+        connector_id: str | None = None,
+        limit: int = MAX_QUARANTINE_LIFTS,
+    ) -> QuarantineLift:
+        """Lift the quarantines of the project's proxies ``proxy_ids``, or with ``connector_id`` of up to ``limit`` of
+        that connector's, the longest left first, empty their rate windows and record each lift in History.
+
+        One MULTI lifts them all with the runtime entry announcing them, so gateways route to them again within moments.
+        """
+        asked = sorted(set(proxy_ids))
+        rows, ends = await self._quarantine_ends(project_id, asked, connector_id)
+        held = sorted((p for p in rows if p.id in ends), key=lambda p: (-ends[p.id], p.id))
+        lifted = held[:limit]
+        if lifted:
+            ids = [p.id for p in lifted]
+            pipe = self._redis.client.pipeline(transaction=True)
+            pipe.zrem(QUARANTINE_KEY, *ids)
+            pipe.delete(*(PROXY_REQUESTS_KEY.format(proxy_id=proxy_id) for proxy_id in ids))
+            RuntimeSignal.QUARANTINE.append(pipe, *ids)
+            await pipe.execute()
+            async with self._session_factory() as session:
+                await actor.acted_on(session, AuditAction.UNQUARANTINED, lifted, project_id=project_id)
+                await session.commit()
+            logger.info("Proxies manually unquarantined", proxy_ids=ids)
+            await self._alerts.request(project_id)
+        found = {p.id for p in rows}
+        return QuarantineLift(
+            lifted=[p.id for p in lifted],
+            not_quarantined=[p.id for p in rows if p.id not in ends],
+            not_found=[proxy_id for proxy_id in asked if proxy_id not in found],
+            remaining=len(held) - len(lifted),
+        )
 
     # --- The jobs' writes -------------------------------------------------------------------
 
@@ -407,6 +439,27 @@ class ProxyService:
         if connector.credential_type != CredentialType.STATIC_PROXY_PROVIDER.value:
             raise WriteRejectedError(refusal)
         return connector
+
+    async def _quarantine_ends(
+        self, project_id: str, asked: Sequence[str], connector_id: str | None
+    ) -> tuple[list[Proxy], dict[str, float]]:
+        """The project's proxies ``asked`` for, or with ``connector_id`` that connector's in quarantine, and when each
+        one in quarantine comes out (epoch seconds)."""
+        if connector_id is None:
+            rows = await self._project_proxies(project_id, asked)
+            scores = await self._redis.client.zmscore(QUARANTINE_KEY, [p.id for p in rows]) if rows else []
+            return rows, {p.id: end for p, end in zip(rows, scores, strict=True) if end is not None}
+        entries = await cast(
+            "Awaitable[list[tuple[str, float]]]", self._redis.client.zrange(QUARANTINE_KEY, 0, -1, withscores=True)
+        )
+        ends = dict(entries)
+        return [p for p in await self._project_proxies(project_id, ends) if p.connector_id == connector_id], ends
+
+    async def _project_proxies(self, project_id: str, proxy_ids: Iterable[str]) -> list[Proxy]:
+        """The proxies among ``proxy_ids`` that the project's connectors hold, in id order, in one statement."""
+        async with self._session_factory() as session:
+            found = await ProxyRepository(session).get_many_with_connectors(proxy_ids)
+        return [proxy for proxy, connector, _ in found if connector.project_id == project_id]
 
     @staticmethod
     async def _connectors(session: AsyncSession, connector_ids: Iterable[str]) -> dict[str, Connector]:

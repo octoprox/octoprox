@@ -5,6 +5,8 @@ set -e
 # Usage: ./scripts/release.sh [major|minor|patch]
 
 VERSION_FILE="pyproject.toml"
+# The MCP Registry entry, released at the same version
+SERVER_FILE="server.json"
 
 # Colors for output
 RED='\033[0;31m'
@@ -54,6 +56,14 @@ CURRENT_VERSION=$(grep -E '^version = "' "$VERSION_FILE" | sed 's/version = "\(.
 
 if [ -z "$CURRENT_VERSION" ]; then
     echo -e "${RED}Error: Could not find version in $VERSION_FILE${NC}"
+    exit 1
+fi
+
+# server.json's top-level version (the only key at two-space indent) must match
+SERVER_VERSION=$(grep -E '^  "version": "' "$SERVER_FILE" | sed 's/^  "version": "\([^"]*\)".*/\1/')
+
+if [ "$SERVER_VERSION" != "$CURRENT_VERSION" ]; then
+    echo -e "${RED}Error: $SERVER_FILE has version '$SERVER_VERSION' but $VERSION_FILE has $CURRENT_VERSION${NC}"
     exit 1
 fi
 
@@ -132,8 +142,12 @@ rm -rf "$NOTES_DIR"
 sed -i.bak "s/^version = \".*\"/version = \"$NEW_VERSION\"/" "$VERSION_FILE"
 rm -f "$VERSION_FILE.bak"
 
+# Update the top-level version in server.json, leaving the rest of the file as it is
+sed -i.bak "s/^  \"version\": \"[^\"]*\"/  \"version\": \"$NEW_VERSION\"/" "$SERVER_FILE"
+rm -f "$SERVER_FILE.bak"
+
 # Commit the version bump with its release notes
-git add "$VERSION_FILE" docs/_data/releases.yml
+git add "$VERSION_FILE" "$SERVER_FILE" docs/_data/releases.yml
 git commit -m "Bump version to $NEW_VERSION"
 
 # Create tag

@@ -656,6 +656,17 @@ class TestConnectInfo:
         data = self._get(authenticated_client, created_project, sessid="a:b")
         assert data["error"] == "A session ID cannot contain a colon" and data["routes"] == []
 
+    def test_a_tag_is_composed_last_and_refused_as_a_session_is(
+        self, authenticated_client: TestClient, created_project: dict[str, Any]
+    ) -> None:
+        username = created_project["username"]
+        data = self._get(authenticated_client, created_project, country="us", sessid="s1", tag=" job-42 ")
+        assert (data["username"], data["error"]) == (f"{username}-cc-us-sessid-s1-tag-job-42", None)
+        data = self._get(authenticated_client, created_project, tag="a:b")
+        assert (data["error"], data["routes"]) == ("A tag cannot contain a colon", [])
+        assert data["username"] == f"{username}-tag-a:b"
+        assert "cannot contain -cc-" in self._get(authenticated_client, created_project, tag="x-sessid-y")["error"]
+
     def test_routes_preview_the_pool_as_a_gateway_would_route_it(
         self,
         authenticated_client: TestClient,

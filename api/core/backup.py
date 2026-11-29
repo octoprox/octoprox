@@ -225,9 +225,10 @@ _ENTITY_SPECS: tuple[_EntitySpec, ...] = (
     _EntitySpec("users", UserModel),
     # Who signs in how: linked provider accounts and personal access tokens
     # reference users, so they come right after; the providers themselves
-    # are global.
+    # are global. App connections stay behind: each is bound to this
+    # install's public URL and key, and its app signs in again.
     _EntitySpec("auth_identities", AuthIdentityModel),
-    _EntitySpec("api_tokens", ApiTokenModel),
+    _EntitySpec("api_tokens", ApiTokenModel, only=ApiTokenModel.oauth_client_id.is_(None)),
     _EntitySpec("auth_providers", AuthProviderModel),
     _EntitySpec("projects", ProjectModel),
     _EntitySpec("credentials", CredentialModel),

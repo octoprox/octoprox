@@ -15,9 +15,9 @@ const PAGE_SIZE = 50
 // Longer values show their start, and the rest on request.
 const FOLD_AT = 200
 
-// The personal access token the actor acted through, by name and ID, is about the actor rather than the action:
-// its name shows beside the actor instead of as a row.
-const ACTOR_DETAILS = new Set(['auth_token', 'auth_token_id'])
+// The personal access token the actor acted through, by name and ID, and whether it was an AI assistant's, are about
+// the actor rather than the action: they show beside the actor instead of as rows.
+const ACTOR_DETAILS = new Set(['auth_token', 'auth_token_id', 'channel'])
 
 /**
  * An entity's History, newest first, a page at a time. Inspectors mount it only while its tab is chosen,
@@ -79,6 +79,7 @@ export function AuditEntryView({ entry }: { entry: AuditEntry }) {
           <span className="min-w-0 wrap-break-word text-fg-muted">
             by <span className="font-medium text-fg">{entry.actor}</span>
             {typeof token === 'string' && token && <> with token <span className="font-medium text-fg">{token}</span></>}
+            {entry.details.channel === 'mcp' && ' through an AI assistant'}
           </span>
         )}
         <time dateTime={entry.created_at} title={formatDateTime(entry.created_at)} className="ml-auto text-xs text-fg-subtle whitespace-nowrap">

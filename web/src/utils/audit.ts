@@ -32,6 +32,7 @@ export const ACTION_LABELS: Record<string, string> = {
   traffic_reset: 'Traffic reset',
   muted: 'Muted',
   unmuted: 'Unmuted',
+  unquarantined: 'Unquarantined',
   invited: 'Invited',
   invite_reissued: 'Invite reissued',
   rotated: 'Rotated',
@@ -47,7 +48,7 @@ export type ActionTone = 'green' | 'blue' | 'red' | 'gray'
 
 const ACTION_TONES: Record<string, ActionTone> = {
   created: 'green', imported: 'green', invited: 'green', signed_in: 'green', token_issued: 'green',
-  updated: 'blue', traffic_reset: 'blue', invite_reissued: 'blue', rotated: 'blue', unmuted: 'blue',
+  updated: 'blue', traffic_reset: 'blue', invite_reissued: 'blue', rotated: 'blue', unmuted: 'blue', unquarantined: 'blue',
   deleted: 'red', sign_in_failed: 'red', token_revoked: 'red', identity_unlinked: 'red',
   muted: 'gray',
 }

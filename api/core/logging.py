@@ -4,10 +4,11 @@
 """Logging for Octoprox: one formatter for the lines of structlog and of the standard library, as console text or JSON.
 
 Every line carries the request context bound with ``structlog.contextvars`` and the ``instance`` and ``role`` of the
-process that wrote it; ``error_text`` is how a line names an error.
+process that wrote it; ``error_text`` is how a line names an error, and ``scrubbed`` how text from elsewhere is quoted.
 """
 
 import logging
+import re
 import sys
 from typing import Any
 
@@ -20,6 +21,12 @@ UVICORN_LOGGERS = ("uvicorn", "uvicorn.error", "uvicorn.access")
 
 # Paths the kubelet, the load balancers and Prometheus poll every few seconds.
 PROBE_PATHS = frozenset({"/health", "/live", "/ready", "/metrics"})
+
+# The query of any URL an error text quotes (rnet names the full request URL),
+# and the credentials of one (scheme://user:password@host): where tokens and
+# passwords travel, so neither is quoted on.
+_URL_QUERY = re.compile(r"(https?://[^\s\"'?#]*)\?[^\s\"']*")
+_URL_CREDENTIALS = re.compile(r"([a-z][a-z0-9+.-]*://)[^\s/@\"']+@", re.IGNORECASE)
 
 
 class _DropProbeAccess(logging.Filter):
@@ -131,6 +138,8 @@ def setup_logging(
     # within minutes.
     quiet = level != "DEBUG"
     logging.getLogger("httpx").setLevel(logging.WARNING if quiet else logging.NOTSET)
+    # The MCP library's stateless transport logs "Terminating session: None" for every /mcp request.
+    logging.getLogger("mcp.server.streamable_http").setLevel(logging.WARNING if quiet else logging.NOTSET)
     access_logger = logging.getLogger("uvicorn.access")
     if quiet:
         access_logger.addFilter(_PROBE_FILTER)
@@ -167,3 +176,8 @@ def error_text(error: BaseException) -> str:
 def error_label(error: BaseException) -> str:
     """How the job stats and a failed task's state name ``error``: its type's name, then its text."""
     return f"{type(error).__name__}: {error}"
+
+
+def scrubbed(text: str) -> str:
+    """``text`` without the credentials or the query of any URL it quotes."""
+    return _URL_QUERY.sub(r"\1", _URL_CREDENTIALS.sub(r"\1", text))

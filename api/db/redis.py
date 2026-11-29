@@ -180,6 +180,33 @@ SSO_STATE_KEY = KEY_PREFIX + "sso:state:{state}"
 SSO_STATE_TTL_SECONDS = 600
 SSO_LOGIN_CODE_KEY = KEY_PREFIX + "sso:login_code:{digest}"
 SSO_LOGIN_CODE_TTL_SECONDS = 60
+# AI assistants (api.mcp). The requests one bearer made to /mcp in one fixed
+# window (epoch seconds // 60), filed under the token's hash so the count
+# comes before any token lookup: INCR and EXPIRE in one MULTI on every request
+# any api serves, so the limit holds across apis. The refused window counts
+# one source address's requests whose token was refused; once it is full,
+# that source is answered without a lookup until the window ends. Each count
+# goes its TTL after its window's last hit.
+MCP_REQUESTS_KEY = KEY_PREFIX + "mcp:requests:{token_hash}:{window}"
+MCP_REQUESTS_TTL_SECONDS = 120
+MCP_REFUSED_KEY = KEY_PREFIX + "mcp:refused:{source}:{window}"
+MCP_REFUSED_TTL_SECONDS = 120
+# App sign-in for AI apps (api.oauth), whose lifetimes it owns. A sign-in
+# waiting for the person's answer, filed under its random request id; the
+# grant an approved sign-in's one-time code stands for, filed under a digest
+# of the code, never the code; and a spent code's grant, so a second try
+# disconnects the app. A client document fetched for app sign-in, filed under
+# a digest of its URL. The sign-in windows count one source address's
+# requests to one /oauth endpoint in a fixed window (epoch seconds // 600),
+# and the client documents every api fetched; each count goes its TTL after
+# its window's last hit.
+MCP_CONSENT_KEY = KEY_PREFIX + "mcp:consent:{request_id}"
+MCP_CODE_KEY = KEY_PREFIX + "mcp:code:{digest}"
+MCP_SPENT_CODE_KEY = KEY_PREFIX + "mcp:spent_code:{digest}"
+MCP_CLIENT_DOC_KEY = KEY_PREFIX + "mcp:client_doc:{digest}"
+MCP_SIGN_IN_LIMIT_KEY = KEY_PREFIX + "mcp:sign_in_limit:{endpoint}:{source}:{window}"
+MCP_DOCUMENT_FETCHES_KEY = KEY_PREFIX + "mcp:document_fetches:{window}"
+MCP_SIGN_IN_LIMIT_TTL_SECONDS = 1200
 # What the last update check found (api.core.releases.LatestRelease JSON):
 # the release notes octoprox.com lists and when the worker's update_check job
 # fetched them. Replaced by each successful check, read by the api.
@@ -389,6 +416,8 @@ REDIS_KEY_GROUPS: tuple[tuple[str, str], ...] = (
     # The fake-IP names, addresses and counter.
     (KEY_PREFIX + "tunnel:", "Tunnel devices"),
     (KEY_PREFIX + "sso:", "Sign-in flows"),
+    # The /mcp windows and app sign-in's keys.
+    (KEY_PREFIX + "mcp:", "AI assistants (MCP)"),
     (LATEST_RELEASE_KEY, "Update check"),
     # ALERT_CHECK_KEY and ALERT_INSTALL_SEEN_KEY.
     (KEY_PREFIX + "alerts:", "Alerts"),

@@ -35,7 +35,10 @@ from api.services.errors import NotFoundError, WriteRejectedError
 from api.services.proxies import ProxyService, StatusMove, SyncEdit
 from tests.conftest import queued_job_keys
 from tests.services.conftest import (
+    ACTOR_NAME,
     OXYLABS_POOL,
+    REQUEST_ID,
+    STATIC,
     Connect,
     Executed,
     Witness,
@@ -343,7 +346,7 @@ class TestUpdate:
         with pytest.raises(NotFoundError, match="Proxy not found"):
             await proxy_service.remove(other_project.id, manual.id, actor)
         with pytest.raises(NotFoundError, match="Proxy not found"):
-            await proxy_service.unquarantine(other_project.id, manual.id)
+            await proxy_service.unquarantine(other_project.id, manual.id, actor)
 
 
 class TestDelete:
@@ -566,13 +569,13 @@ class TestApplySync:
 
 class TestUnquarantine:
     async def test_lifts_the_quarantine_and_empties_the_rate_window(
-        self, proxy_service: ProxyService, project: Project, manual: Proxy, redis_client: RedisClient
+        self, proxy_service: ProxyService, project: Project, manual: Proxy, redis_client: RedisClient, actor: Actor
     ) -> None:
         window = PROXY_REQUESTS_KEY.format(proxy_id=manual.id)
         await redis_client.client.zadd(QUARANTINE_KEY, {manual.id: time.time() + 600, "other": time.time() + 600})
         await redis_client.client.zadd(window, {"r1": time.time()})
 
-        await proxy_service.unquarantine(project.id, manual.id)
+        await proxy_service.unquarantine(project.id, manual.id, actor)
 
         assert await redis_client.client.zrange(QUARANTINE_KEY, 0, -1) == ["other"]
         assert await redis_client.client.exists(window) == 0
@@ -587,27 +590,147 @@ class TestUnquarantine:
         manual: Proxy,
         redis_client: RedisClient,
         pipelines: Executed,
+        actor: Actor,
     ) -> None:
         """Never one without the other: an entry without the lift, or a lift the controller is never told of."""
         await redis_client.client.zadd(QUARANTINE_KEY, {manual.id: time.time() + 600})
 
-        await proxy_service.unquarantine(project.id, manual.id)
+        await proxy_service.unquarantine(project.id, manual.id, actor)
 
         # The project's alert check follows, a MULTI of its own.
         assert pipelines == [(True, ["ZREM", "DEL", "XADD"]), (True, ["HSET", "EXPIRE", "XADD"])]
 
     async def test_a_proxy_not_quarantined_is_left_alone(
-        self, proxy_service: ProxyService, project: Project, manual: Proxy, redis_client: RedisClient
+        self, proxy_service: ProxyService, project: Project, manual: Proxy, redis_client: RedisClient, actor: Actor
     ) -> None:
         """A refused lift changes nothing: its rate window keeps counting, and the controller is not woken."""
         window = PROXY_REQUESTS_KEY.format(proxy_id=manual.id)
         await redis_client.client.zadd(window, {"r1": time.time()})
 
         with pytest.raises(WriteRejectedError, match="Proxy is not quarantined"):
-            await proxy_service.unquarantine(project.id, manual.id)
+            await proxy_service.unquarantine(project.id, manual.id, actor)
 
         assert await redis_client.client.exists(window) == 1
         assert await runtime_entries(redis_client) == []
+
+    async def test_history_records_the_lift(
+        self,
+        proxy_service: ProxyService,
+        project: Project,
+        manual: Proxy,
+        redis_client: RedisClient,
+        sessions: async_sessionmaker[AsyncSession],
+        actor: Actor,
+    ) -> None:
+        await redis_client.client.zadd(QUARANTINE_KEY, {manual.id: time.time() + 600})
+
+        await proxy_service.unquarantine(project.id, manual.id, actor)
+
+        _created, entry = await audit_entries(sessions, manual.id)
+        assert (entry.action, entry.entity_type, entry.entity_name, entry.project_id) == (
+            "unquarantined", "proxy", "10.0.0.1:8080", project.id
+        )
+        assert (entry.actor, entry.request_id, entry.changes, entry.details) == (ACTOR_NAME, REQUEST_ID, {}, {})
+
+
+class TestLiftQuarantines:
+    @staticmethod
+    async def _added(proxy_service: ProxyService, project: Project, connector: Connector, actor: Actor, host: str) -> Proxy:
+        return await proxy_service.create(project.id, ProxyCreate(host=host, port=8080, connector_id=connector.id), actor)
+
+    async def test_the_proxies_named_say_what_became_of_each(
+        self,
+        proxy_service: ProxyService,
+        connect: Connect,
+        project: Project,
+        other_project: Project,
+        static_connector: Connector,
+        manual: Proxy,
+        redis_client: RedisClient,
+        actor: Actor,
+    ) -> None:
+        free = await self._added(proxy_service, project, static_connector, actor, "10.0.0.2")
+        theirs = await self._added(proxy_service, other_project, await connect(other_project, "Theirs", STATIC), actor, "10.9.9.9")
+        ends = {manual.id: time.time() + 600, theirs.id: time.time() + 600}
+        await redis_client.client.zadd(QUARANTINE_KEY, ends)
+
+        lift = await proxy_service.lift_quarantines(
+            project.id, actor, proxy_ids=[manual.id, free.id, theirs.id, "nope", manual.id]
+        )
+
+        assert (lift.lifted, lift.not_quarantined, lift.remaining) == ([manual.id], [free.id], 0)
+        assert sorted(lift.not_found) == sorted([theirs.id, "nope"])
+        # Another project's quarantine is never touched.
+        assert await redis_client.client.zrange(QUARANTINE_KEY, 0, -1) == [theirs.id]
+
+    async def test_a_connector_s_longest_left_go_first_up_to_the_limit(
+        self,
+        proxy_service: ProxyService,
+        connect: Connect,
+        project: Project,
+        static_connector: Connector,
+        manual: Proxy,
+        redis_client: RedisClient,
+        actor: Actor,
+    ) -> None:
+        later = await self._added(proxy_service, project, static_connector, actor, "10.0.0.2")
+        latest = await self._added(proxy_service, project, static_connector, actor, "10.0.0.3")
+        await self._added(proxy_service, project, static_connector, actor, "10.0.0.4")
+        neighbour = await self._added(proxy_service, project, await connect(project, "Other ISP", STATIC), actor, "10.1.0.1")
+        now = time.time()
+        ends = {manual.id: now + 60, later.id: now + 300, latest.id: now + 600, neighbour.id: now + 900}
+        await redis_client.client.zadd(QUARANTINE_KEY, ends)
+
+        lift = await proxy_service.lift_quarantines(project.id, actor, connector_id=static_connector.id, limit=2)
+
+        assert (lift.lifted, lift.not_quarantined, lift.not_found, lift.remaining) == ([latest.id, later.id], [], [], 1)
+        assert sorted(await redis_client.client.zrange(QUARANTINE_KEY, 0, -1)) == sorted([manual.id, neighbour.id])
+        # One entry for both, which names neither, as a write of several rows announces itself.
+        assert await runtime_entries(redis_client) == [("quarantine", "")]
+
+    async def test_every_lift_is_one_history_insert_and_one_alert_check(
+        self,
+        proxy_service: ProxyService,
+        project: Project,
+        static_connector: Connector,
+        manual: Proxy,
+        redis_client: RedisClient,
+        sessions: async_sessionmaker[AsyncSession],
+        db_engine: AsyncEngine,
+        pipelines: Executed,
+        actor: Actor,
+    ) -> None:
+        other = await self._added(proxy_service, project, static_connector, actor, "10.0.0.2")
+        await redis_client.client.flushdb()
+        pipelines.clear()
+        await redis_client.client.zadd(QUARANTINE_KEY, {manual.id: time.time() + 600, other.id: time.time() + 300})
+
+        with audit_inserts(db_engine) as inserts:
+            await proxy_service.lift_quarantines(project.id, actor, connector_id=static_connector.id)
+
+        assert len(inserts) == 1
+        lifted = [(e.entity_id, e.action) for e in await audit_entries(sessions) if e.action == "unquarantined"]
+        assert sorted(lifted) == sorted([(manual.id, "unquarantined"), (other.id, "unquarantined")])
+        assert pipelines == [(True, ["ZREM", "DEL", "XADD"]), (True, ["HSET", "EXPIRE", "XADD"])]
+        assert await queued_job_keys(redis_client, JobKind.ALERTS) == [project.id]
+
+    async def test_nothing_in_quarantine_changes_nothing(
+        self,
+        proxy_service: ProxyService,
+        project: Project,
+        static_connector: Connector,
+        manual: Proxy,
+        redis_client: RedisClient,
+        sessions: async_sessionmaker[AsyncSession],
+        pipelines: Executed,
+        actor: Actor,
+    ) -> None:
+        lift = await proxy_service.lift_quarantines(project.id, actor, connector_id=static_connector.id)
+
+        assert (lift.lifted, lift.not_quarantined, lift.not_found, lift.remaining) == ([], [], [], 0)
+        assert pipelines == []
+        assert [e for e in await audit_entries(sessions) if e.action == "unquarantined"] == []
+        assert await queued_job_keys(redis_client, JobKind.ALERTS) == []
 
 
 class TestChangeEntries:

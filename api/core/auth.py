@@ -5,7 +5,7 @@
 
 from dataclasses import dataclass
 from datetime import timedelta
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 import structlog
 from fastapi import Depends, HTTPException, Request
@@ -14,10 +14,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.core import utc_now
 from api.core.api_tokens import hash_token, looks_like_token
+from api.core.audit import Actor, AuditLog
 from api.core.config import settings
 from api.core.session_tokens import verify_jwt
 from api.db.auth_repository import ApiTokenRepository
 from api.db.session import get_db
+from api.models.mcp import CallerSummary
 from api.models.user import UserRole
 from api.routes.common import audit_log_of
 from api.services.errors import ForbiddenError
@@ -25,6 +27,10 @@ from api.services.errors import ForbiddenError
 # A token's last use is stamped at most this often, so a busy script does
 # not turn every call into a write.
 _LAST_USED_GRANULARITY = timedelta(minutes=1)
+# Why /mcp refuses a bearer that is no MCP-only token.
+MCP_ONLY_REFUSAL = "Use a token made for AI assistants (MCP only)"
+# Why /mcp refuses an app's connection while app sign-in is off.
+APP_SIGN_IN_OFF = "App sign-in is off on this install; use a token made for AI assistants (MCP only)"
 
 # Bearer token - auto_error=False so we can provide custom error messages
 security = HTTPBearer(auto_error=False)
@@ -45,6 +51,8 @@ class CurrentUser:
     # The personal access token the caller authenticated with; None for a session JWT.
     token_id: str | None = None
     token_name: str | None = None
+    # That token is made for AI assistants: the caller came through /mcp.
+    mcp_only: bool = False
 
     def require_session(self, action: str) -> None:
         """Refuse an API-token caller a change to how a human gets in.
@@ -58,18 +66,45 @@ class CurrentUser:
         if self.auth_method == "token":
             raise ForbiddenError(f"Sign in to the UI or with a password to {action}")
 
+    def summary(self) -> CallerSummary:
+        """Who the caller is, as an MCP answer names them: no ids."""
+        return CallerSummary(username=self.username, role=self.role, token=self.token_name)
+
+    def actor(self, log: AuditLog, request_id: str | None) -> Actor:
+        """The caller as the actor of a request's changes: each entry names the token it came with, and the ``mcp``
+        channel for a token made for AI assistants, which works only at /mcp."""
+        details: dict[str, Any] = {}
+        if self.auth_method == "token":
+            details = {"auth_token": self.token_name, "auth_token_id": self.token_id}
+            if self.mcp_only:
+                details["channel"] = "mcp"
+        return log.actor(self.id, self.username, request_id, details=details)
+
 
 DbDep = Annotated[AsyncSession, Depends(get_db)]
 
 
-async def user_from_api_token(request: Request, session: AsyncSession, bearer: str) -> CurrentUser:
+class UnknownTokenError(HTTPException):
+    """The 401 for a bearer that names no token at all, as a guessed or revoked one does; REST answers it as any 401."""
+
+    def __init__(self) -> None:
+        super().__init__(status_code=401, detail="Invalid or expired token", headers={"WWW-Authenticate": "Bearer"})
+
+
+async def user_from_api_token(
+    request: Request, session: AsyncSession, bearer: str, *, at_mcp: bool = False, app_sign_in: bool = False
+) -> CurrentUser:
     """Resolve a personal access token to its user as the user is right now, read with the token in one statement.
 
-    Nothing is cached, so revoking the token, disabling the user or changing their role applies on the next call.
+    Nothing is cached, so revoking the token, disabling the user or changing their role applies on the next call; an
+    MCP-only token works only ``at_mcp``, where no other token does, and an app's connection only while ``app_sign_in``
+    is on.
     """
     tokens = ApiTokenRepository(session)
     found = await tokens.get_with_user(hash_token(bearer))
-    if found is None or found[0].expired:
+    if found is None:
+        raise UnknownTokenError()
+    if found[0].expired:
         raise HTTPException(
             status_code=401,
             detail="Invalid or expired token",
@@ -82,6 +117,13 @@ async def user_from_api_token(request: Request, session: AsyncSession, bearer: s
             detail="Account is disabled",
             headers={"WWW-Authenticate": "Bearer"},
         )
+    # Refused before the stamp, so a token used in the wrong place shows no use.
+    if token.mcp_only != at_mcp:
+        if at_mcp:
+            raise HTTPException(status_code=401, detail=MCP_ONLY_REFUSAL, headers={"WWW-Authenticate": "Bearer"})
+        raise HTTPException(status_code=403, detail="This token is for AI assistants and works only at /mcp")
+    if token.is_app_grant and not app_sign_in:
+        raise HTTPException(status_code=401, detail=APP_SIGN_IN_OFF, headers={"WWW-Authenticate": "Bearer"})
     now = utc_now()
     first = False
     if token.last_used_at is None:
@@ -102,6 +144,7 @@ async def user_from_api_token(request: Request, session: AsyncSession, bearer: s
         auth_method="token",
         token_id=token.id,
         token_name=token.name,
+        mcp_only=token.mcp_only,
     )
 
 

@@ -20,6 +20,7 @@ from api.core.workers import WorkerName
 from api.db.redis import CHANGES_STREAM_KEY
 from api.db.repository import ProjectRepository
 from api.db.streams import REF_FIELD, ChangeKind, FullRead
+from api.services.errors import InputRejectedError, NotFoundError
 
 if TYPE_CHECKING:
     from api.db.redis import RedisClient
@@ -127,6 +128,18 @@ class ProjectMap(ChangesFollower):
     def get(self, project_id: str) -> Project | None:
         """The project as last read; None for one Postgres did not hold then."""
         return self._projects.get(project_id)
+
+    def find(self, ref: str) -> Project:
+        """The project ``ref`` names best by its ``match_rank``, as last read; NotFoundError offering the known names, or
+        InputRejectedError when several match only in another case."""
+        projects = list(self._projects.values())
+        rank = max((project.match_rank(ref) for project in projects), default=0)
+        if not rank:
+            raise NotFoundError.unknown("project", ref, (project.name for project in projects))
+        named = [project for project in projects if project.match_rank(ref) == rank]
+        if len(named) > 1:
+            raise InputRejectedError.ambiguous("project", ref, (project.name for project in named))
+        return named[0]
 
     def _on_entries(self, key: str, entries: list[StreamEntry]) -> bool:
         """Note each project an entry names; True for an entry that names several or none, or a change to anything."""

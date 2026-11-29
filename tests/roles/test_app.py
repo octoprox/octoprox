@@ -69,6 +69,8 @@ class TestEveryRoleBoots:
         paths = {context.path for context in iter_route_contexts(app.routes)}
         assert {"/live", "/ready", "/health", "/metrics"} <= paths
         assert not any(path.startswith(("/api/", "/internal/", "/echo")) for path in paths)
+        # Nor AI assistant access: these roles never load the MCP library.
+        assert not any(path.startswith(("/mcp", "/oauth/", "/.well-known/")) for path in paths)
         # No web UI either: nothing answers an unknown path.
         assert "/{full_path:path}" not in paths
 
@@ -245,6 +247,81 @@ class TestWebUi:
 
         assert response.status_code == 404
         assert "outside the build" not in response.text and "the CA key" not in response.text
+
+    @pytest.mark.parametrize("built", [True, False])
+    def test_mcp_and_the_paths_around_it_are_not_the_web_ui_s(
+        self, build_app: Callable[..., FastAPI], dist: Path, tmp_path: Path, built: bool
+    ) -> None:
+        """Exact routes before the catch-all: POST reaches /mcp's auth chain, every other method is refused at once."""
+        with TestClient(build_app(Role.API, web_dist=dist if built else tmp_path / "missing")) as client:
+            posted = client.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+            assert (posted.status_code, posted.json()["detail"]) == (401, "Authentication required")
+            for method in ("GET", "DELETE"):
+                refused = client.request(method, "/mcp")
+                assert (refused.status_code, refused.headers["allow"], refused.json()) == (
+                    405, "POST", {"detail": "Method Not Allowed"}
+                ), method
+            for method in ("GET", "POST"):
+                well_known = client.request(method, "/.well-known/oauth-authorization-server")
+                assert (well_known.status_code, well_known.json()) == (404, {"detail": "Not Found"}), method
+            for path in ("/oauth/authorize", "/oauth/token", "/oauth/register", "/oauth/revoke"):
+                for method in ("GET", "POST"):
+                    signed_in = client.request(method, path)
+                    assert (signed_in.status_code, signed_in.json()) == (
+                        404, {"detail": "App sign-in is off on this install"}
+                    ), (method, path)
+            # The consent page of app sign-in is the web UI's, as is every other page; without a build, nothing is.
+            for page in ("/oauth/consent", "/projects/x"):
+                answer = client.get(page)
+                assert answer.text == "<html>app</html>" if built else answer.status_code == 404, page
+
+    def test_with_app_sign_in_on_its_paths_are_its_own(self, build_app: Callable[..., FastAPI], dist: Path) -> None:
+        with TestClient(build_app(Role.API, web_dist=dist, public_url="http://localhost")) as client:
+            metadata = client.get("/.well-known/oauth-authorization-server")
+            other = client.get("/.well-known/openid-configuration")
+            authorize = client.get("/oauth/authorize", follow_redirects=False)
+            token = client.post("/oauth/token")
+            fetched = [client.get(path) for path in ("/oauth/token", "/oauth/register", "/oauth/revoke")]
+            consent = client.get("/oauth/consent")
+
+        assert (metadata.status_code, metadata.json()["issuer"]) == (200, "http://localhost")
+        assert (other.status_code, other.json()) == (404, {"detail": "Not Found"})
+        # A bad authorize lands on the consent page's error view; the page itself is the web UI's.
+        assert authorize.status_code == 303
+        assert authorize.headers["location"].startswith("http://localhost/oauth/consent?error=invalid_request")
+        assert (token.status_code, token.json()["error"]) == (401, "invalid_client")
+        # A GET of a POST endpoint is JSON too, never the web page.
+        assert [(f.status_code, f.headers["allow"], f.json()) for f in fetched] == [
+            (405, "POST", {"detail": "Method Not Allowed"})
+        ] * 3
+        assert consent.text == "<html>app</html>"
+
+    @pytest.mark.parametrize("page", ["/oauth/consent?request=x", "/OAuth/Consent/", "/oauth//consent"])
+    def test_the_consent_page_is_never_shown_in_a_frame(self, test_settings: Settings, dist: Path, page: str) -> None:
+        client = TestClient(create_app(test_settings.model_copy(update={"role": Role.API}), web_dist=dist))
+
+        response = client.get(page)
+
+        assert response.text == "<html>app</html>"
+        assert (response.headers["x-frame-options"], response.headers["content-security-policy"]) == (
+            "DENY", "frame-ancestors 'none'"
+        )
+        assert "x-frame-options" not in client.get("/projects/x").headers
+
+    def test_with_mcp_off_its_paths_still_answer_json(self, test_settings: Settings, dist: Path) -> None:
+        settings = test_settings.model_copy(update={"role": Role.API, "mcp_enabled": False})
+        client = TestClient(create_app(settings, web_dist=dist))
+
+        answers = {
+            "/mcp": "MCP is turned off on this install",
+            "/.well-known/oauth-protected-resource/mcp": "Not Found",
+            "/oauth/authorize": "App sign-in is off on this install",
+        }
+        for path, detail in answers.items():
+            for method in ("GET", "POST"):
+                response = client.request(method, path)
+                assert (response.status_code, response.json()) == (404, {"detail": detail}), (method, path)
+        assert client.get("/projects/x").text == "<html>app</html>"
 
     def test_no_build_no_web_ui(self, test_settings: Settings, tmp_path: Path) -> None:
         app = create_app(test_settings.model_copy(update={"role": Role.API}), web_dist=tmp_path / "missing")

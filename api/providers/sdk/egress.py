@@ -13,6 +13,9 @@ attack, so every call passes through :class:`EgressGuard` first:
   endpoints, Redis and the Octoprox API itself are unreachable.
 * The connection is pinned to the vetted address (SNI and Host keep the
   original hostname) so a DNS answer cannot change between check and connect.
+
+:meth:`EgressGuard.fetch` is the one-shot GET for anything else the api reads
+from a URL it is handed, such as an app's client document for app sign-in.
 """
 
 from __future__ import annotations
@@ -28,6 +31,18 @@ import httpx
 
 class EgressDeniedError(PermissionError):
     """The request violates the egress policy."""
+
+
+class FetchError(Exception):
+    """A :meth:`EgressGuard.fetch` that got no usable answer; the message says why."""
+
+
+@dataclass(frozen=True)
+class FetchedPage:
+    """What :meth:`EgressGuard.fetch` read: the body and the response's headers."""
+
+    body: bytes
+    headers: httpx.Headers
 
 
 @dataclass(frozen=True)
@@ -117,6 +132,38 @@ class EgressGuard:
             return PinnedTarget(url=parsed, hostname=hostname, address=address)
         pinned_host = f"[{address}]" if ":" in address else address
         return PinnedTarget(url=parsed.copy_with(host=pinned_host), hostname=hostname, address=address)
+
+    async def fetch(self, url: str, *, max_bytes: int, timeout_seconds: float) -> FetchedPage:
+        """GET ``url`` once at its vetted address: no redirect followed, at most ``max_bytes`` read, the lookup and the
+        answer within ``timeout_seconds``.
+
+        Raises EgressDeniedError for a destination the policy refuses and FetchError for any other failure, an answer
+        other than 200 included.
+        """
+        try:
+            async with asyncio.timeout(timeout_seconds):
+                target = await self.resolve(url)
+                headers = {"Accept": "application/json"}
+                extensions: dict[str, object] = {}
+                if target.url.host != target.hostname:
+                    headers["Host"] = target.hostname
+                    extensions["sni_hostname"] = target.hostname
+                async with (
+                    httpx.AsyncClient(timeout=timeout_seconds, follow_redirects=False) as client,
+                    client.stream("GET", target.url, headers=headers, extensions=extensions) as response,
+                ):
+                    if response.status_code != 200:
+                        raise FetchError(f"it answered HTTP {response.status_code}")
+                    body = bytearray()
+                    async for chunk in response.aiter_bytes():
+                        body += chunk
+                        if len(body) > max_bytes:
+                            raise FetchError(f"it is larger than {max_bytes} bytes")
+                    return FetchedPage(body=bytes(body), headers=response.headers)
+        except TimeoutError:
+            raise FetchError(f"it did not answer within {timeout_seconds:g} s") from None
+        except httpx.HTTPError as exc:
+            raise FetchError(f"it could not be reached ({type(exc).__name__})") from None
 
     @staticmethod
     async def _lookup(hostname: str, port: int) -> list[str]:

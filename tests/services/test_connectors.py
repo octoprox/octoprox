@@ -341,6 +341,117 @@ class TestUpdate:
             await connector_service.reset_traffic(other_project.id, static_connector.id, actor)
 
 
+async def queued_runs(redis_client: RedisClient) -> dict[JobKind, list[str]]:
+    """The runs asked for of each kind a connector edit may ask for."""
+    kinds = (JobKind.SYNC, JobKind.SCALE, JobKind.TRAFFIC, JobKind.ALERTS)
+    return {kind: await queued_job_keys(redis_client, kind) for kind in kinds}
+
+
+class TestAdjust:
+    async def test_a_weight_keeps_the_other_routing_keys_and_the_default_is_implied(
+        self,
+        connector_service: ConnectorService,
+        project: Project,
+        static_credential: Credential,
+        sessions: async_sessionmaker[AsyncSession],
+        actor: Actor,
+    ) -> None:
+        routing = {"reserved_countries": ["DE"], "domain_blacklist": ["bing.com"]}
+        connector = await connector_service.create(
+            project.id,
+            ConnectorCreate(
+                name="ISP", credential_id=static_credential.id, config={"countries": ["DE", "US"]}, routing_config=routing
+            ),
+            actor,
+        )
+
+        weighed = await connector_service.adjust(project.id, connector.id, actor, weight=3)
+        default = await connector_service.adjust(project.id, connector.id, actor, weight=1)
+
+        assert (weighed.changed, weighed.cloud, weighed.before.weight, weighed.after.weight) == (True, False, 1, 3)
+        assert weighed.after.routing_config == {**routing, "weight": 3}
+        assert default.after.routing_config == routing
+        assert await stored(sessions, connector.id) == default.after
+        _created, *edited = await audit_entries(sessions, connector.id)
+        assert [(e.action, e.changes) for e in edited] == [
+            ("updated", {"routing_config.weight": [None, 3]}),
+            ("updated", {"routing_config.weight": [3, None]}),
+        ]
+
+    async def test_nothing_to_change_writes_records_and_asks_for_nothing(
+        self,
+        connector_service: ConnectorService,
+        project: Project,
+        pool: Connector,
+        sessions: async_sessionmaker[AsyncSession],
+        redis_client: RedisClient,
+        actor: Actor,
+    ) -> None:
+        await redis_client.client.flushdb()
+
+        unchanged = await connector_service.adjust(project.id, pool.id, actor, enabled=True, weight=1)
+        neither = await connector_service.adjust(project.id, pool.id, actor)
+
+        assert (unchanged.changed, neither.changed) == (False, False)
+        assert unchanged.before == unchanged.after == pool
+        assert await stored(sessions, pool.id) == pool
+        assert [e.action for e in await audit_entries(sessions, pool.id)] == ["created"]
+        assert not any((await queued_runs(redis_client)).values())
+        assert await announced(redis_client) == []
+
+    async def test_a_pause_asks_for_the_runs_an_edit_in_the_ui_does(
+        self,
+        connector_service: ConnectorService,
+        project: Project,
+        cloud: Connector,
+        redis_client: RedisClient,
+        actor: Actor,
+    ) -> None:
+        await redis_client.client.flushdb()
+        await connector_service.update(project.id, cloud.id, ConnectorUpdate(enabled=False), actor)
+        by_edit = (await queued_runs(redis_client), await announced(redis_client))
+        await connector_service.update(project.id, cloud.id, ConnectorUpdate(enabled=True), actor)
+        await redis_client.client.flushdb()
+
+        paused = await connector_service.adjust(project.id, cloud.id, actor, enabled=False)
+
+        assert (paused.changed, paused.cloud, paused.before.enabled, paused.after.enabled) == (True, True, True, False)
+        # The scale run drains and terminates its instances.
+        assert (await queued_runs(redis_client), await announced(redis_client)) == by_edit
+        assert by_edit[0][JobKind.SCALE] == [cloud.id] and by_edit[0][JobKind.ALERTS] == [project.id]
+
+    async def test_resuming_a_provider_that_syncs_asks_for_a_sync(
+        self,
+        connector_service: ConnectorService,
+        project: Project,
+        pool: Connector,
+        redis_client: RedisClient,
+        actor: Actor,
+    ) -> None:
+        await connector_service.adjust(project.id, pool.id, actor, enabled=False)
+        await redis_client.client.flushdb()
+
+        await connector_service.adjust(project.id, pool.id, actor, enabled=True)
+
+        assert await queued_job_keys(redis_client, JobKind.SYNC) == [pool.id]
+
+    async def test_a_connector_being_deleted_or_of_another_project_is_refused(
+        self,
+        connector_service: ConnectorService,
+        project: Project,
+        other_project: Project,
+        static_connector: Connector,
+        cloud: Connector,
+        actor: Actor,
+    ) -> None:
+        await connector_service.remove(project.id, cloud.id, actor)
+
+        with pytest.raises(WriteRejectedError, match="being deleted"):
+            await connector_service.adjust(project.id, cloud.id, actor, enabled=True)
+        with pytest.raises(NotFoundError, match="Connector not found"):
+            await connector_service.adjust(other_project.id, static_connector.id, actor, enabled=False)
+
+
 class TestCountries:
     """Reserved and excluded countries, and the Countries page's edit of one country across connectors."""
 

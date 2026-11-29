@@ -15,11 +15,13 @@ from typing import TYPE_CHECKING
 from api.core import utc_now
 from api.db.redis import PROJECT_WINDOWS
 from api.db.repository import ConnectorRepository, MetricsRepository, ProjectRepository
-from api.models.metrics import RANGE_CONFIG, MetricsHistoryResponse, MetricsResponse
+from api.models.metrics import RANGE_CONFIG, MetricsHistoryResponse, MetricsResponse, WindowTotals
 from api.services.errors import NotFoundError
 from api.strategies import served_strategy
 
 if TYPE_CHECKING:
+    from datetime import datetime
+
     from api.core.stats import MetricDelta
     from api.db.session import SessionFactory
     from api.models.connector import ConnectorRow
@@ -80,12 +82,21 @@ class MetricsService:
         # Rows come back in descending order; reverse to chronological
         return MetricsHistoryResponse.of(reversed(rows))
 
+    async def totals_between(self, project_id: str, since: datetime, until: datetime) -> WindowTotals:
+        """The project's flushed requests, outcomes and bytes from ``since`` up to ``until``."""
+        async with self._session_factory() as session:
+            if await ProjectRepository(session).get_by_id(project_id) is None:
+                raise NotFoundError("Project not found")
+            counters = await MetricsRepository(session).get_project_totals_between(project_id, since, until)
+        return WindowTotals.of(since, until, counters)
+
     async def connector_history(
-        self, project_id: str, connector_id: str, window: MetricsRange
+        self, project_id: str, connector_id: str, window: MetricsRange, *, bucket_seconds: int | None = None
     ) -> MetricsHistoryResponse:
         """A connector's snapshots over ``window`` from its own history, which outlives its rotated proxies, oldest
-        first; another project's is not found."""
-        delta, limit, bucket_seconds = RANGE_CONFIG[window]
+        first, in buckets of ``bucket_seconds`` when given; another project's is not found."""
+        delta, limit, range_bucket = RANGE_CONFIG[window]
+        bucket_seconds = bucket_seconds or range_bucket
         since = utc_now() - delta
         async with self._session_factory() as session:
             if await ConnectorRepository(session).get_in_project(project_id, connector_id) is None:

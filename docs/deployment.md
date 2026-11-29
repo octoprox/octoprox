@@ -110,7 +110,7 @@ Restarting one container or pod at a time keeps the cluster serving: a gateway l
 
 Browsers with the web UI open notice an upgrade on their next call to an api. A bar at the top of the page names the new release and offers to refresh, and the next page the user opens loads the new release anyway, so nobody stays on the old UI and an open form is never cleared. A new tab always opens the release the api runs.
 
-**The upgrade from 5.x to 6.0 is a short downtime: stop 5.x, start 6.0.** The 6.0 migration only adds to the schema, and 6.0 keeps its own Redis keys, so the way back is a redeploy of 5.0.11 on the same database once one SQL statement has set the schema version back to 047. See [Migrating to 6.0]({{ site.baseurl }}/migrating-to-6).
+**The upgrade from 5.x to 6.0 is a short downtime: stop 5.x, start 6.0.** 5.x upgrades straight to the current release, and once that has migrated the database 5.x does not start on it, so the way back is the backup taken before the upgrade, imported into 5.x on an empty database. See [Migrating to 6.0]({{ site.baseurl }}/migrating-to-6).
 
 **An upgrade from 6.3 or earlier can roll, at the cost of a few IP observations.** The new release drops two fields from the observation log rows that older releases still write. While old and new processes run together, an older worker fails the observation batches it takes, and another worker runs them again a minute later, usually one of the new release; a batch that fails five times is dropped. An older worker also skips the preflight sightings the new gateways send, and the observation log page fails on an older api. Stop the old release before starting the new one to avoid all of it. A 6.3 started on the upgraded database records no IP observations.
 
@@ -139,6 +139,14 @@ UPDATE alembic_version SET version_num = '058';
 ```
 
 **`-tag-` is now a reserved delimiter in the proxy username.** Change any project username or session ID that contains it before you upgrade. The proxy reads what follows `-tag-` as an [exit report tag]({{ site.baseurl }}/exit-reputation#reporting-exits), so such a project username no longer signs in (every request gets a 407), and session IDs that differ only after `-tag-` become one session.
+
+**Going back from 7.0 to 6.9 means downgrading the database to revision 065 with the 7.0 image first**, since 6.9 does not start on the upgraded database. So never let a tool roll 7.0 back on its own: a deploy tool that rolls back by itself, such as Helm's `--atomic`, leaves the api, controller and worker unable to start. The downgrade removes the tokens made for AI assistants and the app connections, and keeps every other token. Do not set the schema version back by hand instead: 6.9 would take each of those for a full API token. Stop 7.0, run the downgrade in a one-off container of its image with the api's settings, then start 6.9. With docker compose, while the file still names the 7.0 image (the service is `octoprox` in `docker-compose.ghcr.yml`):
+
+```bash
+docker compose -f docker-compose.cluster.ghcr.yml stop
+docker compose -f docker-compose.cluster.ghcr.yml run --rm api-1 \
+  python -c "from alembic import command; from api.core.config import settings; from api.db.migrations import alembic_config; command.downgrade(alembic_config(settings.database_url_sync), '065')"
+```
 
 ## When Redis or Postgres is lost
 
@@ -231,7 +239,7 @@ Each carrying gateway publishes its peer status to Redis every 10 seconds and th
 
 ## Echo endpoint
 
-The api serves `GET /echo` on port 8000 for [IP attribution]({{ site.baseurl }}/ip-attribution): health checks, discovery and preflight request it *through* a proxy to learn the exit IP. The bundled nginx config adds `X-Forwarded-For` on the API listener; set `geo.echo.trusted_proxies` on the api services to the nginx address range so they report the real client instead of the balancer. Octoprox Enterprise reads the address of each sign-in through the same setting for its [audit log]({{ site.baseurl }}/audit-log#client-addresses). List balancers there. Keep uvicorn's `FORWARDED_ALLOW_IPS` at its default only while nothing forwards to the api over `127.0.0.1`; with a proxy or sidecar on the same host or in the same pod, set it to an empty value, so that one setting decides which `X-Forwarded-For` entries are believed (see [Client addresses]({{ site.baseurl }}/audit-log#client-addresses)).
+The api serves `GET /echo` on port 8000 for [IP attribution]({{ site.baseurl }}/ip-attribution): health checks, discovery and preflight request it *through* a proxy to learn the exit IP. The bundled nginx config adds `X-Forwarded-For` on the API listener; set `geo.echo.trusted_proxies` on the api services to the nginx address range so they report the real client instead of the balancer. Octoprox Enterprise reads the address of each sign-in through the same setting for its [audit log]({{ site.baseurl }}/audit-log#client-addresses), and the per-address limits of [AI assistants]({{ site.baseurl }}/mcp#safety) count by it. List balancers there. Keep uvicorn's `FORWARDED_ALLOW_IPS` at its default only while nothing forwards to the api over `127.0.0.1`; with a proxy or sidecar on the same host or in the same pod, set it to an empty value, so that one setting decides which `X-Forwarded-For` entries are believed (see [Client addresses]({{ site.baseurl }}/audit-log#client-addresses)).
 
 The request travels out through the vendor and back in from the public internet, so the echo URL in the attribution settings must be reachable from there. When the cluster sits on a private network, or to keep echo traffic off the api, run a process of role `echo` on a public host (same image, port 8000, no Postgres, Redis or secret) and point the settings' echo URL at it. See [IP Attribution]({{ site.baseurl }}/ip-attribution#echo-endpoint).
 
@@ -243,7 +251,7 @@ Before pointing real traffic at the cluster, edit the compose file (or your mani
 
 - Set `OCTOPROX_AUTH_PASSWORD` to something strong (not `admin`).
 - Set `OCTOPROX_JWT_SECRET` (api) and `OCTOPROX_INTERNAL_SECRET` (api, gateways and controllers, the same value) to two different long random strings.
-- Set `OCTOPROX_PUBLIC_URL` on the api to the address users reach the web UI at (for example `https://proxy.example.com`). Invite links and the redirect URIs for sign-in through Google, Microsoft or GitHub are built from it; without it they are built from the Host header nginx forwards, which is right on `localhost:8000` and wrong behind TLS termination or a further load balancer. See [sso.md](sso).
+- Set `OCTOPROX_PUBLIC_URL` on the api to the address users reach the web UI at (for example `https://proxy.example.com`). Invite links and the redirect URIs for sign-in through Google, Microsoft or GitHub are built from it; without it they are built from the Host header nginx forwards, which is right on `localhost:8000` and wrong behind TLS termination or a further load balancer. See [sso.md](sso). [AI assistants]({{ site.baseurl }}/mcp) connect to it with `/mcp` added, and apps such as claude.ai can sign in only when it is `https://`.
 - Set `OCTOPROX_PROXY_PUBLIC_URL` on the api to the URL clients reach the proxy at, when it is not the web UI's host and port 8080 (see [Connecting Clients]({{ site.baseurl }}/connecting#endpoint)).
 - Set `OCTOPROX_DB_PASSWORD` (and the matching `POSTGRES_PASSWORD`), and give Redis a password in `OCTOPROX_REDIS_URL`: every role but echo reads and writes Redis, and it holds the routing feed (encrypted), request state and captures.
 - Decide whether to expose Postgres (5433) and Redis (6379) on the host: for an internet-facing host you almost certainly want to remove those port mappings and keep them on the internal Docker network only.

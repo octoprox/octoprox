@@ -106,6 +106,22 @@ class ApiTokenModel(Base):
     """A personal access token: the hash of the secret, never the secret."""
 
     __tablename__ = "api_tokens"
+    __table_args__ = (
+        # An app connection's refresh token, and the one before it for the grace window.
+        Index(
+            "ix_api_tokens_refresh_token_hash",
+            "refresh_token_hash",
+            unique=True,
+            postgresql_where=text("refresh_token_hash IS NOT NULL"),
+        ),
+        Index(
+            "ix_api_tokens_previous_refresh_token_hash",
+            "previous_refresh_token_hash",
+            postgresql_where=text("previous_refresh_token_hash IS NOT NULL"),
+        ),
+        # An app's connections.
+        Index("ix_api_tokens_oauth_client_id", "oauth_client_id", postgresql_where=text("oauth_client_id IS NOT NULL")),
+    )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
     user_id: Mapped[str] = mapped_column(
@@ -119,6 +135,31 @@ class ApiTokenModel(Base):
     expires_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     last_used_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now)
+    # Made for an AI assistant: it works at /mcp and nowhere else. Fixed at creation.
+    mcp_only: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="false")
+    # An app connection (api.oauth): the app it was granted to, by its client document's URL or registered id, and the
+    # resource it was granted for; null for a token a person made. Its refresh token's hash, the one it replaced (which
+    # gives the same pair again within the grace window), and when the refresh token lapses, 30 days after its last use.
+    oauth_client_id: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    resource: Mapped[str | None] = mapped_column(String(2048), nullable=True)
+    refresh_token_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    previous_refresh_token_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    refresh_expires_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class OAuthClientModel(Base):
+    """An app that registered itself for app sign-in (RFC 7591): always a public client, so no secret is kept."""
+
+    __tablename__ = "oauth_clients"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    client_name: Mapped[str] = mapped_column(String(100), nullable=False)
+    redirect_uris: Mapped[list[str]] = mapped_column(JSONB, nullable=False)
+    software_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    software_version: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utc_now)
+    # When it was first granted a connection; the compaction removes it after a day while this is null.
+    granted_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
 
 class ProjectModel(Base):

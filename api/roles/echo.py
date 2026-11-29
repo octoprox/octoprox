@@ -17,7 +17,8 @@ from typing import TYPE_CHECKING
 from fastapi import FastAPI, HTTPException, Request
 
 from api import __version__
-from api.geo.echo import EchoResponse, build_echo, client_ip, forwarded_for_of, parse_trusted
+from api.core.client_address import client_ip, forwarded_for_of, parse_trusted
+from api.geo.echo import EchoResponse, build_echo
 
 if TYPE_CHECKING:
     from api.core.config import Settings

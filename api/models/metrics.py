@@ -57,6 +57,11 @@ MAX_HOSTS_PER_PAGE = 500
 MAX_HOST_SERIES = 12
 
 
+def whole_days(window: MetricsRange) -> int:
+    """The whole days a range covers for the reads kept by the day (the IP reads), at least one."""
+    return max(1, RANGE_CONFIG[window][0].days)
+
+
 class PoolMetrics(BaseModel):
     """Proxy pool metrics."""
 
@@ -151,6 +156,36 @@ class MetricsResponse(BaseModel):
         )
 
 
+class WindowTotals(BaseModel):
+    """A project's flushed requests, outcomes and bytes from ``since`` up to ``until``."""
+
+    since: datetime
+    until: datetime
+    request_count: int
+    success_count: int
+    failure_count: int
+    success_rate: float = Field(description="0-100; 0 when no request was counted")
+    # Over the successful requests; 0 when none succeeded.
+    avg_latency_ms: float
+    bytes_sent: int
+    bytes_received: int
+
+    @classmethod
+    def of(cls, since: datetime, until: datetime, counters: MetricDelta) -> WindowTotals:
+        """The counters of the window, rates to two places."""
+        return cls(
+            since=since,
+            until=until,
+            request_count=counters.request_count,
+            success_count=counters.success_count,
+            failure_count=counters.failure_count,
+            success_rate=round(success_rate(counters), 2),
+            avg_latency_ms=round(counters.avg_latency_ms, 2),
+            bytes_sent=counters.bytes_sent,
+            bytes_received=counters.bytes_received,
+        )
+
+
 class MetricsSnapshot(BaseModel):
     """A single metrics snapshot."""
 
@@ -197,6 +232,8 @@ class ConnectorTrafficShare(BaseModel):
     # naming a country it reserves) or "no_eligible_proxies".
     excluded_reason: str | None = None
     observed_requests: int
+    # Those of the window's requests through this connector that succeeded.
+    observed_successes: int = 0
     # Share of the project's requests in the window that went through this connector, 0-100.
     observed_share: float | None = None
     # Bytes, both directions, the connector carried in the window, and what
@@ -333,6 +370,10 @@ class TrafficSplitResponse(BaseModel):
         description="Every place with connector reputation data for the site, most reported first; empty without a site",
     )
 
+    def share_of(self, connector_id: str) -> ConnectorTrafficShare | None:
+        """The connector's slice of the split; None when the split does not hold it."""
+        return next((share for share in self.connectors if share.connector_id == connector_id), None)
+
 
 # ---------------------------------------------------------------------------
 # Hosts: where a project's traffic goes, by destination host and connector.
@@ -406,6 +447,11 @@ class HostsResponse(BaseModel):
     totals: HostsTotals
     connectors: list[HostsConnector]
     hosts: list[HostMetrics]
+
+    def host(self, site: str | None) -> HostMetrics | None:
+        """The listed host that is ``site`` itself, in any case, rather than one a search also matched; None without it."""
+        wanted = site.strip().casefold() if site else None
+        return next((host for host in self.hosts if host.host.casefold() == wanted), None)
 
 
 class HostSeriesPoint(BaseModel):

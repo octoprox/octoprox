@@ -9,12 +9,9 @@ The domain errors answer with their status, and a store that does not answer wit
 from __future__ import annotations
 
 import json
-import socket
 from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, cast
 
-import asyncpg.exceptions  # type: ignore[import-untyped]
-import redis.exceptions
 import sqlalchemy.exc
 import structlog
 from fastapi import FastAPI, HTTPException, Request
@@ -22,10 +19,11 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
 
-from api.core.logging import error_label, error_text
 from api.db.repository import ProjectRepository
+from api.models.auth import McpAccess
 from api.models.tunnel import TunnelAddressError, TunnelValidationError
 from api.services.errors import (
+    UNAVAILABLE_ERRORS,
     ConflictError,
     ForbiddenError,
     HostConfirmationError,
@@ -36,6 +34,8 @@ from api.services.errors import (
     UnavailableError,
     UpstreamError,
     WriteRejectedError,
+    lost_connection,
+    store_error_text,
 )
 
 if TYPE_CHECKING:
@@ -54,6 +54,7 @@ if TYPE_CHECKING:
     from api.geo.status import GeoStatusService
     from api.geo.store import GeoDatabaseStore
     from api.models.project import Project
+    from api.oauth.consent import ConsentService
     from api.openvpn.service import OpenVpnService
     from api.reputation.ip_service import ExitIpService
     from api.reputation.reports import ExitReportService
@@ -113,34 +114,6 @@ ERROR_STATUS: dict[type[Exception], int] = {
     TunnelAddressError: 409,
 }
 
-# The errors that mean a store did not answer, not that the request or the
-# code is wrong, by the store the answer names. While the pool connects the
-# socket's own errors come as they are; a server that refuses the connection
-# comes wrapped in a DBAPIError (POSTGRES_REFUSALS), as does a connection lost
-# during a request (see _answer_lost_connection). redis-py wraps its own
-# socket errors, so the builtin ones are Postgres's.
-UNAVAILABLE_ERRORS: dict[type[Exception], str] = {
-    ConnectionError: "Postgres",
-    TimeoutError: "Postgres",
-    # The database host's name did not resolve: a DNS outage, or Postgres's address moving.
-    socket.gaierror: "Postgres",
-    # No pooled connection came free within the pool's timeout.
-    sqlalchemy.exc.TimeoutError: "Postgres",
-    redis.exceptions.ConnectionError: "Redis",
-    redis.exceptions.TimeoutError: "Redis",
-}
-# What asyncpg raises when the server refuses a connection: it is starting up
-# or shutting down, has no connection slot left, or answers the login with a
-# connection error (SQLSTATE class 08, as a pooler does). SQLAlchemy wraps it
-# in a DBAPIError without a statement, under the dialect's emulated error (see
-# _driver_error). A statement on a live connection can meet class 08 too, as a
-# protocol violation: a bug, not a refusal, so only an error without a
-# statement counts.
-POSTGRES_REFUSALS = (
-    asyncpg.exceptions.PostgresConnectionError,
-    asyncpg.exceptions.CannotConnectNowError,
-    asyncpg.exceptions.TooManyConnectionsError,
-)
 # Seconds a client is told to wait before it tries again after a 503: about
 # what a restarting Redis or a pool reconnecting to a new primary takes.
 UNAVAILABLE_RETRY_AFTER_SECONDS = 5
@@ -214,45 +187,25 @@ def _answer_unavailable(store: str) -> Callable[[Request, Exception], Awaitable[
 
 
 async def _answer_lost_connection(request: Request, exc: Exception) -> Response:
-    """503 for a Postgres connection that was refused or broke during the request; any other database error stays a 500.
-
-    A refusal comes while the pool connects, where SQLAlchemy's error carries no statement (:data:`POSTGRES_REFUSALS`).
-    """
-    if isinstance(exc, sqlalchemy.exc.DBAPIError) and (
-        exc.connection_invalidated
-        or (exc.statement is None and isinstance(_driver_error(exc), POSTGRES_REFUSALS))
-    ):
+    """503 for a Postgres connection that was refused or broke during the request (``lost_connection``); any other
+    database error stays a 500."""
+    if isinstance(exc, sqlalchemy.exc.DBAPIError) and lost_connection(exc):
         return _unavailable(request, "Postgres", exc)
     raise exc
 
 
-def _driver_error(exc: sqlalchemy.exc.DBAPIError) -> Exception | None:
-    """The driver's own error under ``exc``: asyncpg's, under the dialect's emulated one; None when there is none.
-
-    Not ``exc.driver_exception``, which raises when there is none, as for a cached statement gone stale.
-    """
-    orig = exc.orig
-    return orig.orig if isinstance(orig, sqlalchemy.exc.EmulatedDBAPIException) else orig
-
-
 def _unavailable(request: Request, store: str, exc: Exception) -> Response:
     """503 with ``Retry-After``, naming the store, never the error; logged once, without a traceback."""
-    if isinstance(exc, sqlalchemy.exc.DBAPIError) and exc.orig is not None:
-        # The driver's message: the statement and its parameters may hold secrets.
-        driver = _driver_error(exc) or exc.orig
-        error = error_label(driver)
-    else:
-        error = error_text(exc)
     logger.warning(
         "Request refused: a store cannot be reached",
         store=store,
         method=request.method,
         path=request.url.path,
-        error=error,
+        error=store_error_text(exc),
     )
     return JSONResponse(
         status_code=503,
-        content={"detail": f"{store} cannot be reached; try again shortly"},
+        content={"detail": str(UnavailableError.of_store(store))},
         headers={"Retry-After": str(UNAVAILABLE_RETRY_AFTER_SECONDS)},
     )
 
@@ -297,14 +250,8 @@ def audit_log_of(request: Request) -> AuditLog:
 
 
 def actor_of(request: Request, user: CurrentUser) -> Actor:
-    """The signed-in user as the actor of this request's changes, with the request's id.
-
-    A caller with a personal access token acts through it, and each of its entries names it (``auth_token`` and
-    ``auth_token_id``).
-    """
-    details = {"auth_token": user.token_name, "auth_token_id": user.token_id} if user.auth_method == "token" else {}
-    request_id = getattr(request.state, "request_id", None)
-    return audit_log_of(request).actor(user.id, user.username, request_id, details=details)
+    """The signed-in user as the actor of this request's changes, with the request's id (``CurrentUser.actor``)."""
+    return user.actor(audit_log_of(request), getattr(request.state, "request_id", None))
 
 
 # --- Services, read model, previews -----------------------------------------------------------
@@ -518,6 +465,20 @@ def user_service_of(request: Request) -> UserService:
 def api_token_service_of(request: Request) -> ApiTokenService:
     """Users' personal access tokens: listed, issued and revoked."""
     return api_runtime_of(request).api_token_service
+
+
+def mcp_access_of(request: Request) -> McpAccess:
+    """How AI assistants reach this install, as the token lists show it, and whether AI apps may sign in."""
+    settings = settings_of(request)
+    return McpAccess.of(settings.mcp_url, settings.mcp_enabled, app_sign_in=settings.mcp_app_sign_in)
+
+
+def consent_service_of(request: Request) -> ConsentService:
+    """App sign-in's consent round trip; NotFoundError while app sign-in is off."""
+    consent = api_runtime_of(request).consent_service
+    if consent is None:
+        raise NotFoundError("App sign-in is off on this install")
+    return consent
 
 
 def external_base_url(request: Request) -> str:

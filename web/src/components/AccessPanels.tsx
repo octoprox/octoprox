@@ -3,15 +3,16 @@
 
 import { useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Check, Copy, KeyRound, Plus, Trash2, Unlink } from 'lucide-react'
+import { Bot, Check, Copy, KeyRound, Plus, Trash2, Unlink } from 'lucide-react'
 import {
-  ApiTokenCreated, ApiTokenSummary, AuthIdentity,
+  ApiTokenCreated, ApiTokenSummary, AuthIdentity, McpAccess,
   createApiToken, deleteApiToken, deleteAuthIdentity, fetchApiTokens, fetchAuthIdentities,
 } from '../api/client'
 import { useToast } from '../contexts/ToastContext'
 import { formatDate, formatDateTime, relativeTime } from '../utils/format'
 import { Alert, Badge, Button, ConfirmDialog, Input, Label, LogoLoader, QueryContent, Modal, ModalHeader, Select } from './ui'
 import { ProviderMark } from './SignInProviderMark'
+import { AssistantSetup, McpAddress } from './AssistantSetup'
 
 /**
  * The two "how do I get in" panels, shared by the Account page (a person's
@@ -26,12 +27,24 @@ const EXPIRY_OPTIONS: { value: string; label: string }[] = [
   { value: '', label: 'Never' },
 ]
 
-export function ApiTokensPanel({ userId, canCreate = true, compact = false }: { userId?: string; canCreate?: boolean; compact?: boolean }) {
+// What a new token is for: each choice with what it does, a whole line to tap on touch.
+const PURPOSE_OPTIONS: { mcpOnly: boolean; label: string; description: string }[] = [
+  { mcpOnly: false, label: 'Scripts (API)', description: 'works with the REST API, not with AI assistants' },
+  { mcpOnly: true, label: 'AI assistant (MCP)', description: 'works only for AI assistants; the API refuses it' },
+]
+// A new token for an AI assistant starts at 90 days.
+const MCP_EXPIRY = '90'
+
+export function ApiTokensPanel({ userId, canCreate = true, compact = false, serviceAccount = false }: { userId?: string; canCreate?: boolean; compact?: boolean; serviceAccount?: boolean }) {
   const queryClient = useQueryClient()
   const toast = useToast()
   const queryKey = ['api-tokens', userId ?? 'me']
   const tokensQuery = useQuery({ queryKey, queryFn: () => fetchApiTokens(userId) })
-  const { data: tokens = [] } = tokensQuery
+  const tokens = tokensQuery.data?.tokens ?? []
+  // AI assistants' address and setup show only while /mcp is on; tokens made for them stay listed and revocable.
+  // A service account signs in nowhere, so no app connects as it.
+  const access = tokensQuery.data?.mcp
+  const mcp = access?.enabled ? (serviceAccount ? { ...access, app_sign_in: false } : access) : null
   const [creating, setCreating] = useState(false)
   const [created, setCreated] = useState<ApiTokenCreated | null>(null)
   const [pendingRevoke, setPendingRevoke] = useState<ApiTokenSummary | null>(null)
@@ -42,9 +55,12 @@ export function ApiTokensPanel({ userId, canCreate = true, compact = false }: { 
     if (userId) queryClient.invalidateQueries({ queryKey: ['users'] })
   }
   const revoke = useMutation({
-    mutationFn: (id: string) => deleteApiToken(id, userId),
-    onSuccess: () => { changed(); setPendingRevoke(null); toast.show('Token revoked') },
-    onError: (e: Error) => { setPendingRevoke(null); toast.show(e.message || 'Failed to revoke token', 'error') },
+    mutationFn: (token: ApiTokenSummary) => deleteApiToken(token.id, userId),
+    onSuccess: (_, token) => { changed(); setPendingRevoke(null); toast.show(token.connected_app ? 'App disconnected' : 'Token revoked') },
+    onError: (e: Error, token) => {
+      setPendingRevoke(null)
+      toast.show(e.message || (token.connected_app ? 'Failed to disconnect the app' : 'Failed to revoke token'), 'error')
+    },
   })
 
   return (
@@ -60,8 +76,11 @@ export function ApiTokensPanel({ userId, canCreate = true, compact = false }: { 
       {!compact && (
         <p className="text-xs text-fg-muted mb-3">
           A token authenticates scripts and API clients as this user, with the user's current role, until it is revoked. Send it as <span className="font-mono">Authorization: Bearer octo_…</span>.
+          {mcp && ' A token for an AI assistant works only for AI assistants.'}
+          {mcp?.app_sign_in && ' Apps that sign in as this user are listed here too.'}
         </p>
       )}
+      {mcp && !compact && <div className="mb-3"><McpAddress mcp={mcp} /></div>}
       <QueryContent query={tokensQuery} what="the tokens" loader={<LogoLoader size="sm" className="py-4" />}>
         {tokens.length === 0 ? (
           <div className="text-xs text-fg-muted">No tokens.</div>
@@ -69,20 +88,27 @@ export function ApiTokensPanel({ userId, canCreate = true, compact = false }: { 
           <ul className="divide-y divide-line rounded-lg border border-line">
             {tokens.map((t) => (
               <li key={t.id} className="flex items-center gap-3 px-3 py-2">
-                <KeyRound className="w-4 h-4 text-fg-subtle flex-none" />
+                {t.connected_app ? <Bot className="w-4 h-4 text-fg-subtle flex-none" /> : <KeyRound className="w-4 h-4 text-fg-subtle flex-none" />}
                 <div className="flex-1 min-w-0">
-                  <div className="flex items-center gap-2 text-sm">
-                    <span className="font-medium truncate">{t.name}</span>
-                    <span className="font-mono text-[11px] text-fg-subtle">{t.token_prefix}…</span>
-                    {t.expired && <Badge color="red">expired</Badge>}
+                  {/* Wraps on a narrow screen, so the name keeps its line beside the badges. */}
+                  <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-sm min-w-0">
+                    <span className="font-medium truncate max-w-full">{t.name}</span>
+                    {/* An app is told by the host that vouches for its name; a token by its first characters. */}
+                    {t.connected_app
+                      ? t.connected_app.host
+                        ? <span className="text-[11px] text-fg-subtle truncate max-w-full">{t.connected_app.host}</span>
+                        : <span className="text-[11px] italic text-fg-subtle flex-none">unverified</span>
+                      : <span className="font-mono text-[11px] text-fg-subtle flex-none">{t.token_prefix}…</span>}
+                    {t.mcp_only && <Badge color="blue" className="flex-none">MCP</Badge>}
+                    {t.expired && <Badge color="red" className="flex-none">expired</Badge>}
                   </div>
                   <div className="text-[11px] text-fg-muted">
                     {t.last_used_at ? `Last used ${relativeTime(t.last_used_at)}` : 'Never used'}
-                    {' · '}{t.expires_at ? `expires ${formatDate(t.expires_at)}` : 'no expiry'}
+                    {' · '}{t.connected_app && t.expires_at ? `connected until ${formatDate(t.expires_at)}` : t.expires_at ? `expires ${formatDate(t.expires_at)}` : 'no expiry'}
                     {t.created_by && userId ? ` · issued by ${t.created_by}` : ''}
                   </div>
                 </div>
-                <Button type="button" size="sm" variant="danger-ghost" onClick={() => setPendingRevoke(t)} title="Revoke" className="pointer-coarse:h-11 pointer-coarse:min-w-11">
+                <Button type="button" size="sm" variant="danger-ghost" onClick={() => setPendingRevoke(t)} title={t.connected_app ? 'Disconnect' : 'Revoke'} aria-label={t.connected_app ? `Disconnect ${t.name}` : `Revoke ${t.name}`} className="pointer-coarse:h-11 pointer-coarse:min-w-11">
                   <Trash2 className="w-3.5 h-3.5" />
                 </Button>
               </li>
@@ -94,18 +120,21 @@ export function ApiTokensPanel({ userId, canCreate = true, compact = false }: { 
       {creating && (
         <CreateTokenDialog
           userId={userId}
+          mcpEnabled={mcp !== null}
           onClose={() => setCreating(false)}
           onCreated={(result) => { setCreating(false); setCreated(result); changed() }}
         />
       )}
-      {created && <ShowTokenDialog result={created} onClose={() => setCreated(null)} />}
+      {created && <ShowTokenDialog result={created} mcp={mcp} onClose={() => setCreated(null)} />}
       {pendingRevoke && (
         <ConfirmDialog
-          title={`Revoke "${pendingRevoke.name}"?`}
-          message="Anything still using this token gets 401 on its next call. This cannot be undone; issue a new token instead."
-          confirmLabel="Revoke"
+          title={`${pendingRevoke.connected_app ? 'Disconnect' : 'Revoke'} "${pendingRevoke.name}"?`}
+          message={pendingRevoke.connected_app
+            ? 'The app loses access at once. To use it again, connect it again from the app.'
+            : 'Anything still using this token gets 401 on its next call. This cannot be undone; issue a new token instead.'}
+          confirmLabel={pendingRevoke.connected_app ? 'Disconnect' : 'Revoke'}
           onCancel={() => setPendingRevoke(null)}
-          onConfirm={() => revoke.mutate(pendingRevoke.id)}
+          onConfirm={() => revoke.mutate(pendingRevoke)}
           isLoading={revoke.isPending}
         />
       )}
@@ -113,24 +142,45 @@ export function ApiTokensPanel({ userId, canCreate = true, compact = false }: { 
   )
 }
 
-function CreateTokenDialog({ userId, onClose, onCreated }: { userId?: string; onClose: () => void; onCreated: (r: ApiTokenCreated) => void }) {
+function CreateTokenDialog({ userId, mcpEnabled, onClose, onCreated }: { userId?: string; mcpEnabled: boolean; onClose: () => void; onCreated: (r: ApiTokenCreated) => void }) {
   const [name, setName] = useState('')
   const [expiry, setExpiry] = useState('90')
+  const [mcpOnly, setMcpOnly] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const create = useMutation({
-    mutationFn: () => createApiToken({ name: name.trim(), expires_in_days: expiry ? Number(expiry) : null }, userId),
+    mutationFn: () => createApiToken({ name: name.trim(), expires_in_days: expiry ? Number(expiry) : null, mcp_only: mcpOnly }, userId),
     onSuccess: onCreated,
     onError: (e: Error) => setError(e.message || 'Failed to create token'),
   })
+  const choosePurpose = (next: boolean) => {
+    setMcpOnly(next)
+    if (next) setExpiry(MCP_EXPIRY)
+  }
   return (
     <Modal onClose={onClose}>
-      <form className="p-6" onSubmit={(e) => { e.preventDefault(); if (name.trim()) create.mutate() }}>
+      <form className="p-4 sm:p-6" onSubmit={(e) => { e.preventDefault(); if (name.trim()) create.mutate() }}>
         <ModalHeader title="New API token" onClose={onClose} />
         {error && <Alert variant="error" className="mb-4">{error}</Alert>}
         <div className="space-y-4">
+          {mcpEnabled && (
+            <fieldset>
+              <legend className="text-sm font-medium text-fg-muted mb-1">For</legend>
+              <div className="space-y-1">
+                {PURPOSE_OPTIONS.map((option) => (
+                  <label key={option.label} className="flex items-start gap-2 py-0.5 text-xs leading-relaxed text-fg-muted cursor-pointer pointer-coarse:min-h-11 pointer-coarse:items-center">
+                    <input
+                      type="radio" name="token-purpose" className="w-4 h-4 mt-0.5 flex-none pointer-coarse:mt-0"
+                      checked={mcpOnly === option.mcpOnly} onChange={() => choosePurpose(option.mcpOnly)}
+                    />
+                    <span><span className="font-medium text-fg">{option.label}</span>: {option.description}.</span>
+                  </label>
+                ))}
+              </div>
+            </fieldset>
+          )}
           <div>
             <Label htmlFor="token-name">Name</Label>
-            <Input id="token-name" value={name} onChange={(e) => setName(e.target.value)} placeholder="What will use it, e.g. CI pipeline" autoFocus required maxLength={100} />
+            <Input id="token-name" value={name} onChange={(e) => setName(e.target.value)} placeholder={mcpOnly ? 'What will use it, e.g. Claude Code on my laptop' : 'What will use it, e.g. CI pipeline'} autoFocus required maxLength={100} />
           </div>
           <div>
             <Label htmlFor="token-expiry">Expires</Label>
@@ -148,16 +198,17 @@ function CreateTokenDialog({ userId, onClose, onCreated }: { userId?: string; on
   )
 }
 
-function ShowTokenDialog({ result, onClose }: { result: ApiTokenCreated; onClose: () => void }) {
+function ShowTokenDialog({ result, mcp, onClose }: { result: ApiTokenCreated; mcp: McpAccess | null; onClose: () => void }) {
   const [copied, setCopied] = useState(false)
   const copy = async () => {
     try { await navigator.clipboard.writeText(result.token) } catch { /* shown below regardless */ }
     setCopied(true)
     setTimeout(() => setCopied(false), 2000)
   }
+  const setup = result.api_token.mcp_only && mcp !== null
   return (
-    <Modal onClose={onClose}>
-      <div className="p-6">
+    <Modal onClose={onClose} className={setup ? 'max-w-lg max-h-[90dvh] overflow-y-auto overscroll-contain' : undefined}>
+      <div className="p-4 sm:p-6">
         <ModalHeader title={`Token "${result.api_token.name}"`} onClose={onClose} />
         <Alert variant="warning" className="text-sm mb-4">Copy it now. The token is shown once and cannot be fetched again; only a hash is kept.</Alert>
         <div className="flex items-stretch gap-2">
@@ -166,6 +217,12 @@ function ShowTokenDialog({ result, onClose }: { result: ApiTokenCreated; onClose
             {copied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />} {copied ? 'Copied' : 'Copy'}
           </Button>
         </div>
+        {setup && (
+          <div className="mt-5">
+            <h3 className="text-sm font-semibold text-fg mb-2">Set up your assistant</h3>
+            <AssistantSetup mcp={mcp} token={result.token} prefix={result.api_token.token_prefix} />
+          </div>
+        )}
         <div className="flex justify-end mt-6">
           <Button type="button" size="sm" onClick={onClose} className="pointer-coarse:h-11">Done</Button>
         </div>

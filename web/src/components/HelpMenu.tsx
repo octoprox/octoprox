@@ -11,7 +11,7 @@
 import { useState, type ReactNode } from 'react'
 import { useLocation } from 'react-router'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { ArrowUpCircle, BookOpen, Braces, Bug, ExternalLink, HelpCircle, LifeBuoy, Sparkles } from 'lucide-react'
+import { ArrowUpCircle, BookOpen, Bot, Braces, Bug, ExternalLink, HelpCircle, LifeBuoy, Sparkles } from 'lucide-react'
 import { fetchReleases, markReleasesSeen, type ReleaseInfo } from '../api/client'
 import { useAuth } from '../contexts/AuthContext'
 import { cn } from '../utils/cn'
@@ -40,8 +40,8 @@ const PAGE_DOCS: Record<string, DocLink[]> = {
   'mitm-inspector': [{ title: 'TLS interception', path: 'tls-interception' }],
   locations: [{ title: 'IP attribution and exit verification', path: 'ip-attribution' }, { title: 'Exit reputation', path: 'exit-reputation#views' }],
   devices: [{ title: 'WireGuard devices', path: 'wireguard' }, { title: 'OpenVPN devices', path: 'openvpn' }],
-  account: [{ title: 'Personal access tokens', path: 'sso#personal-access-tokens' }],
-  users: [{ title: 'Authentication', path: 'configuration#authentication' }, { title: 'Service accounts', path: 'sso#service-accounts' }],
+  account: [{ title: 'Personal access tokens', path: 'sso#personal-access-tokens' }, { title: 'AI assistants (MCP)', path: 'mcp' }],
+  users: [{ title: 'Authentication', path: 'configuration#authentication' }, { title: 'Service accounts', path: 'sso#service-accounts' }, { title: 'A read-only assistant', path: 'mcp#a-read-only-assistant' }],
   'sign-in': [{ title: 'Single sign-on', path: 'sso' }],
   providers: [{ title: 'Providers and the provider SDK', path: 'providers' }],
   geo: [{ title: 'IP attribution and exit verification', path: 'ip-attribution' }],
@@ -134,6 +134,7 @@ export function HelpMenu({ collapsed }: { collapsed: boolean }) {
         <MenuLink href={`${DOCS_URL}/getting-started`} icon={<LifeBuoy />}>Getting started</MenuLink>
         <MenuLink href={`${DOCS_URL}/configuration`} icon={<BookOpen />}>Configuration reference</MenuLink>
         <MenuLink href={`${DOCS_URL}/api`} icon={<Braces />}>API reference</MenuLink>
+        <MenuLink href={`${DOCS_URL}/mcp`} icon={<Bot />}>AI assistants (MCP)</MenuLink>
         <MenuDivider />
         <MenuLink href={REPO_URL} icon={<ProviderMark kind="github" />}>Source on GitHub</MenuLink>
         <MenuLink href={`${REPO_URL}/issues`} icon={<Bug />}>Report a problem</MenuLink>

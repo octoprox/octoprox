@@ -452,6 +452,20 @@ class ProxyUpload:
         return [ProxyView.fresh(proxy, self.connector) for proxy in self.added]
 
 
+# The most quarantines one lift ends.
+MAX_QUARANTINE_LIFTS = 50
+
+
+class QuarantineLift(BaseModel):
+    """What a lift of quarantines did: the proxies let out, those asked for that were not in quarantine or not found,
+    and how many of a connector's stay in quarantine past the limit."""
+
+    lifted: list[str] = Field(description="The proxies let out of quarantine, the one with the longest left first")
+    not_quarantined: list[str] = Field(description="Proxies asked for that were not in quarantine: nothing changed")
+    not_found: list[str] = Field(description="Proxies asked for that the project does not have")
+    remaining: int = Field(description="The connector's proxies still in quarantine past the limit")
+
+
 class ProxyResponse(BaseModel):
     """Schema for proxy API responses."""
     id: str

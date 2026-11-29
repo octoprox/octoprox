@@ -18,6 +18,7 @@ from api.core.roles import JobKind
 from api.core.stats import HOST_OVERFLOW, MetricDelta, RequestCount
 from api.db.alert_repository import AlertRepository
 from api.db.audit_repository import AuditRepository, SystemSettingsRepository
+from api.db.auth_repository import ApiTokenRepository, OAuthClientRepository
 from api.db.geo_repository import ObservationRepository
 from api.db.redis import PROJECT_WINDOWS, PROXY_WINDOWS, TUNNEL_PEER_WINDOWS
 from api.db.repository import MetricsRepository, ProjectRepository, ProxyRepository
@@ -50,6 +51,9 @@ COMPACTION_TIERS: tuple[tuple[int, int, timedelta], ...] = (
 # How long a committed flush stays recorded: far longer than a delivery of its
 # entry can come back.
 FLUSH_RECORD_AGE = timedelta(days=1)
+# How long an app that registered itself for app sign-in is kept without ever
+# being granted a connection; one that was granted one is kept for good.
+UNUSED_CLIENT_AGE = timedelta(days=1)
 
 
 class MetricsFlushJob(Job):
@@ -241,7 +245,7 @@ class CompactionJob(Job):
     async def run(self, batch: JobBatch) -> None:
         """Compact and retain each project's metrics, then drop gone entities' totals, old observations and records,
         the exit reputation records and their history past each project's Keep data for, the audit entries past the
-        install's retention, and the resolved alerts past theirs."""
+        install's retention, the resolved alerts past theirs, and app sign-in's lapsed connections and unused apps."""
         now = utc_now()
         async with self._session_factory() as session:
             projects = await ProjectRepository(session).get_all()
@@ -269,9 +273,14 @@ class CompactionJob(Job):
         reputation_ips, reputation_connectors, factor_moves, avoid_moves = await self._retain_exit_reputation(now)
         audit_entries = await self._retain_audit_log(now)
         alerts = await self._retain_alerts(now)
+        app_connections, app_clients = await self._retain_app_sign_in(now)
 
         reputation = reputation_ips + reputation_connectors + factor_moves + avoid_moves
-        if compacted or retained or totals or observed or exits or flushes or reputation or audit_entries or alerts:
+        app_sign_in = app_connections + app_clients
+        if (
+            compacted or retained or totals or observed or exits or flushes or reputation or audit_entries or alerts
+            or app_sign_in
+        ):
             logger.info(
                 "Metrics compaction complete",
                 projects=len(projects),
@@ -287,6 +296,8 @@ class CompactionJob(Job):
                 avoid_moves_deleted=avoid_moves,
                 audit_entries_deleted=audit_entries,
                 alerts_deleted=alerts,
+                app_connections_deleted=app_connections,
+                app_clients_deleted=app_clients,
             )
 
     async def _compact(self, project_id: str, now: datetime) -> int:
@@ -364,6 +375,18 @@ class CompactionJob(Job):
                 deleted += await alerts.delete_resolved_of_install(now - timedelta(days=days))
             await session.commit()
         return deleted
+
+    async def _retain_app_sign_in(self, now: datetime) -> tuple[int, int]:
+        """Delete the app connections whose refresh token lapsed, and the apps that registered themselves a day ago or
+        more and were never granted a connection; the rows deleted (connections, apps).
+
+        An app granted one is kept, as it may come back with the client id it holds.
+        """
+        async with self._session_factory() as session:
+            connections = await ApiTokenRepository(session).delete_lapsed_grants(now)
+            clients = await OAuthClientRepository(session).delete_unused(now - UNUSED_CLIENT_AGE)
+            await session.commit()
+        return connections, clients
 
 
 def _kept[D: MetricDelta](windows: Mapping[str, D], dropped: Collection[str]) -> dict[str, D]:

@@ -8,14 +8,21 @@ from __future__ import annotations
 from collections.abc import Iterable
 from datetime import datetime, timedelta
 
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import delete, exists, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.core import utc_now
 from api.db.filters import any_of
-from api.db.models import ApiTokenModel, AuthIdentityModel, AuthProviderModel, UserModel
+from api.db.models import (
+    ApiTokenModel,
+    AuthIdentityModel,
+    AuthProviderModel,
+    OAuthClientModel,
+    UserModel,
+)
 from api.db.repository import UserRepository
 from api.models.auth import ApiToken, AuthIdentity, AuthProviderConfig, AuthProviderKind, TokenUsage
+from api.models.oauth import OAuthClient
 from api.models.user import User
 
 
@@ -199,6 +206,12 @@ class ApiTokenRepository:
                 expires_at=token.expires_at,
                 last_used_at=token.last_used_at,
                 created_at=token.created_at,
+                mcp_only=token.mcp_only,
+                oauth_client_id=token.oauth_client_id,
+                resource=token.resource,
+                refresh_token_hash=token.refresh_token_hash,
+                previous_refresh_token_hash=token.previous_refresh_token_hash,
+                refresh_expires_at=token.refresh_expires_at,
             )
         )
         await self._session.flush()
@@ -237,6 +250,86 @@ class ApiTokenRepository:
         model = result.scalar_one_or_none()
         return self._to_domain(model) if model else None
 
+    # --- App connections (api.oauth) --------------------------------------------------------------
+
+    async def get_grant(self, token_hash: str) -> ApiToken | None:
+        """The app connection whose access token has this hash, expired or not; None for any other token or none."""
+        result = await self._session.execute(
+            select(ApiTokenModel).where(ApiTokenModel.token_hash == token_hash, ApiTokenModel.oauth_client_id.is_not(None))
+        )
+        model = result.scalar_one_or_none()
+        return self._to_domain(model) if model else None
+
+    async def get_grant_by_refresh(self, refresh_hash: str) -> tuple[ApiToken, User] | None:
+        """The app connection whose refresh token, or the one it replaced, has this hash, and its user, in one
+        statement; None when no connection holds it."""
+        result = await self._session.execute(
+            select(ApiTokenModel, UserModel)
+            .join(UserModel, UserModel.id == ApiTokenModel.user_id)
+            .where(
+                or_(
+                    ApiTokenModel.refresh_token_hash == refresh_hash,
+                    ApiTokenModel.previous_refresh_token_hash == refresh_hash,
+                )
+            )
+        )
+        row = result.first()
+        if row is None:
+            return None
+        token, user = row
+        return self._to_domain(token), UserRepository(self._session)._to_domain(user)
+
+    async def has_grant(self, client_id: str) -> bool:
+        """Whether any user holds a connection of the app ``client_id``."""
+        result = await self._session.execute(select(exists().where(ApiTokenModel.oauth_client_id == client_id)))
+        return bool(result.scalar())
+
+    async def rotate(self, token: ApiToken, refresh_hash: str) -> bool:
+        """Store ``token``'s new secrets and expiries, if its refresh token still has ``refresh_hash``: one
+        compare-and-swap, false when another refresh swapped first."""
+        result = await self._session.execute(
+            update(ApiTokenModel)
+            .where(ApiTokenModel.id == token.id, ApiTokenModel.refresh_token_hash == refresh_hash)
+            .values(
+                token_hash=token.token_hash,
+                token_prefix=token.token_prefix,
+                expires_at=token.expires_at,
+                refresh_token_hash=token.refresh_token_hash,
+                previous_refresh_token_hash=token.previous_refresh_token_hash,
+                refresh_expires_at=token.refresh_expires_at,
+            )
+            .execution_options(synchronize_session=False)
+        )
+        return bool(result.rowcount == 1)  # type: ignore[attr-defined]
+
+    async def delete_grant(self, token_id: str) -> ApiToken | None:
+        """End one app connection; it as it was, or None when it is gone or no app connection."""
+        result = await self._session.execute(
+            delete(ApiTokenModel)
+            .where(ApiTokenModel.id == token_id, ApiTokenModel.oauth_client_id.is_not(None))
+            .returning(ApiTokenModel)
+        )
+        model = result.scalar_one_or_none()
+        return self._to_domain(model) if model else None
+
+    async def delete_grants(self, user_id: str, client_id: str) -> list[ApiToken]:
+        """End a user's connections of the app ``client_id``; each as it was."""
+        result = await self._session.execute(
+            delete(ApiTokenModel)
+            .where(ApiTokenModel.user_id == user_id, ApiTokenModel.oauth_client_id == client_id)
+            .returning(ApiTokenModel)
+        )
+        return [self._to_domain(model) for model in result.scalars().all()]
+
+    async def delete_lapsed_grants(self, now: datetime) -> int:
+        """Delete the app connections whose refresh token lapsed by ``now``; how many."""
+        result = await self._session.execute(
+            delete(ApiTokenModel).where(
+                ApiTokenModel.oauth_client_id.is_not(None), ApiTokenModel.refresh_expires_at <= now
+            )
+        )
+        return int(result.rowcount)  # type: ignore[attr-defined]
+
     @staticmethod
     def _to_domain(model: ApiTokenModel) -> ApiToken:
         return ApiToken(
@@ -249,4 +342,60 @@ class ApiTokenRepository:
             expires_at=model.expires_at,
             last_used_at=model.last_used_at,
             created_at=model.created_at,
+            mcp_only=model.mcp_only,
+            oauth_client_id=model.oauth_client_id,
+            resource=model.resource,
+            refresh_token_hash=model.refresh_token_hash,
+            previous_refresh_token_hash=model.previous_refresh_token_hash,
+            refresh_expires_at=model.refresh_expires_at,
         )
+
+
+class OAuthClientRepository:
+    """The apps that registered themselves for app sign-in."""
+
+    def __init__(self, session: AsyncSession) -> None:
+        self._session = session
+
+    async def create(self, client: OAuthClient) -> None:
+        self._session.add(
+            OAuthClientModel(
+                id=client.id,
+                client_name=client.client_name,
+                redirect_uris=client.redirect_uris,
+                software_id=client.software_id,
+                software_version=client.software_version,
+                created_at=client.created_at,
+                granted_at=client.granted_at,
+            )
+        )
+        await self._session.flush()
+
+    async def get(self, client_id: str) -> OAuthClient | None:
+        model = await self._session.get(OAuthClientModel, client_id)
+        if model is None:
+            return None
+        return OAuthClient(
+            id=model.id,
+            client_name=model.client_name,
+            redirect_uris=list(model.redirect_uris),
+            software_id=model.software_id,
+            software_version=model.software_version,
+            created_at=model.created_at,
+            granted_at=model.granted_at,
+        )
+
+    async def mark_granted(self, client_id: str, when: datetime) -> None:
+        """Note the app's first connection at ``when``; nothing for a later one, or for an id no registration has."""
+        await self._session.execute(
+            update(OAuthClientModel)
+            .where(OAuthClientModel.id == client_id, OAuthClientModel.granted_at.is_(None))
+            .values(granted_at=when)
+        )
+
+    async def delete_unused(self, before: datetime) -> int:
+        """Delete the registrations made before ``before`` that were never granted a connection; how many."""
+        result = await self._session.execute(
+            delete(OAuthClientModel).where(OAuthClientModel.granted_at.is_(None), OAuthClientModel.created_at < before)
+        )
+        return int(result.rowcount)  # type: ignore[attr-defined]

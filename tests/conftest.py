@@ -7,7 +7,9 @@ A test that asks for ``db_session`` or ``redis_client`` starts on empty tables o
 but the route tests' api apps (``app_with_lifespan``) leave Postgres as their node wrote it, seeds included.
 """
 import logging
-from collections.abc import AsyncGenerator, Awaitable, Callable, Generator
+from collections import defaultdict
+from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
@@ -15,8 +17,9 @@ import pytest
 from alembic.script import ScriptDirectory
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, event, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.orm import ORMExecuteState, Session
 from testcontainers.community.postgres import PostgresContainer
 from testcontainers.community.redis import RedisContainer
 
@@ -38,7 +41,7 @@ if TYPE_CHECKING:
 _TRUNCATE_TABLES = text(
     "TRUNCATE TABLE "
     "metric_totals, metric_flushes, proxy_metrics, connector_metrics, host_metrics, failure_metrics, system_metrics, "
-    "proxies, connectors, credentials, projects, api_tokens, auth_identities, auth_providers, users, "
+    "proxies, connectors, credentials, projects, api_tokens, oauth_clients, auth_identities, auth_providers, users, "
     "audit_log, system_settings, provider_descriptors, ip_observations, connector_exit_ips, geo_database_blobs, "
     "geo_databases, geo_settings, tunnel_peer_metrics, wireguard_peers, wireguard_settings, "
     "openvpn_peers, openvpn_settings "
@@ -107,6 +110,26 @@ def migrated_database(postgres_container: PostgresContainer) -> str:
 
 # The newest revision of the migrations, which a database at head records.
 HEAD = ScriptDirectory(str(MIGRATIONS_DIR)).get_current_head()
+
+
+# An ORM statement as its verb and the tables of its entities, such as ("SELECT", ("api_tokens", "users")).
+Statement = tuple[str, tuple[str, ...]]
+
+
+@contextmanager
+def statements_by_session() -> Iterator[defaultdict[Session, list[Statement]]]:
+    """Each ORM statement any session runs while the block runs, by the session that ran it."""
+    seen: defaultdict[Session, list[Statement]] = defaultdict(list)
+
+    def record(state: ORMExecuteState) -> None:
+        tables = tuple(sorted(mapper.class_.__tablename__ for mapper in state.all_mappers))
+        seen[state.session].append((str(state.statement).split(None, 1)[0], tables))
+
+    event.listen(Session, "do_orm_execute", record)
+    try:
+        yield seen
+    finally:
+        event.remove(Session, "do_orm_execute", record)
 
 
 def tables(url: str) -> set[str]:
@@ -321,17 +344,18 @@ def build_app(
 ) -> Generator[Callable[..., FastAPI], None, None]:
     """Builds the app of any role from a copy of the test settings with overrides, to run under ``with TestClient(app)``.
 
-    For example ``build_app(Role.GATEWAY, proxy_port=0)``; Postgres and Redis are emptied before the test's first node
-    starts and once its nodes have stopped, so a test asks for this, not also for ``app_with_lifespan``.
+    For example ``build_app(Role.GATEWAY, proxy_port=0)``; an api serves the web UI built in ``web_dist``. Postgres and
+    Redis are emptied before the test's first node starts and once its nodes have stopped, so a test asks for this, not
+    also for ``app_with_lifespan``.
     """
     from api.db.session import get_async_session_factory
-    from api.main import create_app
+    from api.main import WEB_DIST, create_app
 
-    def build(role: Role, **overrides: Any) -> FastAPI:
+    def build(role: Role, web_dist: Path = WEB_DIST, **overrides: Any) -> FastAPI:
         settings = test_settings.model_copy(update={"role": role, **overrides})
         get_async_session_factory.cache_clear()
         _use_settings(settings)
-        return create_app(settings)
+        return create_app(settings, web_dist=web_dist)
 
     yield build
     get_async_session_factory.cache_clear()

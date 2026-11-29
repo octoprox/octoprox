@@ -235,7 +235,8 @@ class Process:
             base_url=f"http://{name}.e2e.test",
             headers=dict(headers),
         )
-        self._lifespan: AsyncExitStack | None = None
+        # The task the lifespan runs in, and what tells it to leave.
+        self._lifespan: tuple[asyncio.Task[None], asyncio.Event] | None = None
 
     @property
     def running(self) -> bool:
@@ -296,16 +297,39 @@ class Process:
         return self.gateway.router.is_traffic_blocked(connector_id)
 
     async def start(self) -> None:
-        """Enter the app's lifespan: the node migrates, connects, and starts its role's runtimes."""
-        lifespan = AsyncExitStack()
-        await lifespan.enter_async_context(self.app.router.lifespan_context(self.app))
-        self._lifespan = lifespan
+        """Enter the app's lifespan: the node migrates, connects, and starts its role's runtimes.
+
+        The lifespan runs in a task of its own, entered and left there, as uvicorn runs it.
+        """
+        entered = asyncio.Event()
+        leave = asyncio.Event()
+
+        async def lifespan() -> None:
+            async with self.app.router.lifespan_context(self.app):
+                entered.set()
+                await leave.wait()
+
+        task = asyncio.create_task(lifespan())
+        waiting = asyncio.create_task(entered.wait())
+        try:
+            await asyncio.wait({task, waiting}, return_when=asyncio.FIRST_COMPLETED)
+        except asyncio.CancelledError:
+            task.cancel()
+            raise
+        finally:
+            waiting.cancel()
+        if not entered.is_set():
+            # The start failed: its error is the task's.
+            await task
+        self._lifespan = (task, leave)
 
     async def stop(self) -> None:
         """Leave the lifespan: the node stops its runtimes, flushing what they buffer. Idempotent."""
         lifespan, self._lifespan = self._lifespan, None
         if lifespan is not None:
-            await lifespan.aclose()
+            task, leave = lifespan
+            leave.set()
+            await task
 
     def cancel_loops(self) -> None:
         """Cancel the task of every loop the process runs without stopping any, as a process that dies leaves them.

@@ -131,12 +131,12 @@ async def locate_proxy(
 
 @router.post("/{proxy_id}/unquarantine", status_code=200)
 async def unquarantine_proxy(
-    request: Request, project_id: str, proxy_id: str, _guard: RequireEditorDep
+    request: Request, project_id: str, proxy_id: str, user: RequireEditorDep
 ) -> dict[str, str]:
-    """Forcefully remove a proxy from quarantine and empty its rate-limit window.
+    """Forcefully remove a proxy from quarantine and empty its rate-limit window; recorded in the proxy's History.
 
     Gateways route to it again once the controller publishes the change,
     within a couple of seconds.
     """
-    await proxy_service_of(request).unquarantine(project_id, proxy_id)
+    await proxy_service_of(request).unquarantine(project_id, proxy_id, actor_of(request, user))
     return {"status": "ok", "proxy_id": proxy_id}

@@ -1494,7 +1494,8 @@ class MetricsRepository:
     async def get_connector_totals_since(
         self, since_by_connector: dict[str, datetime]
     ) -> dict[str, dict[str, int]]:
-        """Requests and bytes per connector since each connector's own ``since``: the sum of its rows in that window.
+        """Requests, successes and bytes per connector since each connector's own ``since``: the sum of its rows in that
+        window.
 
         A connector without rows in its window is absent.
         """
@@ -1509,6 +1510,7 @@ class MetricsRepository:
             select(
                 ConnectorMetricsModel.connector_id,
                 func.sum(ConnectorMetricsModel.request_count).label("total_requests"),
+                func.sum(ConnectorMetricsModel.success_count).label("total_successes"),
                 func.sum(ConnectorMetricsModel.bytes_sent).label("total_bytes_sent"),
                 func.sum(ConnectorMetricsModel.bytes_received).label("total_bytes_received"),
             )
@@ -1519,6 +1521,7 @@ class MetricsRepository:
         return {
             row.connector_id: {
                 "request_count": int(row.total_requests or 0),
+                "success_count": int(row.total_successes or 0),
                 "bytes_sent": int(row.total_bytes_sent or 0),
                 "bytes_received": int(row.total_bytes_received or 0),
             }
@@ -1644,6 +1647,31 @@ class MetricsRepository:
 
         result = await self._session.execute(query)
         return [_latency_history_row(row.bucket_ts, row) for row in result.all()]
+
+    async def get_project_totals_between(self, project_id: str, since: datetime, until: datetime) -> MetricDelta:
+        """A project's flushed counters from ``since`` up to, not including, ``until``, rows of every granularity; one
+        statement."""
+        model = ProjectMetricsModel
+        row = (
+            await self._session.execute(
+                select(
+                    func.sum(model.request_count).label("request_count"),
+                    func.sum(model.success_count).label("success_count"),
+                    func.sum(model.failure_count).label("failure_count"),
+                    func.sum(model.avg_latency_ms * model.success_count).label("latency_sum_ms"),
+                    func.sum(model.bytes_sent).label("bytes_sent"),
+                    func.sum(model.bytes_received).label("bytes_received"),
+                ).where(model.project_id == project_id, model.timestamp >= since, model.timestamp < until)
+            )
+        ).one()
+        return MetricDelta(
+            request_count=int(row.request_count or 0),
+            success_count=int(row.success_count or 0),
+            failure_count=int(row.failure_count or 0),
+            latency_sum_ms=float(row.latency_sum_ms or 0.0),
+            bytes_sent=int(row.bytes_sent or 0),
+            bytes_received=int(row.bytes_received or 0),
+        )
 
     async def get_projects_metrics_buckets(
         self, until: datetime, buckets: int, bucket_seconds: int
@@ -2132,6 +2160,18 @@ class MetricsRepository:
             }
             for row in result.all()
         ]
+
+    async def get_failure_counts_between(self, project_id: str, since: datetime, until: datetime) -> dict[str, int]:
+        """A project's failures by kind from ``since`` up to, not including, ``until``, most first; one statement."""
+        model = FailureMetricsModel
+        total = func.sum(model.failure_count).label("failure_count")
+        result = await self._session.execute(
+            select(model.kind, total)
+            .where(model.project_id == project_id, model.timestamp >= since, model.timestamp < until)
+            .group_by(model.kind)
+            .order_by(total.desc(), model.kind)
+        )
+        return {kind: int(count or 0) for kind, count in result.all()}
 
     async def get_failure_history(self, project_id: str, since: datetime, bucket_seconds: int) -> list[dict[str, Any]]:
         """Per-bucket failure counts of each kind in the window, chronological."""

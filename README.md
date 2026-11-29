@@ -23,6 +23,7 @@ It is an alternative to Scrapoxy, which was discontinued in February 2026, and a
 - **Host Analytics**: A per-project Hosts page showing where the traffic goes: requests, bytes and latency by destination host, split by connector, charted over time (see [docs/metrics.md](docs/metrics.md))
 - **Failure Log**: A per-project Failures page saying why requests failed or were refused: every failure counted by kind, vendor status and connector over time, with examples of each kind (the vendor's answer, timeouts, unreachable proxies, no proxy for the location) (see [docs/metrics.md](docs/metrics.md#failures-why-requests-failed))
 - **REST API**: Full CRUD operations for managing projects, credentials, connectors, and proxies
+- **AI Assistants (MCP)**: Ask Claude, ChatGPT, Cursor, VS Code, Codex or Gemini what needs attention, why requests fail, what each pool costs and where an exit IP really is; editors can have it mute an alert, put a proxy back or pause a connector. Assistants act with your role, use a token that works nowhere else or sign in from the app, and never see a secret (see [docs/mcp.md](docs/mcp.md))
 - **Web Dashboard**: React-based UI for monitoring and configuration
 - **Single Sign-On & API Tokens**: The people you add sign in with their Google, Microsoft or GitHub account instead of a password; scripts authenticate with personal access tokens, a person's or a service account's (see [docs/sso.md](docs/sso.md))
 - **Service Accounts**: Accounts for scrapers, CI jobs and scripts rather than people: a name, a role and the API tokens an admin issues, with no password, email or sign-in, and each token's last use shown; a viewer service account can send exit reports and change nothing else (see [docs/sso.md](docs/sso.md#service-accounts))
@@ -65,6 +66,7 @@ Default credentials: `admin` / `admin`
 > - Change `OCTOPROX_DB_PASSWORD` and update `POSTGRES_PASSWORD` to match
 >
 > **Upgrading from 5.x?** Do not download over your compose file, which holds your settings: the upgrade carries them into the 6.0 file. The upgrade is a short downtime: a single instance switches with one restart, a cluster with `down` and `up`. Follow [docs/migrating-to-6.md](docs/migrating-to-6.md).
+> 5.x upgrades straight to the current release with that guide, and once it has run, the way back to 5.0.11 is the backup it has you take first.
 
 To stop the services:
 

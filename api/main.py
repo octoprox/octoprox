@@ -29,6 +29,7 @@ from api.core.extension import Extension
 from api.core.logging import setup_logging
 from api.core.request_context import REQUEST_ID_HEADER, RequestContextMiddleware
 from api.core.roles import Role
+from api.oauth.paths import CONSENT_PAGE_PATH
 from api.roles import Node
 from api.roles.echo import Lifespan, create_echo_app
 from api.routes import health
@@ -99,14 +100,16 @@ def create_app(settings: Settings, *, web_dist: Path = WEB_DIST, extension: Exte
         app.state.audit_log = extension.audit_log(settings)
         logger.info("Edition loaded", edition=extension.name)
         # Configure CORS. X-Request-ID is exposed so a cross-origin web UI (the
-        # Vite dev server) can read the ID off error responses.
+        # Vite dev server) can read the ID off error responses, WWW-Authenticate
+        # and Retry-After so an MCP client in a browser can read where to sign in
+        # on a 401 and how long to wait on a 429.
         app.add_middleware(
             CORSMiddleware,
             allow_origins=settings.cors_origins,
             allow_credentials=True,
             allow_methods=["*"],
             allow_headers=["*"],
-            expose_headers=[REQUEST_ID_HEADER, VERSION_HEADER],
+            expose_headers=[REQUEST_ID_HEADER, VERSION_HEADER, "WWW-Authenticate", "Retry-After"],
         )
     # Added after CORS so it wraps it: every response, preflight included,
     # carries a request ID and every log line during the request has it bound.
@@ -162,8 +165,10 @@ def _include_api(app: FastAPI, extension: Extension) -> None:
         failures,
         geo,
         internal,
+        mcp,
         metrics,
         mitm,
+        oauth,
         openvpn,
         projects,
         providers,
@@ -265,6 +270,10 @@ def _include_api(app: FastAPI, extension: Extension) -> None:
     )
     # Which edition runs: public, the login page asks before anyone signs in.
     app.include_router(edition.router, prefix="/api/v1", tags=["Edition"])
+    # What app sign-in's consent page asks: session JWTs only, and a 404 while app sign-in is off.
+    app.include_router(oauth.router, prefix="/api/v1", tags=["App sign-in"], dependencies=auth_dependency)
+    # AI assistants at /mcp, with the lifespan that serves it, app sign-in beside it, and JSON 404s for the paths around.
+    app.include_router(mcp.mcp_router(app.state.settings))
     # The extension's routes, each router with its own dependencies; before the web UI's catch-all.
     for router in extension.routers():
         app.include_router(router, prefix="/api/v1")
@@ -295,7 +304,17 @@ def _serve_web_ui(app: FastAPI, web_dist: Path) -> None:
         # Anything else is a route of the single-page app. The page names the
         # build's assets, so a browser checks it with the server on every load
         # and a new tab opens a new release at once.
-        return FileResponse(index, headers={"Cache-Control": "no-cache"})
+        headers = {"Cache-Control": "no-cache"}
+        if _route_of(full_path) == CONSENT_PAGE_PATH:
+            # App sign-in's consent page is never shown in a frame, so no other site can dress up its Approve button.
+            # Matched in any case and with any slashes, as the web UI's router matches it.
+            headers |= {"X-Frame-Options": "DENY", "Content-Security-Policy": "frame-ancestors 'none'"}
+        return FileResponse(index, headers=headers)
+
+
+def _route_of(full_path: str) -> str:
+    """The web UI route a path names: lowercase, its empty segments dropped."""
+    return "/" + "/".join(part for part in full_path.lower().split("/") if part)
 
 
 # The uvicorn target. Logging first, once, with the role on every line: before

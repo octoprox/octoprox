@@ -601,6 +601,24 @@ class TestRuntimeState:
         again = authenticated_client.post(f"{url}/unquarantine")
         assert again.status_code == 400 and again.json()["detail"] == "Proxy is not quarantined"
 
+    def test_unquarantine_is_recorded_in_the_proxy_s_history(
+        self, authenticated_client: TestClient, created_project: dict[str, Any], created_connector: dict[str, Any],
+    ) -> None:
+        proxy = _add_proxy(authenticated_client, created_connector["id"], ProxyStatus.HEALTHY)
+        redis = api_runtime(authenticated_client).redis_client
+        on_app_loop(authenticated_client, redis.client.zadd, QUARANTINE_KEY, {proxy.id: time.time() + 600})
+        url = f"/api/v1/projects/{created_project['id']}/proxies/{proxy.id}"
+
+        assert authenticated_client.post(f"{url}/unquarantine").json() == {"status": "ok", "proxy_id": proxy.id}
+        assert authenticated_client.post(f"{url}/unquarantine").status_code == 400
+
+        entries = authenticated_client.get(f"/api/v1/audit/proxy/{proxy.id}").json()["entries"]
+        [entry] = [entry for entry in entries if entry["action"] == "unquarantined"]
+        assert (entry["actor"], entry["entity_name"], entry["project_id"]) == (
+            "testadmin", f"{proxy.host}:{proxy.port}", created_project["id"]
+        )
+        assert (entry["changes"], entry["details"]) == ({}, {})
+
     def test_the_status_is_the_stored_column(
         self, authenticated_client: TestClient, created_project: dict[str, Any], created_connector: dict[str, Any],
     ) -> None:

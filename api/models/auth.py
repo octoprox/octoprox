@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
 from typing import ClassVar
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 from pydantic import BaseModel, Field, field_validator
@@ -202,10 +203,43 @@ class ApiToken(BaseModel):
     expires_at: datetime | None = None
     last_used_at: datetime | None = None
     created_at: datetime = Field(default_factory=utc_now)
+    # Works at /mcp and nowhere else; fixed at creation.
+    mcp_only: bool = False
+    # An app connection (api.oauth), always MCP-only: the app it was granted to, by its client document's URL or
+    # registered id, and the resource it was granted for; None for a token a person made. ``expires_at`` is then its
+    # access token's, renewed by each refresh, and ``refresh_expires_at`` its refresh token's.
+    oauth_client_id: str | None = None
+    resource: str | None = None
+    refresh_token_hash: str | None = None
+    previous_refresh_token_hash: str | None = None
+    refresh_expires_at: datetime | None = None
 
     @property
     def expired(self) -> bool:
         return self.expires_at is not None and self.expires_at <= utc_now()
+
+    @property
+    def is_app_grant(self) -> bool:
+        return self.oauth_client_id is not None
+
+    @property
+    def app_host(self) -> str | None:
+        """The host of the client document that vouches for an app connection's name; None for any other token."""
+        if self.oauth_client_id is None or not self.oauth_client_id.startswith("https://"):
+            return None
+        return urlsplit(self.oauth_client_id).hostname
+
+    @property
+    def lapses_at(self) -> datetime | None:
+        """When the token is done with, as a list and History show it: an app connection when its refresh token lapses,
+        any other token when it expires; None when it never does."""
+        return self.refresh_expires_at if self.is_app_grant else self.expires_at
+
+    @property
+    def lapsed(self) -> bool:
+        """Whether the token is done with, as a list shows it; ``expired`` alone guards an app connection's hourly access
+        token."""
+        return self.lapses_at is not None and self.lapses_at <= utc_now()
 
 
 class TokenUsage(BaseModel):
@@ -219,6 +253,8 @@ class ApiTokenCreate(BaseModel):
     name: str = Field(min_length=1, max_length=100)
     # Days until the token stops working; null means it never expires.
     expires_in_days: int | None = Field(default=None, ge=1, le=3650)
+    # For an AI assistant: the token works at /mcp and nowhere else.
+    mcp_only: bool = False
 
     @field_validator("name")
     @classmethod
@@ -237,28 +273,41 @@ class IssuedToken:
     secret: str
 
 
+class ConnectedApp(BaseModel):
+    """The app an app connection is for: its name, and the host of the client document that vouches for it, null for
+    an app that registered itself."""
+
+    name: str
+    host: str | None
+
+
 class ApiTokenResponse(BaseModel):
     id: str
     name: str
     token_prefix: str
     created_by: str | None
+    # An app connection's are its refresh token's: it stays connected through its hourly access tokens.
     expires_at: datetime | None
     last_used_at: datetime | None
     created_at: datetime
     expired: bool
+    mcp_only: bool
+    connected_app: ConnectedApp | None = None
 
     @classmethod
     def of(cls, token: ApiToken) -> "ApiTokenResponse":
-        """A token as listed: its prefix and stamps, never the secret or its hash."""
+        """A token as listed: its prefix and stamps, never the secret or its hash, and the app of an app connection."""
         return cls(
             id=token.id,
             name=token.name,
             token_prefix=token.token_prefix,
             created_by=token.created_by,
-            expires_at=token.expires_at,
+            expires_at=token.lapses_at,
             last_used_at=token.last_used_at,
             created_at=token.created_at,
-            expired=token.expired,
+            expired=token.lapsed,
+            mcp_only=token.mcp_only,
+            connected_app=ConnectedApp(name=token.name, host=token.app_host) if token.is_app_grant else None,
         )
 
 
@@ -274,10 +323,25 @@ class ApiTokenCreatedResponse(BaseModel):
         return cls(token=issued.secret, api_token=ApiTokenResponse.of(issued.token))
 
 
-class ApiTokenListResponse(BaseModel):
-    tokens: list[ApiTokenResponse]
+class McpAccess(BaseModel):
+    """How AI assistants reach this install: whether /mcp is on, its address, and whether apps can sign in."""
+
+    enabled: bool
+    # OCTOPROX_PUBLIC_URL with /mcp; null when it is unset, and the web UI uses the address it was reached at.
+    url: str | None
+    app_sign_in: bool
 
     @classmethod
-    def of(cls, tokens: list[ApiToken]) -> "ApiTokenListResponse":
-        """The tokens as listed, in the order given."""
-        return cls(tokens=[ApiTokenResponse.of(token) for token in tokens])
+    def of(cls, url: str | None, enabled: bool, app_sign_in: bool) -> "McpAccess":
+        """The /mcp address (``Settings.mcp_url``) and the switches, as the token list shows them."""
+        return cls(enabled=enabled, url=url, app_sign_in=app_sign_in)
+
+
+class ApiTokenListResponse(BaseModel):
+    tokens: list[ApiTokenResponse]
+    mcp: McpAccess
+
+    @classmethod
+    def of(cls, tokens: list[ApiToken], mcp: McpAccess) -> "ApiTokenListResponse":
+        """The tokens as listed, in the order given, with how assistants reach the install."""
+        return cls(tokens=[ApiTokenResponse.of(token) for token in tokens], mcp=mcp)
