@@ -3,7 +3,7 @@
   "name": "com.octoprox/octoprox",
   "title": "Octoprox",
   "description": "Ask your self-hosted Octoprox what needs attention, why requests fail and what each pool costs.",
-  "version": "6.9.8",
+  "version": "7.0.0",
   "websiteUrl": "https://www.octoprox.com/mcp",
   "repository": {
     "url": "https://github.com/octoprox/octoprox",

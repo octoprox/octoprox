@@ -10,6 +10,37 @@
 #   changes  what changed, for the people who use Octoprox; `docs` is a page
 #            on octoprox.com that explains it, such as connecting#exit-headers
 
+- version: 7.0.0
+  date: 2026-11-29
+  title: AI assistants over MCP with app sign-in
+  changes:
+    - text: "AI assistants such as Claude, ChatGPT, Cursor, VS Code, Codex CLI and Gemini CLI can now connect to Octoprox at your address with /mcp added. Ask them what needs attention, why requests fail, what each connector costs and where an exit IP really is."
+      docs: mcp
+    - text: "Editors and admins can also have an assistant mute or unmute a Needs attention line, put quarantined proxies back, pause or resume a connector, or change its weight. An assistant acts with your role, sees only the tools that role allows and never sees a password or other secret."
+      docs: mcp#tools
+    - text: "When you make a token under Account, API tokens, choose AI assistant (MCP) under For to get a token that works only at /mcp. The dialog then shows the setup for each assistant with your address and token filled in."
+      docs: mcp#tokens-for-assistants
+    - text: "Admins can give a viewer service account a token for AI assistants. That gives an assistant read-only access to the install."
+      docs: mcp#a-read-only-assistant
+    - text: "claude.ai, ChatGPT and other apps can connect with just the address. You approve the app in your browser, it shows in your token list until 30 days after its last use, and Disconnect ends it at once."
+      docs: mcp#connect-an-app-with-just-the-address
+    - text: "App sign-in needs `OCTOPROX_PUBLIC_URL` set to an `https://` address the app can reach from the internet. Changing that address disconnects every connected app, and backups leave app connections out."
+      docs: mcp#connect-an-app-with-just-the-address
+    - text: "New settings `OCTOPROX_MCP_ENABLED` and `OCTOPROX_MCP_OAUTH_ENABLED` turn assistants and app sign-in off, and `OCTOPROX_MCP_REQUESTS_PER_MINUTE` limits each token to 60 requests a minute by default. Both switches are on by default, but nothing can use /mcp until someone makes a token or connects an app."
+      docs: configuration#ai-assistants-mcp
+    - text: "Behind a load balancer, list its addresses in `OCTOPROX_GEO_ECHO_TRUSTED_PROXIES`. Otherwise wrong tokens from one client can lock every assistant out until the minute ends."
+      docs: mcp#safety
+    - text: "History now says when a change was made through an AI assistant, next to the token's name. Lifting a proxy's quarantine, by hand or through an assistant, is now recorded in its History as Unquarantined."
+      docs: audit-log
+    - text: "On Octoprox Enterprise, approving an app records Token issued, and disconnecting it records Token revoked. When Octoprox ends a connection on its own, the entry names app sign-in as the actor."
+      docs: audit-log#sign-ins
+    - text: "The Connect API now takes a tag for exit reports. The traffic split now says how many of each connector's requests succeeded."
+      docs: api
+    - text: "Upgrade note: 6.9 does not start on a database that 7.0 has upgraded, so leave Helm's `--atomic` off for this release. To go back, first downgrade the database to revision 065 with the 7.0 image, which removes the tokens for AI assistants and the app connections."
+      docs: deployment#restarts-and-upgrades
+    - text: "Upgrade note: 5.x upgrades straight to 7.0 with the Migrating to 6.0 guide. The way back to 5.x is now the backup you take before the upgrade, because setting the schema version back no longer works."
+      docs: migrating-to-6#the-way-back
+
 - version: 6.9.7
   date: 2026-11-26
   title: Cloud proxies refuse internal destinations
