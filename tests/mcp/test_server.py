@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """What each role sees of /mcp's tools on both protocol paths: its own tools listed with their hints, and any other name,
-one that exists or not, answered as a tool that does not exist."""
+one that exists or not, answered as a tool that does not exist. Also what the server says about itself."""
 
 from __future__ import annotations
 
@@ -15,9 +15,10 @@ from mcp.shared.exceptions import MCPError
 from starlette.testclient import TestClient
 
 from api.mcp.middleware import ToolVisibility
+from api.mcp.server import WEBSITE_URL, install_icons
 from api.models.mcp_catalogue import MCP_TOOLS
 from api.models.user import UserRole
-from tests.mcp.conftest import LEGACY, MODERN, Asking, McpClient, Tokens
+from tests.mcp.conftest import BASE_URL, LEGACY, MODERN, Asking, McpClient, Tokens
 
 # What each role sees, in the order tools/list shows them.
 SEEN = {
@@ -119,3 +120,31 @@ class TestHints:
         # Pausing a cloud connector terminates its instances.
         assert hints["octoprox_set_connector"] == (False, True, True, False)
         assert all(hints[name] == (True, False, True, False) for name in SEEN["viewer"][:7])
+
+
+class TestServerInfo:
+    @pytest.mark.parametrize("path", [LEGACY, MODERN])
+    def test_the_server_names_its_site_and_the_install_s_own_icons(
+        self, async_client: TestClient, tokens: Tokens, path: str
+    ) -> None:
+        answer = McpClient(async_client, tokens.viewer, path).initialize()
+        info = (
+            answer["serverInfo"]
+            if path == LEGACY
+            else answer["_meta"]["io.modelcontextprotocol/serverInfo"]
+        )
+
+        assert info["websiteUrl"] == WEBSITE_URL
+        assert [(icon["src"], icon["mimeType"]) for icon in info["icons"]] == [
+            (f"{BASE_URL}/web-app-manifest-192x192.png", "image/png"),
+            (f"{BASE_URL}/favicon.svg", "image/svg+xml"),
+        ]
+
+    def test_icons_follow_the_public_url_and_none_go_out_without_one(self) -> None:
+        icons = install_icons("https://proxy.example.com/")
+
+        assert (
+            icons is not None
+            and icons[0].src == "https://proxy.example.com/web-app-manifest-192x192.png"
+        )
+        assert install_icons("") is None

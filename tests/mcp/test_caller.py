@@ -130,6 +130,6 @@ def test_building_a_server_leaves_the_root_logger_as_it_was(
     monkeypatch.setattr(root, "handlers", [])
     monkeypatch.setattr(root, "level", logging.WARNING)
 
-    build_server(cast(McpProcess, object()))
+    build_server(cast(McpProcess, SimpleNamespace(settings=SimpleNamespace(public_url=""))))
 
     assert (root.handlers, root.level) == ([], logging.WARNING)

@@ -11,6 +11,7 @@ from contextlib import asynccontextmanager
 
 from mcp.server.caching import CacheHint
 from mcp.server.mcpserver import MCPServer
+from mcp.types import Icon
 
 from api import __version__
 from api.mcp.context import McpProcess
@@ -19,6 +20,25 @@ from api.mcp.tools import TOOLS
 
 # How long a client may reuse a tool list, only for the caller it was listed for.
 TOOLS_CACHE = CacheHint(ttl_ms=300_000, scope="private")
+# The product's site, which a client may link next to the server.
+WEBSITE_URL = "https://www.octoprox.com"
+# The web UI's images a client may show for the server: a white tile for any background, and the logo. Clients such as
+# VS Code take an http server's icons only from the server's own address.
+ICON_FILES = (
+    ("web-app-manifest-192x192.png", "image/png", "192x192"),
+    ("favicon.svg", "image/svg+xml", "any"),
+)
+
+
+def install_icons(public_url: str) -> list[Icon] | None:
+    """The web UI's icons at the install's public URL; none while it is unset, since no other address is known."""
+    base = public_url.rstrip("/")
+    if not base:
+        return None
+    return [
+        Icon(src=f"{base}/{name}", mime_type=mime_type, sizes=[size])
+        for name, mime_type, size in ICON_FILES
+    ]
 
 
 def build_server(process: McpProcess) -> MCPServer[McpProcess]:
@@ -34,6 +54,8 @@ def build_server(process: McpProcess) -> MCPServer[McpProcess]:
         "octoprox",
         title="Octoprox",
         version=__version__,
+        website_url=WEBSITE_URL,
+        icons=install_icons(process.settings.public_url),
         lifespan=lifespan,
         middleware=[ToolVisibility()],
         cache_hints={"tools/list": TOOLS_CACHE},
