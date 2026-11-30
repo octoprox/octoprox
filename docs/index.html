@@ -257,6 +257,68 @@ hero: true
     .crop-diagnose { --cx: 262; --cy: 146; --cw: 456; --ch: 394; }
   }
 
+  /* ---------- Ask: an example conversation in the shot frame, drawn in the site's type and colours ---------- */
+  /* A bar like the terminal's, the question on the right in the soft primary, the tools the assistant called as
+     chips, then its answer as plain text: no avatars and no chat app's look */
+  .ask-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 10px 12px 10px 16px;
+    border-bottom: 1px solid var(--line);
+    font-family: var(--font-mono);
+    font-size: 12px;
+    font-weight: 500;
+    line-height: 1.3;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--muted);
+  }
+  .ask-bar-title { display: inline-flex; align-items: center; gap: 8px; white-space: nowrap; }
+  .ask-bar-title svg { width: 16px; height: 16px; flex: none; }
+  .ask-bar .badge { font-family: var(--font-sans); letter-spacing: 0; text-transform: none; }
+  .ask-body { display: grid; gap: 18px; padding: clamp(18px, 0.75rem + 1.1vw, 28px); }
+  .ask-q {
+    justify-self: end;
+    max-width: 88%;
+    padding: 10px 14px;
+    border-radius: 14px;
+    background: var(--primary-soft);
+    color: var(--fg);
+    font-size: 15px;
+    font-weight: 500;
+    line-height: 1.5;
+  }
+  .ask-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; color: var(--muted); font-size: 13px; line-height: 1.3; }
+  .ask-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 26px;
+    padding: 0 10px;
+    border: 1px solid var(--line);
+    border-radius: 9999px;
+    background: var(--raised);
+    color: var(--fg);
+    font-size: 12.5px;
+    font-weight: 500;
+    white-space: nowrap;
+  }
+  .ask-chip svg { width: 13px; height: 13px; flex: none; color: var(--muted); }
+  .ask-a { display: grid; gap: 10px; color: var(--fg); font-size: 15px; line-height: 1.6; }
+  .ask-a strong { font-weight: 600; white-space: nowrap; }
+  .ask-quote { padding: 1px 0 1px 12px; border-left: 2px solid var(--line-strong); color: var(--muted); font-family: var(--font-mono); font-size: 13px; line-height: 1.55; }
+  @media (max-width: 639.98px) {
+    .ask-bar { padding-left: 14px; }
+    .ask-body { gap: 16px; }
+    .ask-q { max-width: 92%; }
+  }
+  /* The narrowest phones keep the bar on one line */
+  @media (max-width: 399.98px) {
+    .ask-bar-long { display: none; }
+  }
+
   /* ---------- Section heads: the heading on the left, the lead on the right ---------- */
   .split-head { display: grid; grid-template-columns: minmax(0, 6fr) minmax(0, 5fr); align-items: end; gap: 16px 72px; margin-bottom: clamp(2.25rem, 1.5rem + 2.5vw, 3.5rem); }
   .split-head .section-head { margin-bottom: 0; }
@@ -266,6 +328,8 @@ hero: true
   }
 
   /* ---------- Editions: one card per edition, each with a real screen ---------- */
+  /* It follows the Ask chapter on the same background, so a rule marks the new section */
+  .editions-band { border-top: 1px solid var(--line); }
   .editions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 24px; }
   .ed {
     display: flex;
@@ -534,7 +598,7 @@ hero: true
     <div class="tour-head">
       <p class="eyebrow">Product tour</p>
       <h2 id="tour-title">Where traffic goes, where it exits, what it costs and why it fails</h2>
-      <p class="lead">Four screens from every project, shown with demo data.</p>
+      <p class="lead">Four screens from every project and an example conversation, all with demo data.</p>
     </div>
     <article class="chapter-grid" id="route" aria-labelledby="route-title">
       <header class="chapter-head">
@@ -644,14 +708,50 @@ hero: true
         <div class="fact"><dt class="label">Failures</dt><dd>By kind, vendor status and connector, with the vendor's own answer.</dd></div>
         <div class="fact"><dt class="label">Latency</dt><dd>Split into routing, preflight, connect, handshake and response: Octoprox's time apart from the vendor's.</dd></div>
         <div class="fact"><dt class="label">Prometheus</dt><dd>Metrics per project and per process. Every API request carries an <code>X-Request-ID</code> that each of its log lines names.</dd></div>
-        <div class="fact"><dt class="label">AI assistants</dt><dd>Ask Claude, ChatGPT or your coding assistant what is wrong, why, and what each pool costs.</dd></div>
       </dl>
       <p class="chapter-more"><a class="link" href="{{ site.baseurl }}/metrics">Learn more about metrics<svg class="arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"></path><path d="m12 5 7 7-7 7"></path></svg></a></p>
     </div>
   </div>
 </section>
 
-<section class="section" id="editions" aria-labelledby="editions-title">
+<section class="chapter chapter-split" id="ask" aria-labelledby="ask-title">
+  <div class="container chapter-grid">
+    <header class="chapter-head">
+      <p class="chapter-tag"><span class="chapter-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.992 16.342a2 2 0 0 1 .094 1.167l-1.065 3.29a1 1 0 0 0 1.236 1.168l3.413-.998a2 2 0 0 1 1.099.092 10 10 0 1 0-4.777-4.719"></path><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"></path><path d="M12 17h.01"></path></svg></span><span class="chapter-num">05</span> <span>Ask</span></p>
+      <h3 class="chapter-title" id="ask-title">Ask your AI assistant what is wrong, and why</h3>
+      <p class="chapter-text">Claude, ChatGPT, Cursor, VS Code and others answer from your own install: what needs attention, why requests fail and what each pool costs.</p>
+    </header>
+    <figure class="chapter-shot">
+      <div class="shot ask">
+        <div class="ask-bar" aria-hidden="true">
+          <span class="ask-bar-title"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 8V4H8"></path><rect width="16" height="12" x="4" y="8" rx="2"></rect><path d="M2 14h2"></path><path d="M20 14h2"></path><path d="M15 13v2"></path><path d="M9 13v2"></path></svg>AI assistant</span>
+          <span class="badge badge-available badge-dot"><span><span class="ask-bar-long">Connected to </span>Octoprox</span></span>
+        </div>
+        <div class="ask-body">
+          <p class="ask-q"><span class="visually-hidden">You ask: </span>Why did Price monitoring's success rate drop this morning?</p>
+          <p class="ask-tools"><span>Asked Octoprox<span class="visually-hidden">:</span></span> <span class="ask-chip"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.106-3.105c.32-.322.863-.22.983.218a6 6 0 0 1-8.259 7.057l-7.91 7.91a1 1 0 0 1-2.999-3l7.91-7.91a6 6 0 0 1 7.057-8.259c.438.12.54.662.219.984z"></path></svg>Diagnose a project</span><span class="visually-hidden">, </span> <span class="ask-chip"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.106-3.105c.32-.322.863-.22.983.218a6 6 0 0 1-8.259 7.057l-7.91 7.91a1 1 0 0 1-2.999-3l7.91-7.91a6 6 0 0 1 7.057-8.259c.438.12.54.662.219.984z"></path></svg>Failure examples</span></p>
+          <div class="ask-a">
+            <p><span class="visually-hidden">The assistant answers: </span>Mostly the <strong>Oxylabs pool</strong> connector. From 09:41 to 10:14 its success rate fell to 64%, from 96% at that time yesterday, and the project's to 94.4%. The other four connectors held steady.</p>
+            <p>Oxylabs refused those requests with <strong>502 Bad Gateway</strong>:</p>
+            <blockquote class="ask-quote"><p>upstream connect error or disconnect/reset before headers. reset reason: connection timeout</p></blockquote>
+            <p>It recovered on its own at 10:14. For the last 25 minutes, though, Oxylabs has answered <strong>429</strong>: the account's concurrent session limit is reached. Shall I lower its weight from 2 to 1?</p>
+          </div>
+        </div>
+      </div>
+      <figcaption class="shot-note">An example: why a project's success rate dropped, answered from its own failures.</figcaption>
+    </figure>
+    <div class="chapter-body">
+      <dl class="facts">
+        <div class="fact"><dt class="label">Your role</dt><dd>It acts with your role, and never sees a password or other secret.</dd></div>
+        <div class="fact"><dt class="label">Two ways in</dt><dd>Sign in from claude.ai or ChatGPT with your install's address, or paste a token into a coding assistant.</dd></div>
+        <div class="fact"><dt class="label">Changes</dt><dd>Editors can have it mute an alert, put proxies back or pause a connector, each one shown in History.</dd></div>
+      </dl>
+      <p class="chapter-more"><a class="link" href="{{ site.baseurl }}/mcp">Learn more about AI assistants<svg class="arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"></path><path d="m12 5 7 7-7 7"></path></svg></a></p>
+    </div>
+  </div>
+</section>
+
+<section class="section editions-band" id="editions" aria-labelledby="editions-title">
   <div class="container">
     <div class="split-head">
       <div class="section-head">
