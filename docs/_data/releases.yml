@@ -10,6 +10,13 @@
 #   changes  what changed, for the people who use Octoprox; `docs` is a page
 #            on octoprox.com that explains it, such as connecting#exit-headers
 
+- version: 7.0.1
+  date: 2026-11-30
+  title: Octoprox icon in AI assistants
+  changes:
+    - text: "AI assistants connected to your install now show the Octoprox icon next to its name and tools."
+      docs: mcp
+
 - version: 7.0.0
   date: 2026-11-29
   title: AI assistants over MCP with app sign-in
