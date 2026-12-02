@@ -9,17 +9,35 @@ import asyncio
 import functools
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any
 
 import structlog
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
+from pydantic import BaseModel
 
 from api.models.mcp_catalogue import McpTool
 from api.services.errors import USER_ERRORS, UnavailableError, store_error_text, unavailable_store
 
 logger = structlog.get_logger()
+
+
+def with_utc_offsets(value: Any) -> Any:
+    """``value`` with each time in it that has no offset marked UTC, as the tables store times: an outputSchema's
+    date-time is RFC 3339, which needs the offset, and a client checking formats refuses an answer without it."""
+    if isinstance(value, datetime):
+        return value.replace(tzinfo=UTC) if value.tzinfo is None else value
+    if isinstance(value, BaseModel):
+        return value.model_copy(update={name: with_utc_offsets(item) for name, item in value})
+    if isinstance(value, dict):
+        return {key: with_utc_offsets(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [with_utc_offsets(item) for item in value]
+    if type(value) is tuple:
+        return tuple(with_utc_offsets(item) for item in value)
+    return value
 
 
 @dataclass(frozen=True)
@@ -35,7 +53,8 @@ class ToolSpec:
     timeout_seconds: float | None = None
 
     def register(self, server: MCPServer[Any]) -> None:
-        """Add the tool to ``server``, its errors answered with the message REST gives and a read cut at its timeout."""
+        """Add the tool to ``server``, its answer's times marked UTC, its errors answered with the message REST gives
+        and a read cut at its timeout."""
         tool, fn, timeout = self.tool, self.fn, self.timeout_seconds
 
         @functools.wraps(fn)
@@ -43,7 +62,7 @@ class ToolSpec:
             deadline = asyncio.timeout(timeout)
             try:
                 async with deadline:
-                    return await fn(*args, **kwargs)
+                    return with_utc_offsets(await fn(*args, **kwargs))
             except USER_ERRORS as exc:
                 raise ToolError(str(exc)) from exc
             except Exception as exc:

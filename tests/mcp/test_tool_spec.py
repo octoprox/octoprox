@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import asyncpg.exceptions  # type: ignore[import-untyped]
@@ -147,6 +148,41 @@ class TestTimeout:
 
         assert result.is_error is False
         assert result.structured_content == {"value": "v"}
+
+
+class Seen(BaseModel):
+    at: datetime
+
+
+class Times(BaseModel):
+    at: datetime
+    checked_at: datetime | None
+    seen: list[Seen]
+    by_place: dict[str, Seen]
+
+
+class TestTimes:
+    async def test_a_time_without_an_offset_is_answered_as_utc(self) -> None:
+        stored = datetime(2026, 12, 2, 11, 34, 4, 196427)
+        local = datetime(2026, 12, 2, 12, 34, tzinfo=timezone(timedelta(hours=1)))
+
+        async def octoprox_probe(value: str) -> Times:
+            """Answers the times."""
+            return Times(
+                at=stored,
+                checked_at=local,
+                seen=[Seen(at=stored)],
+                by_place={"GB": Seen(at=stored)},
+            )
+
+        result = await _call(ToolSpec(READ, octoprox_probe, "Probes."))
+
+        assert result.structured_content == {
+            "at": "2026-12-02T11:34:04.196427Z",
+            "checked_at": "2026-12-02T12:34:00+01:00",
+            "seen": [{"at": "2026-12-02T11:34:04.196427Z"}],
+            "by_place": {"GB": {"at": "2026-12-02T11:34:04.196427Z"}},
+        }
 
 
 class TestRegistration:
