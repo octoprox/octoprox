@@ -10,6 +10,13 @@
 #   changes  what changed, for the people who use Octoprox; `docs` is a page
 #            on octoprox.com that explains it, such as connecting#exit-headers
 
+- version: 7.0.2
+  date: 2026-12-02
+  title: MCP tool answers give times in UTC
+  changes:
+    - text: "MCP tools now mark every time in their answers as UTC. Before this, an AI assistant that checks answer formats could refuse an answer because its times had no time zone."
+      docs: mcp
+
 - version: 7.0.1
   date: 2026-11-30
   title: Octoprox icon in AI assistants
