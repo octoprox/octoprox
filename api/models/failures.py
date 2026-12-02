@@ -62,8 +62,8 @@ class FailureLogRow:
         )
 
 
-class FailureRecord(BaseModel):
-    """One example: a failure, and every identical one since, whichever gateway saw it."""
+class FailureExample(BaseModel):
+    """One example: a failure, and every identical one since, whichever gateway saw it; each answer gives its times."""
 
     id: str = Field(
         description="Kind and fingerprint, e.g. upstream_timeout:3f9a0c1b2d4e5f60; the same while it recurs"
@@ -103,6 +103,11 @@ class FailureRecord(BaseModel):
         description="Milliseconds each step took for the first failure of the example, by step",
     )
     count: int = Field(description="How many failures this example stands for")
+
+
+class FailureRecord(FailureExample):
+    """The example as REST gives it, its times naive UTC text to the microsecond."""
+
     first_at: str
     last_at: str
 

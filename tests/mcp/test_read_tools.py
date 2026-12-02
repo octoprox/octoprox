@@ -441,6 +441,7 @@ class TestFailuresTool:
         )
         [record] = found["records"]
         assert (record["connector_name"], record["upstream_status"]) == ("Bright Data", 407)
+        assert record["first_at"].endswith("Z") and record["last_at"].endswith("Z")
         _assert_third_party(record["upstream_message"])
         assert (found["total"], found["enabled"]) == (2, True)
 

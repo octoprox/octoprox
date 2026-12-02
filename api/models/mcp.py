@@ -42,8 +42,8 @@ from api.models.exit_reputation import (
 )
 from api.models.failures import (
     FailureCounts,
+    FailureExample,
     FailureLogResponse,
-    FailureRecord,
     FailureSeries,
     FailureSummaryResponse,
 )
@@ -310,7 +310,7 @@ class McpAttentionLine(AttentionLine):
     ]
 
 
-class McpFailureRecord(FailureRecord):
+class McpFailureRecord(FailureExample):
     """One failure example without the upstream proxy's address, the step timings or the tunnel device."""
 
     message: ThirdPartyText
@@ -323,6 +323,8 @@ class McpFailureRecord(FailureRecord):
     proxy: Annotated[SkipJsonSchema[str | None], Field(exclude=True)] = None
     steps: Annotated[SkipJsonSchema[dict[str, float] | None], Field(exclude=True)] = None
     peer_id: Annotated[SkipJsonSchema[str | None], Field(exclude=True)] = None
+    first_at: datetime
+    last_at: datetime
 
 
 class McpFailureSummary(FailureSummaryResponse):
