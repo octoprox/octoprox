@@ -10,6 +10,15 @@
 #   changes  what changed, for the people who use Octoprox; `docs` is a page
 #            on octoprox.com that explains it, such as connecting#exit-headers
 
+- version: 7.0.4
+  date: 2026-12-07
+  title: MCP proxy listing and more connector settings
+  changes:
+    - text: "AI assistants can list a project's or one connector's proxies with the new List proxies tool, 100 a page, up to 1,000, or all at once. Each proxy shows its upstream host and port, exit IP, location, status and quarantine, but never its credentials."
+      docs: mcp#tools
+    - text: "AI assistants can now change more connector settings. Besides pausing, resuming and setting the weight, the Change a connector's settings tool now sets Maximum proxies, countries, rate limit, health check interval and traffic settings."
+      docs: mcp#tools
+
 - version: 7.0.3
   date: 2026-12-02
   title: Consistent failure times for AI assistants
