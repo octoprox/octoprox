@@ -6,6 +6,51 @@ Octoprox is an open-source, self-hosted proxy manager: one endpoint that routes 
 
 It is an alternative to Scrapoxy, which was discontinued in February 2026, and a [migration guide](docs/scrapoxy-migration.md) maps every Scrapoxy setting to Octoprox. Documentation, guides and Octoprox Enterprise: [www.octoprox.com](https://www.octoprox.com).
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/screens/overview-dark.webp">
+  <img src="docs/assets/screens/overview-light.webp" alt="The Overview of the Price monitoring project: a 97.5% success rate over 24 hours, pool health for 161 proxies, requests, latency by step, traffic, spend this month and the countries the pool exits in">
+</picture>
+
+## Product tour
+
+Where traffic goes, where it exits, what it costs and why it fails: four screens from every project, all with demo data. The full tour is on [www.octoprox.com](https://www.octoprox.com).
+
+### Route: one endpoint in front of every pool
+
+Clients send every request to one address. Octoprox picks a connector by weight, then a proxy inside it with one of five strategies. [Learn more about routing](docs/routing-strategies.md)
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/screens/connectors-dark.webp">
+  <img src="docs/assets/screens/connectors-light.webp" alt="The Connectors page: AWS us-east-1, GCP Frankfurt, Bright Data, an Oxylabs pool and a Webshare list, each with its weight, expected and observed share of traffic, spend and usage against its limit">
+</picture>
+
+### Verify: check where the exits really are
+
+An exit's location comes from IP databases you host (MaxMind, DB-IP, IPinfo or IP2Location) before the vendor's claim. Each claim is confirmed, contradicted or left open, at country, state and city. [Learn more about IP attribution](docs/ip-attribution.md)
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/screens/locations-dark.webp">
+  <img src="docs/assets/screens/locations-light.webp" alt="The Exit locations page: each provider's accuracy at country, state and city, its unique and reused exit IPs, and where its claims were wrong, such as US claimed and CA found">
+</picture>
+
+### Meter: see what every pool costs, and choose what happens at a cap
+
+Bytes are metered while transfers run, per connector, per day, week or month. A price per GB shows usage as spend. [Learn more about traffic limits](docs/traffic-limits.md)
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/screens/connector-detail-dark.webp">
+  <img src="docs/assets/screens/connector-detail-light.webp" alt="A Bright Data connector's traffic limit of 160 GB a month, set to block new requests at the limit, with a price of 5.88 USD per GB and 141.68 GB used so far">
+</picture>
+
+### Diagnose: know what failed, and where the time went
+
+Requests, success rate, latency and bytes per proxy, project, connector, tunnel device and destination host, under one time range from 1h to 90d. [Learn more about metrics](docs/metrics.md)
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/screens/failures-dark.webp">
+  <img src="docs/assets/screens/failures-light.webp" alt="The Failures page: 89,724 failures in 24 hours by kind, such as upstream timeouts and vendor refusals with their status codes, over time and by connector">
+</picture>
+
 ## Features
 
 - **Cloud Integrations**: Dynamically provision proxy instances on AWS, GCP, and Azure
