@@ -11,9 +11,9 @@ from __future__ import annotations
 
 import re
 from datetime import datetime
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
-from pydantic import AfterValidator, BaseModel, Field, StringConstraints
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StringConstraints
 from pydantic.json_schema import SkipJsonSchema
 
 from api.core.logging import scrubbed
@@ -26,10 +26,16 @@ from api.models.attention import (
     ProjectsAttention,
 )
 from api.models.connector import (
+    BYTES_PER_GB,
     MAX_ROUTING_WEIGHT,
+    Connector,
     ConnectorAdjustment,
     ConnectorResponse,
     ConnectorRow,
+    RateLimitConfig,
+    TrafficConfig,
+    TrafficLimitAction,
+    TrafficPeriod,
 )
 from api.models.exit_reports import ExitReportIn
 from api.models.exit_reputation import (
@@ -74,7 +80,7 @@ from api.models.project import (
     ProjectResponse,
     ProjectView,
 )
-from api.models.proxy import MAX_QUARANTINE_LIFTS, ProxyResponse, ProxyView
+from api.models.proxy import MAX_QUARANTINE_LIFTS, ProxyPage, ProxyResponse, ProxyView
 from api.models.release import ReleasesResponse
 from api.models.system import SystemTopology, WorkStreams
 from api.models.user import UserRole
@@ -87,6 +93,9 @@ IP_ROWS = 20
 QUARANTINED_ROWS = 20
 # The most exit reports one call sends.
 EXIT_REPORTS = 100
+# The proxies one page lists unless the call asks for another number, and the most it may ask for.
+PROXY_PAGE = 100
+MAX_PROXY_PAGE = 1000
 # What a pause and a resume do to a cloud connector's instances, as the scale job carries them out.
 CLOUD_PAUSED = "Its instances drain and are terminated, so their IPs are gone"
 CLOUD_RESUMED = "New instances start, with new IPs; that takes minutes"
@@ -222,6 +231,131 @@ Weight = Annotated[
         "other connectors (weights 1 and 3 split requests 1:3)",
     ),
 ]
+PageSize = Annotated[
+    int, Field(ge=1, le=MAX_PROXY_PAGE, description=f"Proxies per page, 1-{MAX_PROXY_PAGE}")
+]
+ProxyCursor = Annotated[
+    str,
+    Field(
+        min_length=1,
+        max_length=255,
+        description="The next_after of the page before: the page starts after that proxy",
+    ),
+]
+MaxProxies = Annotated[
+    int,
+    Field(
+        ge=1,
+        description="Maximum proxies: on a vendor connector the most proxies it holds (per country where it lists "
+        "countries); on a cloud connector the most instances it scales to",
+    ),
+]
+Countries = Annotated[
+    list[CountryCode],
+    Field(
+        max_length=300,
+        description="The countries the connector lists, replacing its list; [] for none, which on most vendors means "
+        "any country",
+    ),
+]
+HealthCheckSeconds = Annotated[
+    int,
+    Field(ge=10, le=86400, description="Seconds between two health checks of each of its proxies"),
+]
+
+
+class RateLimitSettings(BaseModel):
+    """A connector's rate limit, the keys given replacing its own; a connector without one needs the four numbers."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    max_requests: int | None = Field(
+        default=None,
+        ge=1,
+        description="Requests one proxy may take within the window before it is quarantined",
+    )
+    window_seconds: int | None = Field(
+        default=None, ge=1, le=86400, description="The sliding window, in seconds"
+    )
+    quarantine_seconds_min: int | None = Field(
+        default=None, ge=1, le=86400, description="The shortest quarantine, in seconds"
+    )
+    quarantine_seconds_max: int | None = Field(
+        default=None, ge=1, le=86400, description="The longest quarantine, in seconds"
+    )
+    sticky_quarantine: bool | None = Field(
+        default=None,
+        description="Under sticky routing, refuse a session whose proxy is quarantined (429) rather than move it",
+    )
+
+    def given(self) -> dict[str, Any]:
+        """The keys the call set, as the stored config names them."""
+        return self.model_dump(exclude_none=True)
+
+
+class TrafficSettings(BaseModel):
+    """A connector's traffic settings, the keys given replacing its own."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    limit_gb: float | None = Field(
+        default=None,
+        gt=0,
+        description="The limit in decimal GB (as vendors bill), both directions together; null for no limit",
+    )
+    period: TrafficPeriod | None = Field(
+        default=None, description="How often usage starts over: day, week or month"
+    )
+    reset_day: int | None = Field(
+        default=None,
+        ge=1,
+        le=28,
+        description="The day a period starts: 1 (Monday) to 7 for a week, 1-28 of the month",
+    )
+    action: TrafficLimitAction | None = Field(
+        default=None,
+        description="At the limit: alert only, block new requests, or interrupt running transfers too",
+    )
+    warn_percent: int | None = Field(
+        default=None, ge=1, le=100, description="Flag the connector past this share of its limit"
+    )
+    limit_status: int | None = Field(
+        default=None,
+        description="What clients get when no connector is left to serve them: 509, or 429 for clients that expect it",
+    )
+    price_per_gb: float | None = Field(
+        default=None, ge=0, description="The vendor's price per decimal GB; null for none"
+    )
+    currency: str | None = Field(
+        default=None,
+        min_length=3,
+        max_length=3,
+        description="A three-letter ISO 4217 code, such as USD",
+    )
+
+    def given(self) -> dict[str, Any]:
+        """The keys the call set, as the stored config names them: the limit in bytes, and null only where it removes
+        the limit or the price."""
+        given = {
+            key: value
+            for key, value in self.model_dump(mode="json", exclude_unset=True).items()
+            if value is not None or key in ("limit_gb", "price_per_gb")
+        }
+        if "limit_gb" in given:
+            gb = given.pop("limit_gb")
+            given["limit_bytes"] = None if gb is None else round(gb * BYTES_PER_GB)
+        return given
+
+
+RateLimitChange = Annotated[
+    RateLimitSettings | Literal["off"],
+    Field(description='The rate limit keys to change, or "off" to remove the rate limit'),
+]
+HealthCheckChange = Annotated[
+    HealthCheckSeconds | Literal["default"],
+    Field(description='Seconds between two health checks of each proxy, 10-86400, or "default" for the install\'s'),
+]
+
 
 # --- Views ----------------------------------------------------------------------------------
 
@@ -297,6 +431,13 @@ class McpProxy(ProxyResponse):
     password: Annotated[SkipJsonSchema[str | None], Field(exclude=True)] = None
     display_host: Annotated[SkipJsonSchema[str], Field(exclude=True)] = ""
     location: Annotated[SkipJsonSchema[dict[str, Any] | None], Field(exclude=True)] = None
+
+
+class McpListedProxy(McpProxy):
+    """A proxy as REST shows it with its upstream address, without its credentials or location record."""
+
+    host: str = Field(description="The upstream proxy's host the gateways connect to, as the vendor gave it")
+    port: int
 
 
 class McpAttentionLine(AttentionLine):
@@ -805,8 +946,64 @@ class Unmuted(BaseModel):
         return cls(removed=removed, attention=McpProjectAttention.of(attention))
 
 
+class ProxiesPage(BaseModel):
+    """A page of a project's or a connector's proxies in id order, and how many there are in all."""
+
+    total: int = Field(description="Every proxy of the project or the connector, on this page or not")
+    listed: int = Field(description="The proxies on this page")
+    next_after: str | None = Field(
+        description="Pass it as after to read the next page; null on the last page"
+    )
+    proxies: list[McpListedProxy]
+
+    @classmethod
+    def of(cls, page: ProxyPage) -> ProxiesPage:
+        """The page's proxies through their view."""
+        return cls(
+            total=page.total,
+            listed=len(page.proxies),
+            next_after=page.next_after,
+            proxies=[
+                McpListedProxy.model_validate(ProxyResponse.of(view).model_dump())
+                for view in page.proxies
+            ],
+        )
+
+
+class McpConnectorSettings(BaseModel):
+    """The settings octoprox_set_connector sets, as a connector has them."""
+
+    enabled: bool
+    weight: int
+    max_proxies: int | None = Field(
+        description="Maximum proxies; null when its type has none or it is left empty"
+    )
+    countries: list[str] = Field(description="The countries it lists; empty for none")
+    rate_limit: RateLimitConfig | None = Field(description="Null when it has no rate limit")
+    health_check_interval_seconds: int | None = Field(
+        description="Its own health check interval; null when the install's default applies"
+    )
+    traffic: TrafficConfig = Field(description="Its traffic settings, the limit in bytes")
+
+    @classmethod
+    def of(
+        cls, connector: Connector, size_key: str | None, country_key: str | None
+    ) -> McpConnectorSettings:
+        """The connector's settings, Maximum proxies and the countries read under the keys its type keeps them."""
+        size = connector.config.get(size_key) if size_key else None
+        return cls(
+            enabled=connector.enabled,
+            weight=connector.weight,
+            max_proxies=int(size) if isinstance(size, int | float) and not isinstance(size, bool) else None,
+            countries=connector.countries_under(country_key) if country_key else [],
+            rate_limit=connector.parsed_rate_limit_config,
+            health_check_interval_seconds=connector.own_health_check_interval,
+            traffic=connector.parsed_traffic_config,
+        )
+
+
 class ConnectorChange(BaseModel):
-    """A connector paused, resumed or weighed anew: what it was and is now, and its share of requests after."""
+    """A connector's settings before and after a change, and its share of requests after."""
 
     changed: bool = Field(
         description="False when it already was as asked: nothing was written or started"
@@ -817,10 +1014,8 @@ class ConnectorChange(BaseModel):
         description="A cloud connector: a pause drains and terminates its instances, and a resume starts new ones "
         "with new IPs"
     )
-    enabled_before: bool
-    enabled_after: bool
-    weight_before: int
-    weight_after: int
+    before: McpConnectorSettings
+    after: McpConnectorSettings
     instances: str | None = Field(
         description="What a pause or resume does to a cloud connector's instances; null for any other change"
     )
@@ -834,16 +1029,15 @@ class ConnectorChange(BaseModel):
     ) -> ConnectorChange:
         """The connector before and after, with its slice of the split read after the change."""
         before, after = adjustment.before, adjustment.after
+        keys = (adjustment.size_key, adjustment.country_key)
         paused_or_resumed = adjustment.cloud and before.enabled != after.enabled
         return cls(
             changed=adjustment.changed,
             connector_id=after.id,
             name=after.name,
             cloud=adjustment.cloud,
-            enabled_before=before.enabled,
-            enabled_after=after.enabled,
-            weight_before=before.weight,
-            weight_after=after.weight,
+            before=McpConnectorSettings.of(before, *keys),
+            after=McpConnectorSettings.of(after, *keys),
             instances=(CLOUD_RESUMED if after.enabled else CLOUD_PAUSED)
             if paused_or_resumed
             else None,

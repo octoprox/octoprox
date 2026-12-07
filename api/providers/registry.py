@@ -83,6 +83,23 @@ class ProviderType:
     def discovery_hosts(self) -> list[str]:
         return self.descriptor.discovery_hosts() if self.descriptor else []
 
+    @property
+    def size_key(self) -> str | None:
+        """The connector field its connectors keep Maximum proxies under: ``max_proxies`` on a cloud type, the count
+        field of a descriptor's proxy types otherwise; None when its connectors have none."""
+        keys = {spec.key for spec in self.connector_fields}
+        if self.cloud:
+            candidates = ["max_proxies"]
+        elif self.descriptor is not None:
+            candidates = [
+                ptype.count_field.removeprefix("connector.")
+                for ptype in self.descriptor.proxy_types
+                if ptype.count_field.startswith("connector.")
+            ]
+        else:
+            candidates = []
+        return next((key for key in candidates if key in keys), None)
+
 
 def countries_preset() -> list[OptionSpec]:
     return [OptionSpec(value=c.code, label=c.name) for c in COUNTRIES]
@@ -264,6 +281,11 @@ class ProviderRegistry:
         if ptype is None:
             return None
         return next((f.key for f in ptype.connector_fields if FieldSetValidator.is_country_field(f)), None)
+
+    def size_key(self, type_id: str) -> str | None:
+        """The connector config key a type keeps Maximum proxies under; None when its connectors have none."""
+        ptype = self._types.get(type_id)
+        return ptype.size_key if ptype is not None else None
 
     def list(self) -> list[ProviderType]:
         return sorted(self._types.values(), key=lambda t: (t.kind != "code", t.name.lower()))

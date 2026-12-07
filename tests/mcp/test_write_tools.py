@@ -408,9 +408,9 @@ class TestSetConnector:
             False,
         )
         assert (
-            change["weight_before"],
-            change["weight_after"],
-            change["enabled_after"],
+            change["before"]["weight"],
+            change["after"]["weight"],
+            change["after"]["enabled"],
             change["instances"],
         ) == (1, 3, True, None)
         # Read after the change: three parts of four against the spare.
@@ -446,10 +446,10 @@ class TestSetConnector:
         assert (
             paused["changed"],
             paused["cloud"],
-            paused["enabled_after"],
+            paused["after"]["enabled"],
             paused["instances"],
         ) == (True, True, False, CLOUD_PAUSED)
-        assert (resumed["enabled_after"], resumed["instances"]) == (True, CLOUD_RESUMED)
+        assert (resumed["after"]["enabled"], resumed["instances"]) == (True, CLOUD_RESUMED)
         # The scale run drains and terminates the instances, as after the edit in the UI.
         assert by_tool == (
             _queued(async_client, JobKind.SCALE),
@@ -469,10 +469,21 @@ class TestSetConnector:
         change = _answer(
             McpClient(async_client, tokens.editor),
             "octoprox_set_connector",
-            {"project": "shop", "connector": "AWS", "enabled": True, "weight": 1},
+            {
+                "project": "shop",
+                "connector": "AWS",
+                "enabled": True,
+                "weight": 1,
+                "max_proxies": 4,
+                "countries": [],
+                "rate_limit": "off",
+                "health_check_interval": "default",
+                "traffic": {"action": "alert"},
+            },
         )
 
         assert (change["changed"], change["instances"]) == (False, None)
+        assert change["before"] == change["after"]
         assert (
             _history(async_client, auth_headers, "connector", change["connector_id"], "updated")
             == []
@@ -482,7 +493,139 @@ class TestSetConnector:
             [],
         )
 
-    def test_enabled_or_weight_must_be_given(
+    def test_maximum_proxies_and_countries_go_where_its_type_keeps_them(
+        self,
+        async_client: TestClient,
+        auth_headers: dict[str, str],
+        tokens: Tokens,
+        pools: dict[str, Any],
+    ) -> None:
+        on_app_loop(async_client, api_runtime(async_client).redis_client.client.flushdb)
+
+        change = _answer(
+            McpClient(async_client, tokens.editor),
+            "octoprox_set_connector",
+            {"project": "shop", "connector": "aws", "max_proxies": 6, "countries": ["us", "gb"]},
+        )
+
+        before, after = change["before"], change["after"]
+        assert (before["max_proxies"], before["countries"]) == (4, [])
+        assert (after["max_proxies"], after["countries"], change["changed"]) == (6, ["US", "GB"], True)
+        url = f"/api/v1/projects/{pools['id']}/connectors/{change['connector_id']}"
+        stored = async_client.get(url, headers=auth_headers).json()["config"]
+        assert (stored["max_proxies"], stored["countries"], stored["min_proxies"]) == (6, ["US", "GB"], 1)
+        # The scale run an edit asks for.
+        assert _queued(async_client, JobKind.SCALE) == [change["connector_id"]]
+        [entry] = _history(async_client, auth_headers, "connector", change["connector_id"], "updated")
+        assert {"config.max_proxies", "config.countries"} <= entry["changes"].keys()
+
+    def test_a_static_connector_has_no_maximum_proxies(
+        self, async_client: TestClient, tokens: Tokens, pools: dict[str, Any]
+    ) -> None:
+        text = _error(
+            McpClient(async_client, tokens.editor),
+            "octoprox_set_connector",
+            {"project": "shop", "connector": "main", "max_proxies": 5},
+        )
+
+        assert text == "Error executing tool octoprox_set_connector: Main has no Maximum proxies to set"
+
+    def test_a_rate_limit_is_set_merged_and_turned_off_letting_its_quarantined_proxies_out(
+        self,
+        async_client: TestClient,
+        auth_headers: dict[str, str],
+        tokens: Tokens,
+        pools: dict[str, Any],
+    ) -> None:
+        mcp = McpClient(async_client, tokens.editor)
+        main = {"project": "shop", "connector": "main"}
+        limit = {
+            "max_requests": 10,
+            "window_seconds": 3600,
+            "quarantine_seconds_min": 60,
+            "quarantine_seconds_max": 120,
+        }
+        partial = _error(mcp, "octoprox_set_connector", {**main, "rate_limit": {"max_requests": 10}})
+        proxies = async_client.get(
+            f"/api/v1/projects/{pools['id']}/proxies", headers=auth_headers
+        ).json()["proxies"]
+        [held] = [proxy["id"] for proxy in proxies if proxy["connector_name"] == "Main"]
+        _quarantine(async_client, {held: time.time() + 600})
+
+        added = _answer(mcp, "octoprox_set_connector", {**main, "rate_limit": limit})
+        merged = _answer(mcp, "octoprox_set_connector", {**main, "rate_limit": {"max_requests": 20}})
+        removed = _answer(mcp, "octoprox_set_connector", {**main, "rate_limit": "off"})
+
+        assert partial == (
+            "Error executing tool octoprox_set_connector: Main has no rate limit yet; give window_seconds, "
+            "quarantine_seconds_min, quarantine_seconds_max too"
+        )
+        assert (added["before"]["rate_limit"], added["after"]["rate_limit"]) == (
+            None,
+            {**limit, "sticky_quarantine": False},
+        )
+        assert merged["after"]["rate_limit"] == {
+            **limit,
+            "max_requests": 20,
+            "sticky_quarantine": False,
+        }
+        assert (removed["changed"], removed["after"]["rate_limit"]) == (True, None)
+        # A new rate limit lets the proxies quarantined under the old one out, as an edit does.
+        assert _quarantined(async_client) == []
+
+    def test_the_health_check_interval_and_back_to_the_install_s(
+        self, async_client: TestClient, tokens: Tokens, pools: dict[str, Any]
+    ) -> None:
+        mcp = McpClient(async_client, tokens.editor)
+        main = {"project": "shop", "connector": "main"}
+
+        own = _answer(mcp, "octoprox_set_connector", {**main, "health_check_interval": 300})
+        default = _answer(mcp, "octoprox_set_connector", {**main, "health_check_interval": "default"})
+
+        assert (own["before"]["health_check_interval_seconds"], own["after"]["health_check_interval_seconds"]) == (
+            None,
+            300,
+        )
+        assert default["after"]["health_check_interval_seconds"] is None
+
+    def test_traffic_settings_merge_with_the_limit_in_gb(
+        self,
+        async_client: TestClient,
+        auth_headers: dict[str, str],
+        tokens: Tokens,
+        pools: dict[str, Any],
+    ) -> None:
+        mcp = McpClient(async_client, tokens.editor)
+        main = {"project": "shop", "connector": "main"}
+
+        limited = _answer(
+            mcp, "octoprox_set_connector", {**main, "traffic": {"limit_gb": 5, "action": "block"}}
+        )
+        priced = _answer(
+            mcp,
+            "octoprox_set_connector",
+            {**main, "traffic": {"limit_gb": None, "price_per_gb": 1.5, "period": None}},
+        )
+
+        assert (limited["after"]["traffic"]["limit_bytes"], limited["after"]["traffic"]["action"]) == (
+            5_000_000_000,
+            "block",
+        )
+        traffic = priced["after"]["traffic"]
+        # A null limit or price removes it; a null elsewhere leaves the setting as it is.
+        assert (traffic["limit_bytes"], traffic["price_per_gb"], traffic["action"], traffic["period"]) == (
+            None,
+            1.5,
+            "block",
+            "month",
+        )
+        url = f"/api/v1/projects/{pools['id']}/connectors/{priced['connector_id']}"
+        assert async_client.get(url, headers=auth_headers).json()["traffic_config"] == {
+            "action": "block",
+            "price_per_gb": 1.5,
+        }
+
+    def test_a_setting_must_be_given(
         self, async_client: TestClient, tokens: Tokens, pools: dict[str, Any]
     ) -> None:
         text = _error(
@@ -491,4 +634,4 @@ class TestSetConnector:
             {"project": "shop", "connector": "main"},
         )
 
-        assert text == "Error executing tool octoprox_set_connector: Give enabled, weight or both"
+        assert text == "Error executing tool octoprox_set_connector: Give at least one setting to change"

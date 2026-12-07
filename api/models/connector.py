@@ -618,6 +618,13 @@ class Connector(Audited):
                 return []
         return []
 
+    def countries_under(self, key: str) -> list[str]:
+        """The countries its provider config lists under ``key``; none when it lists none or the value is unreadable."""
+        try:
+            return normalize_country_list(self.config.get(key))
+        except ValueError:
+            return []
+
     @property
     def parsed_rate_limit_config(self) -> RateLimitConfig | None:
         """Get the typed rate limit config, or None if not configured."""
@@ -653,16 +660,6 @@ class Connector(Audited):
         """Seconds between two health checks of each of its proxies: its own interval, else ``default``."""
         own = self.own_health_check_interval
         return own if own is not None else default
-
-    def adjusted(self, enabled: bool | None, weight: int | None) -> dict[str, Any]:
-        """The edit that pauses or resumes it and sets its routing weight, where given; empty when neither would
-        change, its other routing keys kept."""
-        changes: dict[str, Any] = {}
-        if enabled is not None and enabled != self.enabled:
-            changes["enabled"] = enabled
-        if weight is not None and weight != self.weight:
-            changes["routing_config"] = validate_routing_config({**self.routing_config, "weight": weight})
-        return changes
 
 
 class ConnectorCreate(BaseModel):
@@ -705,19 +702,35 @@ class ProxyTarget(BaseModel):
     exit_sample_percent: int | None = None
 
 
+# What an adjustment may set on a connector, as stored.
+ADJUSTABLE = (
+    "enabled",
+    "config",
+    "routing_config",
+    "rate_limit_config",
+    "health_check_config",
+    "traffic_config",
+)
+
+
 @dataclass(frozen=True)
 class ConnectorAdjustment:
-    """A connector before and after a pause, resume or weight change, and whether it is a cloud one, whose instances a
-    pause drains and terminates; the same connector twice when nothing would change."""
+    """A connector before and after an adjustment of its settings, the same connector twice when nothing would change.
+
+    ``cloud`` marks one whose instances a pause drains and terminates; ``size_key`` and ``country_key`` are the provider
+    config keys its type keeps Maximum proxies and countries under, None when it has none.
+    """
 
     before: Connector
     after: Connector
     cloud: bool
+    size_key: str | None = None
+    country_key: str | None = None
 
     @property
     def changed(self) -> bool:
-        """Whether it was paused, resumed or weighed anew."""
-        return (self.before.enabled, self.before.weight) != (self.after.enabled, self.after.weight)
+        """Whether any setting an adjustment sets is other than it was."""
+        return any(getattr(self.before, key) != getattr(self.after, key) for key in ADJUSTABLE)
 
 
 @dataclass(frozen=True)

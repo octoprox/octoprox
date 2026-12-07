@@ -36,6 +36,7 @@ OVERVIEW = McpTool("octoprox_overview", "Install overview", UserRole.VIEWER)
 DIAGNOSE = McpTool("octoprox_diagnose_project", "Diagnose a project", UserRole.VIEWER)
 FAILURES = McpTool("octoprox_failures", "Failure examples", UserRole.VIEWER)
 CONNECTORS = McpTool("octoprox_connectors", "Connectors and cost", UserRole.VIEWER)
+PROXIES = McpTool("octoprox_proxies", "List proxies", UserRole.VIEWER)
 SITE = McpTool("octoprox_site", "One site's traffic", UserRole.VIEWER)
 TARGETS = McpTool("octoprox_targets", "Where requests can go", UserRole.VIEWER)
 IP = McpTool("octoprox_ip", "Exit IP lookup", UserRole.VIEWER)
@@ -49,7 +50,7 @@ UNQUARANTINE = McpTool("octoprox_unquarantine", "Lift quarantines", UserRole.EDI
 # Pausing a cloud connector drains and terminates its instances.
 SET_CONNECTOR = McpTool(
     "octoprox_set_connector",
-    "Pause, resume or weigh a connector",
+    "Change a connector's settings",
     UserRole.EDITOR,
     changes=True,
     destructive=True,
@@ -61,6 +62,7 @@ MCP_TOOLS: tuple[McpTool, ...] = (
     DIAGNOSE,
     FAILURES,
     CONNECTORS,
+    PROXIES,
     SITE,
     TARGETS,
     IP,

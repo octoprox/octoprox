@@ -50,6 +50,7 @@ from api.models.mcp import (
     McpFailureRecord,
     McpFailureSummary,
     McpIpLocation,
+    McpListedProxy,
     McpProject,
     McpProjectAttention,
     McpProxy,
@@ -57,7 +58,9 @@ from api.models.mcp import (
     McpTopology,
     McpTrafficSplit,
     Overview,
+    RateLimitSettings,
     ThirdPartyText,
+    TrafficSettings,
 )
 from api.models.metrics import ReputationSiteOption, TrafficSplitResponse
 from api.models.project import (
@@ -326,6 +329,31 @@ class TestViews:
             values=("gw.vendor.example", "7777", "vendor-user", "vendor-pass", "EC1", "51.5"),
         )
 
+    def test_a_listed_proxy_shows_its_upstream_address_but_no_credentials(self) -> None:
+        proxy = Proxy(
+            id="proxy-1",
+            created_at=datetime(2026, 1, 1, tzinfo=UTC),
+            host="203.0.113.7",
+            port=6543,
+            username="vendor-user",
+            password="vendor-pass",
+            connector_id="c1",
+        )
+
+        listed = McpListedProxy.model_validate(
+            ProxyResponse.of(ProxyView.fresh(proxy, None)).model_dump()
+        )
+
+        assert (listed.host, listed.port) == ("203.0.113.7", 6543)
+        _assert_withheld(
+            listed,
+            "username",
+            "password",
+            "display_host",
+            "location",
+            values=("vendor-user", "vendor-pass"),
+        )
+
     def test_the_summaries_withhold_their_series_and_the_reported_sites(self) -> None:
         summary = FailureSummaryResponse(
             range="1h",
@@ -557,3 +585,17 @@ class TestComposites:
         assert [record.id for record in examples.records] == ["a:1"]
         assert (examples.matched, examples.scanned, examples.total) == (2, 4, 40)
         _assert_withheld(examples, "next_cursor", "newest")
+
+
+class TestSettingsInputs:
+    def test_traffic_settings_give_the_limit_in_bytes_and_null_only_where_it_removes_one(self) -> None:
+        limited = TrafficSettings.model_validate({"limit_gb": 2.5, "action": "block"})
+        cleared = TrafficSettings.model_validate(
+            {"limit_gb": None, "price_per_gb": None, "period": None, "currency": None}
+        )
+
+        assert limited.given() == {"limit_bytes": 2_500_000_000, "action": "block"}
+        assert cleared.given() == {"limit_bytes": None, "price_per_gb": None}
+
+    def test_a_rate_limit_gives_only_the_keys_set(self) -> None:
+        assert RateLimitSettings.model_validate({"max_requests": 5}).given() == {"max_requests": 5}

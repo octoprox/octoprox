@@ -42,6 +42,15 @@ def test_default_registry_contents(registry: ProviderRegistry) -> None:
     assert [t.kind for t in registry.list()][:4] == ["code"] * 4
 
 
+def test_each_type_keeps_maximum_proxies_under_its_own_key(registry: ProviderRegistry) -> None:
+    assert (registry.size_key("webshare"), registry.size_key("aws"), registry.size_key("azure")) == (
+        "num_proxies",
+        "max_proxies",
+        "max_proxies",
+    )
+    assert registry.size_key("static_proxy_provider") is None and registry.size_key("nope") is None
+
+
 def test_code_type_validation_delegates_to_pydantic(registry: ProviderRegistry) -> None:
     validated = registry.validate_credential_config("aws", {"access_key": "a", "secret_key": "s"})
     assert validated == {"auth_mode": "access_keys", "access_key": "a", "secret_key": "s"}

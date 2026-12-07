@@ -427,6 +427,17 @@ class ProxyListView:
 
 
 @dataclass(frozen=True)
+class ProxyPage:
+    """One page of a project's or a connector's proxies in id order, and how many there are in all."""
+
+    proxies: list[ProxyView]
+    # Every proxy of the project or the connector, on this page or not.
+    total: int
+    # The last listed proxy's id while more follow it, to read the next page after; None on the last page.
+    next_after: str | None
+
+
+@dataclass(frozen=True)
 class UploadError:
     """One line of an upload that did not become a proxy, and why."""
 

@@ -565,6 +565,87 @@ class TestConnectorsTool:
             _assert_withheld(asking.mcp, "octoprox_connectors", answer, withheld, hidden)
 
 
+class TestProxiesTool:
+    @pytest.fixture
+    def pools(
+        self, async_client: TestClient, auth_headers: dict[str, str]
+    ) -> tuple[list[Proxy], list[Proxy]]:
+        """Alpha with five proxies holding vendor credentials, and Beta with two."""
+        project = _project(async_client, auth_headers, "shop")
+        alpha = _connector(async_client, project["id"], "Alpha")
+        beta = _connector(async_client, project["id"], "Beta")
+        alphas = [
+            Proxy(
+                host=f"10.0.0.{n}",
+                port=8000 + n,
+                username="vendor-user",
+                password="vendor-pass",
+                connector_id=alpha.id,
+                status=ProxyStatus.HEALTHY,
+            )
+            for n in range(5)
+        ]
+        betas = [
+            Proxy(host=f"10.0.1.{n}", port=9000 + n, connector_id=beta.id, status=ProxyStatus.HEALTHY)
+            for n in range(2)
+        ]
+        _add(async_client, *alphas, *betas)
+        return alphas, betas
+
+    def test_a_connector_s_proxies_page_after_page_with_their_addresses(
+        self, async_client: TestClient, tokens: Tokens, pools: tuple[list[Proxy], list[Proxy]]
+    ) -> None:
+        alphas, _betas = pools
+        mcp = McpClient(async_client, tokens.viewer)
+        asked: dict[str, Any] = {"project": "shop", "connector": "alpha", "page_size": 2}
+
+        pages = [_answer(mcp, "octoprox_proxies", asked)]
+        while pages[-1]["next_after"] is not None:
+            pages.append(
+                _answer(mcp, "octoprox_proxies", {**asked, "after": pages[-1]["next_after"]})
+            )
+
+        assert [(page["total"], page["listed"]) for page in pages] == [(5, 2), (5, 2), (5, 1)]
+        rows = [row for page in pages for row in page["proxies"]]
+        ids = [row["id"] for row in rows]
+        assert len(set(ids)) == 5 and set(ids) == {proxy.id for proxy in alphas}
+        assert all(page["next_after"] == page["proxies"][-1]["id"] for page in pages[:-1])
+        assert {(row["host"], row["port"]) for row in rows} == {
+            (proxy.host, proxy.port) for proxy in alphas
+        }
+
+    def test_all_pages_in_one_answer_and_the_whole_project_without_a_connector(
+        self, async_client: TestClient, tokens: Tokens, pools: tuple[list[Proxy], list[Proxy]]
+    ) -> None:
+        alphas, betas = pools
+        mcp = McpClient(async_client, tokens.viewer)
+
+        everything = _answer(
+            mcp, "octoprox_proxies", {"project": "shop", "all_pages": True, "page_size": 1}
+        )
+        default = _answer(mcp, "octoprox_proxies", {"project": "shop"})
+
+        for answer in (everything, default):
+            assert (answer["total"], answer["listed"], answer["next_after"]) == (7, 7, None)
+            assert {row["id"] for row in answer["proxies"]} == {
+                proxy.id for proxy in alphas + betas
+            }
+
+    def test_withholds_credentials_and_the_location_record(
+        self, asking: Asking, pools: tuple[list[Proxy], list[Proxy]]
+    ) -> None:
+        answer = _answer(asking.mcp, "octoprox_proxies", {"project": "shop", "connector": "Alpha"})
+
+        assert answer["listed"] == 5
+        _assert_withheld(
+            asking.mcp,
+            "octoprox_proxies",
+            answer,
+            ["username", "password", "display_host", "location"],
+            ["vendor-user", "vendor-pass"],
+        )
+
+
 class TestSiteTool:
     @pytest.fixture
     def site(self, async_client: TestClient, auth_headers: dict[str, str]) -> dict[str, Any]:

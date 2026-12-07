@@ -36,7 +36,7 @@ from api.geo.models import META_GEO_COUNTRY, ExitCoverage
 from api.models.connector import ConnectorRow, ProxyTarget, TrafficUsage
 from api.models.metrics import ScalingView
 from api.models.project import LOAD_RANGES, PoolCounts, ProjectLoad, ProjectView
-from api.models.proxy import ProxyListView, ProxyStatus, ProxyView
+from api.models.proxy import ProxyListView, ProxyPage, ProxyStatus, ProxyView
 from api.providers.sdk.provider import DescriptorProvider
 from api.services.errors import InputRejectedError, NotFoundError
 
@@ -336,6 +336,27 @@ class RuntimeView:
             if view.proxy.status == ProxyStatus.HEALTHY and not view.quarantined and view.proxy.connector_id in routable
         )
         return ProxyListView(proxies=views, healthy=healthy)
+
+    async def proxy_page(
+        self, project_id: str, connector_id: str | None, after: str | None, limit: int | None
+    ) -> ProxyPage:
+        """The project's proxies, or one of its connectors', in id order: the first ``limit`` after id ``after``, or
+        every one after it with no limit, with how many there are in all."""
+        now = utc_now()
+        async with self._session_factory() as session:
+            proxies = ProxyRepository(session)
+            rows = await proxies.page(
+                after, None if limit is None else limit + 1, connector_id=connector_id, project_id=project_id
+            )
+            counts = await proxies.count_by_connector(project_id, connector_id=connector_id)
+            connectors = {c.id: c for c in await ConnectorRepository(session).get_by_project(project_id)}
+            more = limit is not None and len(rows) > limit
+            rows = rows[:limit] if more else rows
+            totals = await MetricsRepository(session).get_totals(PROXY_WINDOWS, [p.id for p in rows])
+        views = await self._proxy_views(rows, connectors, totals, now)
+        return ProxyPage(
+            proxies=views, total=sum(row.count for row in counts), next_after=rows[-1].id if more else None
+        )
 
     async def quarantined_proxies(self, project_id: str, connector_id: str) -> list[ProxyView]:
         """The connector's proxies a rate limit has in quarantine now, the longest left first; none while Redis cannot

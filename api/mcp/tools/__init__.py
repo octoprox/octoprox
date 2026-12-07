@@ -11,7 +11,7 @@ from api.mcp.tools.exit_reports import REPORT_EXITS
 from api.mcp.tools.failures import FAILURES
 from api.mcp.tools.ip import IP
 from api.mcp.tools.overview import OVERVIEW
-from api.mcp.tools.proxies import UNQUARANTINE
+from api.mcp.tools.proxies import PROXIES, UNQUARANTINE
 from api.mcp.tools.site import SITE
 from api.mcp.tools.spec import ToolSpec
 from api.mcp.tools.targets import TARGETS
@@ -21,6 +21,7 @@ _BY_TOOL = {
     spec.tool: spec
     for spec in (
         CONNECTORS,
+        PROXIES,
         DIAGNOSE,
         FAILURES,
         IP,

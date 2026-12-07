@@ -10,7 +10,7 @@ alert check among them.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import structlog
 from sqlalchemy.exc import IntegrityError
@@ -37,13 +37,14 @@ from api.models.connector import (
     ConnectorAdjustment,
     ConnectorCreate,
     ConnectorUpdate,
+    RateLimitConfig,
     validate_health_check_config,
     validate_rate_limit_config,
     validate_routing_config,
     validate_traffic_config,
 )
 from api.models.countries import CountryRole
-from api.models.location import normalize_country_code
+from api.models.location import normalize_country_code, normalize_country_list
 from api.services.errors import (
     InvalidConfigError,
     NameConflictError,
@@ -166,19 +167,49 @@ class ConnectorService:
             return await self._apply(session, current, credential, changes, actor)
 
     async def adjust(
-        self, project_id: str, connector_id: str, actor: Actor, *, enabled: bool | None = None, weight: int | None = None
+        self,
+        project_id: str,
+        connector_id: str,
+        actor: Actor,
+        *,
+        enabled: bool | None = None,
+        weight: int | None = None,
+        max_proxies: int | None = None,
+        countries: list[str] | None = None,
+        rate_limit: dict[str, Any] | Literal["off"] | None = None,
+        health_check_interval: int | Literal["default"] | None = None,
+        traffic: dict[str, Any] | None = None,
     ) -> ConnectorAdjustment:
-        """Pause or resume a connector of the project and set its routing weight, where given, as an edit does.
+        """Set the settings given on a connector of the project, as an edit does; those left None stay as they are.
 
-        Nothing is written, recorded or asked for when neither would change; a connector being deleted takes none.
+        ``max_proxies`` and ``countries`` go to the provider config keys the connector's type keeps them under. A
+        ``rate_limit`` and ``traffic`` are merged into the ones it has, ``"off"`` removing the rate limit; a
+        ``health_check_interval`` of ``"default"`` leaves the interval to the install. Nothing is written, recorded or
+        asked for when none would change; a connector being deleted takes none.
         """
         async with self._session_factory() as session:
             current, credential = await self._editable(session, project_id, connector_id)
-            cloud = self._registry.is_cloud(current.credential_type)
-            changes = current.adjusted(enabled, weight)
-            if not changes:
-                return ConnectorAdjustment(current, current, cloud)
-            return ConnectorAdjustment(current, await self._apply(session, current, credential, changes, actor), cloud)
+            size_key = self._registry.size_key(current.credential_type)
+            country_key = self._registry.country_list_key(current.credential_type)
+            settings = {
+                "enabled": current.enabled if enabled is None else enabled,
+                "config": self._provider_settings(
+                    current, credential, size_key, max_proxies, country_key, countries
+                ),
+                "routing_config": current.routing_config
+                if weight is None
+                else validated(validate_routing_config, {**current.routing_config, "weight": weight}),
+                "rate_limit_config": _rate_limit(current, rate_limit),
+                "health_check_config": _health_check(current, health_check_interval),
+                "traffic_config": current.traffic_config
+                if traffic is None
+                else validated(validate_traffic_config, {**current.traffic_config, **traffic}),
+            }
+            changes = {key: value for key, value in settings.items() if value != getattr(current, key)}
+            after = await self._apply(session, current, credential, changes, actor) if changes else current
+        return ConnectorAdjustment(
+            current, after, self._registry.is_cloud(current.credential_type), size_key, country_key
+        )
 
     async def set_country(
         self, project_id: str, country: str, roles: Mapping[str, CountryRole], actor: Actor
@@ -434,6 +465,37 @@ class ConnectorService:
         except Exception as exc:
             raise InvalidConfigError(f"The countries of {connector.name} could not be read: {error_text(exc)}") from None
 
+    def _provider_settings(
+        self,
+        current: Connector,
+        credential: Credential | None,
+        size_key: str | None,
+        max_proxies: int | None,
+        country_key: str | None,
+        countries: list[str] | None,
+    ) -> dict[str, Any]:
+        """The connector's provider config with Maximum proxies and the countries set under their keys where given;
+        the stored config when neither would change it."""
+        wanted: dict[str, Any] = {}
+        unchanged = True
+        if max_proxies is not None:
+            if size_key is None:
+                raise InvalidConfigError(f"{current.name} has no Maximum proxies to set")
+            wanted[size_key] = max_proxies
+            unchanged = current.config.get(size_key) == max_proxies
+        if countries is not None:
+            if country_key is None:
+                raise InvalidConfigError(f"{current.name} lists no countries to set")
+            try:
+                wanted[country_key] = normalize_country_list(countries)
+            except ValueError as exc:
+                raise InvalidConfigError(str(exc)) from None
+            unchanged = unchanged and current.countries_under(country_key) == wanted[country_key]
+        if unchanged:
+            return current.config
+        config = {**current.config, **wanted}
+        return self._provider_config(credential, config) if credential else config
+
     def _provider_config(self, credential: Credential, config: dict[str, Any]) -> dict[str, Any]:
         """``config`` validated for the provider type of ``credential``."""
         return validated(
@@ -484,6 +546,28 @@ class ConnectorService:
         await self._redis.after_commit(
             lambda: self.forget(connector_id), "delete the connector's scale state", connector_id=connector_id
         )
+
+
+def _rate_limit(current: Connector, rate_limit: dict[str, Any] | Literal["off"] | None) -> dict[str, Any]:
+    """The rate limit config an adjustment leaves: the stored one, none for ``"off"``, or the given keys merged in."""
+    if rate_limit is None:
+        return current.rate_limit_config
+    if rate_limit == "off":
+        return {}
+    merged = {**current.rate_limit_config, **rate_limit}
+    missing = [name for name, spec in RateLimitConfig.model_fields.items() if spec.is_required() and name not in merged]
+    if missing:
+        raise InvalidConfigError(f"{current.name} has no rate limit yet; give {', '.join(missing)} too")
+    return validated(validate_rate_limit_config, merged)
+
+
+def _health_check(current: Connector, interval: int | Literal["default"] | None) -> dict[str, Any]:
+    """The health check config an adjustment leaves: the stored one, the install's interval for ``"default"``, or the
+    given one."""
+    if interval is None:
+        return current.health_check_config
+    seconds = None if interval == "default" else interval
+    return validated(validate_health_check_config, {**current.health_check_config, "interval_seconds": seconds})
 
 
 def _given(validate: Callable[[dict[str, Any]], dict[str, Any]], config: dict[str, Any]) -> dict[str, Any]:

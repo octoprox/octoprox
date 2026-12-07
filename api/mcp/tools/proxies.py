@@ -1,7 +1,8 @@
 # Copyright 2026 Octoprox Authors
 # SPDX-License-Identifier: Apache-2.0
 
-"""octoprox_unquarantine: proxies let out of the quarantine their connector's rate limit put them in."""
+"""octoprox_proxies and octoprox_unquarantine: a project's proxies listed, and proxies let out of the quarantine their
+connector's rate limit put them in."""
 
 from __future__ import annotations
 
@@ -10,8 +11,34 @@ from mcp.server.mcpserver.exceptions import ToolError
 from api.mcp.context import Caller
 from api.mcp.tools.spec import ToolSpec
 from api.models import mcp_catalogue
-from api.models.mcp import ConnectorRef, ProjectRef, ProxyIds
+from api.models.mcp import (
+    MAX_PROXY_PAGE,
+    PROXY_PAGE,
+    ConnectorRef,
+    PageSize,
+    ProjectRef,
+    ProxiesPage,
+    ProxyCursor,
+    ProxyIds,
+)
 from api.models.proxy import MAX_QUARANTINE_LIFTS, QuarantineLift
+
+
+async def octoprox_proxies(
+    caller: Caller,
+    project: ProjectRef,
+    connector: ConnectorRef | None = None,
+    after: ProxyCursor | None = None,
+    page_size: PageSize = PROXY_PAGE,
+    all_pages: bool = False,
+) -> ProxiesPage:
+    """The project's proxies, or one connector's, in id order: a page after ``after``, or every one with
+    ``all_pages``."""
+    views = caller.process.runtime.runtime_view
+    project_id = (await views.find_project(project)).id
+    connector_id = (await views.find_connector(project_id, connector)).id if connector else None
+    page = await views.proxy_page(project_id, connector_id, after, None if all_pages else page_size)
+    return ProxiesPage.of(page)
 
 
 async def octoprox_unquarantine(
@@ -33,6 +60,21 @@ async def octoprox_unquarantine(
         project_id, caller.actor(), proxy_ids=proxy_ids or (), connector_id=connector_id
     )
 
+
+PROXIES = ToolSpec(
+    mcp_catalogue.PROXIES,
+    octoprox_proxies,
+    description=(
+        "A project's proxies, or one connector's, in id order: each one's upstream address (host and port, never its "
+        "username or password), exit IP, country, state and city with their sources and verdicts, status, whether "
+        "it is quarantined, and its requests, successes, failures, latency and bytes. Lists a page of page_size "
+        f"(default {PROXY_PAGE}, at most {MAX_PROXY_PAGE}); pass a page's next_after as after to read the next one. "
+        "all_pages lists every proxy after after in one answer, which for a pool of thousands runs to megabytes. "
+        "Compare two connectors by host and port: the exit IP is known only once a check or a request went through "
+        "the proxy."
+    ),
+    timeout_seconds=45,
+)
 
 UNQUARANTINE = ToolSpec(
     mcp_catalogue.UNQUARANTINE,

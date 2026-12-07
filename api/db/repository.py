@@ -883,9 +883,10 @@ class ProxyRepository:
         ]
 
     async def page(
-        self, after: str | None, limit: int, *, connector_id: str | None = None, project_id: str | None = None
+        self, after: str | None, limit: int | None, *, connector_id: str | None = None, project_id: str | None = None
     ) -> list[Proxy]:
-        """The next ``limit`` proxies after id ``after``, in id order: a connector's, else a project's, else any.
+        """The next ``limit`` proxies after id ``after``, in id order: a connector's, else a project's, else any; with
+        no limit, every one after it.
 
         Keyset paging, so a pass over a large pool costs a short read per
         page however far it has got.

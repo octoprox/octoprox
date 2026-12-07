@@ -40,7 +40,7 @@ class TestToolVisibility:
         listed = asking.mcp.result("tools/list")
 
         assert [tool["name"] for tool in listed["tools"]] == SEEN[asking.role]
-        assert len(listed["tools"]) == (8 if asking.role == "viewer" else 12)
+        assert len(listed["tools"]) == (9 if asking.role == "viewer" else 13)
         if asking.mcp.protocol == MODERN:
             assert (listed["ttlMs"], listed["cacheScope"]) == (300_000, "private")
 
@@ -119,7 +119,7 @@ class TestHints:
             assert hints[name] == (False, False, True, False), name
         # Pausing a cloud connector terminates its instances.
         assert hints["octoprox_set_connector"] == (False, True, True, False)
-        assert all(hints[name] == (True, False, True, False) for name in SEEN["viewer"][:7])
+        assert all(hints[name] == (True, False, True, False) for name in SEEN["viewer"][:8])
 
 
 class TestServerInfo:

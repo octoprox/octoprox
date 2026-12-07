@@ -86,7 +86,7 @@ async def test_an_editor_s_pause_through_mcp_reaches_the_gateway_and_shows_in_hi
         {"project": pool.project_id, "connector": "static", "enabled": False},
     )
 
-    assert (change["changed"], change["enabled_before"], change["enabled_after"]) == (
+    assert (change["changed"], change["before"]["enabled"], change["after"]["enabled"]) == (
         True,
         True,
         False,

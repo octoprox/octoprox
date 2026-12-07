@@ -192,7 +192,7 @@ While `OCTOPROX_MCP_OAUTH_ENABLED` is `false`, connected apps are refused but ke
 
 ## Tools
 
-An assistant sees the tools your role allows: viewers 8, editors and admins all 12. A tool your role does not allow is not listed, and calling it answers `Unknown tool`.
+An assistant sees the tools your role allows: viewers 9, editors and admins all 13. A tool your role does not allow is not listed, and calling it answers `Unknown tool`.
 
 | Tool | Title | What it answers or does | Lowest role |
 |---|---|---|---|
@@ -200,6 +200,7 @@ An assistant sees the tools your role allows: viewers 8, editors and admins all 
 | `octoprox_diagnose_project` | Diagnose a project | Why a project fails or is slow: its Needs attention lines, failures by kind, vendor status and connector, load and pool, each connector's state, and the range beside the one before it | viewer |
 | `octoprox_failures` | Failure examples | Failure examples, newest first, with the vendor's status and words, narrowed by kind, connector, host or place | viewer |
 | `octoprox_connectors` | Connectors and cost | A project's connectors: state, weight, traffic against its limit, expected and observed share, successes, bytes and cost; for one connector also its location accuracy, IP reuse, history and quarantined proxies | viewer |
+| `octoprox_proxies` | List proxies | A project's or one connector's proxies, 100 a page or as many as asked up to 1,000, or all at once: each one's upstream address (never its credentials), exit IP, location, status, quarantine and counts | viewer |
 | `octoprox_site` | One site's traffic | Why one site fails or costs much, and which connector suits it: its traffic per connector, how blocked each one is there and its latest failures | viewer |
 | `octoprox_targets` | Where requests can go | The proxy endpoint (on the host of `OCTOPROX_PUBLIC_URL` while `OCTOPROX_PROXY_PUBLIC_URL` is unset), the countries, states and cities served, and the username for a place, session and tag, with where it would route. Never the password | viewer |
 | `octoprox_ip` | Exit IP lookup | Where each IP database places an exit IP against the vendor's claim, which connectors handed it out, and what sites reported about it | viewer |
@@ -207,14 +208,14 @@ An assistant sees the tools your role allows: viewers 8, editors and admins all 
 | `octoprox_mute` | Mute a line | Mutes a Needs attention line for a day, a week, a month or until it clears | editor |
 | `octoprox_unmute` | Unmute a line | Unmutes a Needs attention line | editor |
 | `octoprox_unquarantine` | Lift quarantines | Puts proxies their connector's [rate limit]({{ site.baseurl }}/rate-limiting) quarantined back into routing | editor |
-| `octoprox_set_connector` | Pause, resume or weigh a connector | Pauses or resumes a connector, or sets its routing weight | editor |
+| `octoprox_set_connector` | Change a connector's settings | Pauses or resumes a connector, or sets its routing weight, Maximum proxies, countries, [rate limit]({{ site.baseurl }}/rate-limiting), health check interval or traffic settings | editor |
 
-Octoprox tells clients that **Report exits** and the last four change something, and most clients ask before running one. **Pause, resume or weigh a connector** is also marked as one that may be hard to undo, since pausing a cloud connector terminates its instances.
+Octoprox tells clients that **Report exits** and the last four change something, and most clients ask before running one. **Change a connector's settings** is also marked as one that may be hard to undo, since pausing a cloud connector terminates its instances.
 
 ## Safety
 
 - **Your role, no more.** Every tool runs the same checks as the web UI and the API. A role change applies to the next call; the list of tools an assistant shows may take up to 5 minutes to follow it.
-- **No secrets.** Answers never carry a project's password, vendor credentials, a connector's provider settings, an upstream proxy's address or any token. For a proxy username the assistant asks you for the project's password.
+- **No secrets.** Answers never carry a project's password, vendor credentials, a proxy's username or password, a connector's provider settings other than its Maximum proxies and countries, or any token. **List proxies** shows each upstream proxy's host and port, so an assistant can compare two connectors' pools; other answers leave them out. For a proxy username the assistant asks you for the project's password.
 - **Text from outside is marked as data.** A vendor's error, an IP database's place names, a name someone typed and a report's reason reach the assistant with any credentials and URL query removed, at most 300 characters long.
 - **Changes are the same changes.** A change made through an assistant writes the same History entry and starts the same follow-up work as in the web UI, and History shows it *with token Claude Code through an AI assistant*. Putting a proxy back records **Unquarantined** on that proxy. Pausing a cloud connector (AWS, GCP or Azure) drains and terminates its instances, and resuming it starts new instances with new IPs, which takes minutes.
 - **Limits.** Each access token may make 60 requests a minute (`OCTOPROX_MCP_REQUESTS_PER_MINUTE`), shared by every api; beyond that it gets `429` with `Retry-After`. An address that sends 20 tokens in a minute that do not exist, such as guesses or revoked tokens, is refused until the minute ends. Behind a load balancer, list it in `OCTOPROX_GEO_ECHO_TRUSTED_PROXIES` so that each client's own address counts, not the balancer's. The REST API has neither limit.
