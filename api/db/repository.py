@@ -961,7 +961,8 @@ class ProxyRepository:
         return [proxy for proxy in proxies if proxy.id in inserted]
 
     async def update(self, proxy: Proxy) -> Proxy:
-        """Write every definition column of a stored proxy as ``proxy`` has it, metadata included, but never its status.
+        """Write every definition column of a stored proxy as ``proxy`` has it, its connector and metadata included, but
+        never its status.
 
         An edit built from an earlier read must have locked the row with it (``get_in_project(..., for_update=True)``),
         or what another writer committed in between is written back over.
@@ -977,6 +978,7 @@ class ProxyRepository:
             model.username = proxy.username
             model.password = proxy.password
             model.display_host = proxy.display_host
+            model.connector_id = proxy.connector_id
             model.tags = proxy.tags
             model.metadata_ = proxy.metadata
             model.updated_at = utc_now()

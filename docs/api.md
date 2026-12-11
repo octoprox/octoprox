@@ -966,6 +966,27 @@ socks5://user:pass@10.0.0.1:1080
 GET /api/v1/projects/{project_id}/proxies/{proxy_id}
 ```
 
+### Update Proxy
+
+```bash
+PATCH /api/v1/projects/{project_id}/proxies/{proxy_id}
+Content-Type: application/json
+
+{
+  "host": "isp.example.net",
+  "port": 8001,
+  "username": "user",
+  "password": "pass",
+  "connector_id": "other-static-connector-uuid"
+}
+```
+
+Every field is optional; the ones left out keep their values. `country`, `state` and `city` work as described under [Proxy location fields](#proxy-location-fields).
+
+`connector_id` moves the proxy to another Static Proxy Provider connector of the project. Its ID stays the same, so clients pinned to it with `-prxy-<proxy id>` keep working without a change. This is how to switch a static proxy to another vendor: update its host, port and credentials and move it to that vendor's connector in one request. Only a proxy of a static connector can be moved, and only to a static connector of the same project (400 otherwise).
+
+The proxy keeps its quarantine, health and its own counters. From then on it follows the new connector's rate limit, traffic limit, health check interval, weight and country reservations, and its requests count in that connector's metrics. The old connector keeps the traffic it carried before the move. The proxy's History records the move.
+
 ### Delete Proxy
 
 ```bash
