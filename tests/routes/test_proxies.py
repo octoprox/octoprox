@@ -191,6 +191,33 @@ class TestProxyEndpoints:
         # What was written is what a later read shows.
         assert authenticated_client.get(f"/api/v1/projects/{project_id}/proxies/{proxy_id}").json()["port"] == 9090
 
+    def test_a_proxy_moves_to_another_static_connector_under_its_id(
+        self, authenticated_client: TestClient, created_project: dict[str, Any], created_proxy: dict[str, Any],
+    ) -> None:
+        target = _connector(authenticated_client, created_project, "static_proxy_provider", {}, {})
+        url = f"/api/v1/projects/{created_project['id']}/proxies/{created_proxy['id']}"
+
+        response = authenticated_client.patch(url, json={"connector_id": target["id"]})
+
+        assert response.status_code == 200
+        moved = response.json()
+        assert (moved["id"], moved["connector_id"], moved["connector_name"]) == (
+            created_proxy["id"], target["id"], target["name"],
+        )
+        assert authenticated_client.get(url).json()["connector_id"] == target["id"]
+
+    def test_moving_to_a_connector_that_is_not_static_is_refused(
+        self, authenticated_client: TestClient, created_project: dict[str, Any], created_proxy: dict[str, Any],
+    ) -> None:
+        pool = _connector(authenticated_client, created_project, "oxylabs", OXYLABS_CREDENTIAL, OXYLABS_POOL)
+        url = f"/api/v1/projects/{created_project['id']}/proxies/{created_proxy['id']}"
+
+        response = authenticated_client.patch(url, json={"connector_id": pool["id"]})
+
+        assert response.status_code == 400
+        assert response.json()["detail"] == "Proxies can only be moved to STATIC_PROXY_PROVIDER connectors"
+        assert authenticated_client.get(url).json()["connector_id"] == created_proxy["connector_id"]
+
     def test_an_edit_never_moves_the_status(
         self, authenticated_client: TestClient, created_project: dict[str, Any], created_connector: dict[str, Any],
     ) -> None:

@@ -100,6 +100,10 @@ async def update_proxy(
 
     A country, state or city set here is pinned as what routing matches the
     proxy on (an empty string unpins it), ahead of what attribution finds.
+
+    ``connector_id`` moves the proxy to another STATIC_PROXY_PROVIDER connector of the project under the same ID, so
+    ``-prxy-<id>`` pins keep working; only a static connector's proxy moves (400 otherwise). Its quarantine, health and
+    own counters go with it; the old connector keeps the traffic it already carried.
     """
     await proxy_service_of(request).update(project_id, proxy_id, proxy_data, actor_of(request, user))
     return await _describe(request, project_id, proxy_id)
