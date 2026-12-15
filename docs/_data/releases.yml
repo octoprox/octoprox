@@ -10,6 +10,41 @@
 #   changes  what changed, for the people who use Octoprox; `docs` is a page
 #            on octoprox.com that explains it, such as connecting#exit-headers
 
+- version: 7.1.0
+  date: 2026-12-15
+  title: SOCKS5 and HTTP/3 through the proxy
+  changes:
+    - text: "The proxy port also speaks SOCKS5, with the same host, port and credentials as HTTP. Use `socks5h://` so the site's name reaches the vendor, and domain filters, the Hosts page and exit reputation see the site."
+      docs: connecting#socks5
+    - text: "SOCKS5 clients can send HTTP/3 through Octoprox with UDP ASSOCIATE, from the same exit as their session's TCP requests. It is off by default and is for clients that reach a gateway directly over UDP with their own address."
+      docs: connecting#http3-over-socks5-udp
+    - text: "A provider YAML can name the vendor's UDP relay with a `udp` block on a session proxy type, and the provider builder edits it too. Connectors of that type get an HTTP/3 (UDP) switch on their General tab, off by default, which the API and the MCP tools set as `udp_enabled`."
+      docs: providers#http3-udp
+    - text: "To turn on HTTP/3 on Docker, set `OCTOPROX_UDP_RELAY_ENABLED`, publish a UDP port range set in `OCTOPROX_UDP_RELAY_PORT_RANGE`, and set the host's address in `OCTOPROX_UDP_RELAY_ADVERTISE_HOST`. On Kubernetes, clients send their datagrams to the gateway pod's own IP."
+      docs: deployment#http3-through-the-proxy
+    - text: "The echo endpoint can also answer over HTTP/3 on a UDP port of its own, so HTTP/3 sessions get their location check through the vendor's UDP relay. It runs once `OCTOPROX_GEO_ECHO_HTTP3_PORT` and a certificate and key from a public CA are set."
+      docs: ip-attribution#http3-echo
+    - text: "Gateways can read a PROXY protocol version 1 header from a front end with `proxy.proxy_protocol.enabled`, so they see each client's own address. The bundled role cluster's nginx sends this header."
+      docs: configuration#proxy-configuration
+    - text: "The Hosts page counts each HTTP/3 connection under its site, or under an (http/3) row when the site name stays unknown. The Failures page lists SOCKS5 requests, and shows HTTP/3 sessions with method UDP ASSOCIATE."
+      docs: metrics#udp-associations-http3
+    - text: "A domain blacklist applies to each HTTP/3 connection by its site name. A connector with a domain whitelist takes no HTTP/3."
+      docs: domain-filtering#http3-udp
+    - text: "Projects with TLS interception refuse HTTP/3, so their clients stay on TCP, where the project's rules apply."
+      docs: tls-interception
+    - text: "New gateway metrics cover the UDP relay: open sessions, bytes, dropped datagrams, refused sessions and HTTP/3 location checks."
+      docs: metrics#the-udp-relay
+    - text: "A CONNECT-UDP request gets a 501 with a `Proxy-Status` header and never reaches a vendor."
+      docs: connecting#troubleshooting
+    - text: "Upgrade note: Upgrading the bundled role cluster takes a short downtime, because its new nginx config sends a PROXY protocol header that only 7.1 gateways read. Get the new cluster compose file and nginx config together, pull the image, then run `docker compose down` before `docker compose up -d`."
+      docs: deployment#restarts-and-upgrades
+    - text: "Upgrade note: The bundled cluster's gateways now require a PROXY protocol header on the proxy port. If your own balancer replaces nginx and sends no header, set `OCTOPROX_PROXY_PROTOCOL_ENABLED` to `false` on the gateways."
+      docs: deployment#role-cluster
+    - text: "Upgrade note: Do not let a deploy tool roll 7.1 back on its own, for example with Helm's `--atomic`, because 7.0 does not start on the migrated database. To roll back by hand, remove any `udp` blocks from provider YAMLs and set the schema version back to `067` before you start 7.0."
+      docs: deployment#restarts-and-upgrades
+    - text: "Upgrade note: Add `udp` blocks to provider YAMLs only after every node runs 7.1, and only then turn on the connector HTTP/3 switches and the HTTP/3 echo. An older node treats a YAML with `udp` as invalid and stops serving that provider's connectors."
+      docs: providers#http3-udp
+
 - version: 7.0.4
   date: 2026-12-07
   title: MCP proxy listing and more connector settings
