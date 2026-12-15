@@ -338,6 +338,74 @@ class TestUpdate:
         assert (saved.metadata["note"], saved.metadata["country"]) == ("patched", "FR")
         assert await stored(sessions, manual.id) == saved
 
+    async def test_a_proxy_moves_to_another_static_connector_under_its_id(
+        self,
+        proxy_service: ProxyService,
+        project: Project,
+        manual: Proxy,
+        static_connector: Connector,
+        connect: Connect,
+        sessions: async_sessionmaker[AsyncSession],
+        redis_client: RedisClient,
+        actor: Actor,
+    ) -> None:
+        target = await connect(project, "Oxylabs ISP", STATIC)
+        await forget_announcements(redis_client)
+
+        saved = await proxy_service.update(
+            project.id, manual.id, ProxyUpdate(connector_id=target.id, host="isp.oxylabs.io", port=8001), actor
+        )
+
+        assert (saved.id, saved.connector_id, saved.host, saved.port) == (manual.id, target.id, "isp.oxylabs.io", 8001)
+        assert await stored(sessions, manual.id) == saved
+        assert await announced(redis_client) == [("proxy", manual.id)]
+        *_, moved = await audit_entries(sessions, manual.id)
+        assert moved.changes == {
+            "host": ["10.0.0.1", "isp.oxylabs.io"],
+            "port": [8080, 8001],
+            "connector_id": [static_connector.id, target.id],
+        }
+
+    async def test_only_a_static_proxy_moves_and_only_to_a_static_connector_of_the_project(
+        self,
+        proxy_service: ProxyService,
+        project: Project,
+        other_project: Project,
+        manual: Proxy,
+        static_connector: Connector,
+        pool: Connector,
+        connect: Connect,
+        sessions: async_sessionmaker[AsyncSession],
+        actor: Actor,
+    ) -> None:
+        theirs = await connect(other_project, "Theirs", STATIC)
+        vendor_slot = slot(pool)
+        await proxy_service.add(vendor_slot)
+
+        def move(connector_id: str) -> ProxyUpdate:
+            # Another field with it: a refused move writes nothing at all.
+            return ProxyUpdate(connector_id=connector_id, host="moved.example.com")
+
+        with pytest.raises(WriteRejectedError, match="only be moved to STATIC_PROXY_PROVIDER"):
+            await proxy_service.update(project.id, manual.id, move(pool.id), actor)
+        with pytest.raises(WriteRejectedError, match="Connector does not belong to this project"):
+            await proxy_service.update(project.id, manual.id, move(theirs.id), actor)
+        with pytest.raises(NotFoundError, match="Connector not found"):
+            await proxy_service.update(project.id, manual.id, move("nope"), actor)
+        with pytest.raises(WriteRejectedError, match="Only proxies of STATIC_PROXY_PROVIDER connectors can be moved"):
+            await proxy_service.update(project.id, vendor_slot.id, move(static_connector.id), actor)
+
+        rows = [await stored(sessions, proxy_id) for proxy_id in (manual.id, vendor_slot.id)]
+        assert [(row.connector_id, row.host) for row in rows if row is not None] == [
+            (static_connector.id, manual.host),
+            (pool.id, vendor_slot.host),
+        ]
+        # Its own connector named again is no move, so any proxy's edit may carry it.
+        same = await proxy_service.update(
+            project.id, vendor_slot.id, ProxyUpdate(connector_id=pool.id, tags=["kept"]), actor
+        )
+        assert (same.connector_id, same.tags) == (pool.id, ["kept"])
+
     async def test_a_proxy_of_another_project_is_not_found(
         self, proxy_service: ProxyService, other_project: Project, manual: Proxy, actor: Actor
     ) -> None:
@@ -875,13 +943,14 @@ class TestAuditLog:
             "10.0.0.1:8080",
             project.id,
         )
-        # The pins, not the metadata they are kept in, nor the status or the connector.
+        # The pins, not the metadata they are kept in, nor the status.
         assert entry.changes == {
             "host": [None, "10.0.0.1"],
             "port": [None, 8080],
             "protocol": [None, "http"],
             "username": [None, "u"],
             "password": [None, MASK],
+            "connector_id": [None, static_connector.id],
             "tags": [None, ["a"]],
             "country": [None, "DE"],
             "state": [None, "BY"],

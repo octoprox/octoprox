@@ -45,6 +45,18 @@
     - text: "Upgrade note: Add `udp` blocks to provider YAMLs only after every node runs 7.1, and only then turn on the connector HTTP/3 switches and the HTTP/3 echo. An older node treats a YAML with `udp` as invalid and stops serving that provider's connectors."
       docs: providers#http3-udp
 
+- version: 7.0.5
+  date: 2026-12-11
+  title: Move static proxies between connectors
+  changes:
+    - text: "You can now move a static proxy to another static connector in the same project. Pick the new connector in the proxy's Configuration panel, or send the connector's ID when you update the proxy through the API."
+      docs: api#update-proxy
+    - text: "A moved proxy keeps its ID, so clients pinned to it keep working. To switch a static proxy to another vendor, change its host, port and credentials and move it to that vendor's connector in one save."
+      docs: api#update-proxy
+    - text: "A moved proxy keeps its quarantine, health and own counters. It then follows the new connector's rate limit, traffic limit, health check interval, weight and country reservations."
+      docs: api#update-proxy
+    - text: "After a move, the proxy's requests count in the new connector's metrics. The old connector keeps the traffic it carried before, and the proxy's History shows the move."
+
 - version: 7.0.4
   date: 2026-12-07
   title: MCP proxy listing and more connector settings

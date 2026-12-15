@@ -420,6 +420,26 @@ class TestProxies:
         proxy = compiled.connectors["connector-1"].proxies[0]
         assert (proxy.username, proxy.password) == ("acme-user-abc", "s3cret")
 
+    async def test_a_proxy_moved_to_another_connector_compiles_there_and_stays_pinned_by_its_id(
+        self, harness: Harness
+    ) -> None:
+        credential = make_credential()
+        before = make_connector("connector-1", credential)
+        after = make_connector("connector-2", credential)
+        proxy = make_proxy("proxy-1", before, status=ProxyStatus.HEALTHY)
+        await harness.save(make_project(), credential, before, after, proxy)
+
+        async with harness.session_factory() as session:
+            await ProxyRepository(session).update(proxy.model_copy(update={"connector_id": after.id}))
+            await session.commit()
+        compiled = await harness.compile()
+
+        assert [p.id for p in compiled.connectors["connector-1"].proxies] == []
+        assert [p.id for p in compiled.connectors["connector-2"].proxies] == ["proxy-1"]
+        router = Router(RoutingSnapshot.from_sections(compiled.sections, registry=harness.registry))
+        pinned = await router.select_proxy_for_project("project-1", pinned_proxy_id="proxy-1")
+        assert pinned is not None and pinned.connector_id == "connector-2"
+
     async def test_status_comes_from_the_column(self, harness: Harness) -> None:
         credential = make_credential()
         connector = make_connector("connector-1", credential)

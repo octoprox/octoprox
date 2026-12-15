@@ -1168,6 +1168,8 @@ export interface ProxyUpdate {
   protocol?: string
   username?: string
   password?: string
+  /** Another static connector of the project to move the proxy to; its ID and -prxy- pins stay. */
+  connector_id?: string
   tags?: string[]
   /** Exit country (ISO code); empty string clears it. */
   country?: string

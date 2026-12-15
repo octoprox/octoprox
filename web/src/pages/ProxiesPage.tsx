@@ -298,6 +298,7 @@ export default function ProxiesPage() {
         key={openProxy.id}
         proxy={openProxy}
         connectorType={connectorsData?.connectors.find((c) => c.id === openProxy.connector_id)?.credential_type ?? null}
+        staticConnectors={staticConnectors}
         canMutate={canMutate}
         view={view}
         onViewChange={setView}
@@ -387,9 +388,11 @@ export default function ProxiesPage() {
 // ---------------------------------------------------------------------------
 // Panels
 
-function ProxyPanel({ proxy, connectorType, canMutate, view, onViewChange, viewReveal, onClose, onRelease, onDelete, onSaved }: {
+function ProxyPanel({ proxy, connectorType, staticConnectors, canMutate, view, onViewChange, viewReveal, onClose, onRelease, onDelete, onSaved }: {
   proxy: Proxy
   connectorType: CredentialType | null
+  /** The project's static connectors: the ones a static proxy can be moved to. */
+  staticConnectors: { id: string; name: string }[]
   canMutate: boolean
   view: ProxyView
   onViewChange: (view: ProxyView) => void
@@ -405,8 +408,9 @@ function ProxyPanel({ proxy, connectorType, canMutate, view, onViewChange, viewR
   // The state and city fields edit the hand-set pin only, each on its own; a place the databases resolved is shown as a placeholder.
   const pinnedState = proxy.state_source === 'manual' ? proxy.state_code || '' : ''
   const pinnedCity = proxy.city_source === 'manual' ? proxy.city || '' : ''
-  const [form, setForm] = useState({ host: proxy.host, port: String(proxy.port), protocol: proxy.protocol, username: proxy.username || '', password: proxy.password || '', country: proxy.country || '', state: pinnedState, city: pinnedCity })
-  const dirty = form.host !== proxy.host || form.port !== String(proxy.port) || form.protocol !== proxy.protocol || form.username !== (proxy.username || '') || form.password !== (proxy.password || '') || form.country !== (proxy.country || '') || form.state !== pinnedState || form.city !== pinnedCity
+  const [form, setForm] = useState({ host: proxy.host, port: String(proxy.port), protocol: proxy.protocol, connector_id: proxy.connector_id, username: proxy.username || '', password: proxy.password || '', country: proxy.country || '', state: pinnedState, city: pinnedCity })
+  const moving = form.connector_id !== proxy.connector_id
+  const dirty = form.host !== proxy.host || form.port !== String(proxy.port) || form.protocol !== proxy.protocol || moving || form.username !== (proxy.username || '') || form.password !== (proxy.password || '') || form.country !== (proxy.country || '') || form.state !== pinnedState || form.city !== pinnedCity
 
   const updateMutation = useMutation({
     mutationFn: (d: ProxyUpdate) => updateProjectProxy(selectedProjectId!, proxy.id, d),
@@ -425,6 +429,8 @@ function ProxyPanel({ proxy, connectorType, canMutate, view, onViewChange, viewR
 
   // Only static-provider proxies are hand-edited; cloud and provider proxies are managed by their connector.
   const isStatic = connectorType === 'static_proxy_provider'
+  // A static proxy moves to another static connector of the project under the same ID.
+  const movable = canMutate && isStatic && staticConnectors.length > 1
 
   return (
     <Inspector
@@ -479,18 +485,27 @@ function ProxyPanel({ proxy, connectorType, canMutate, view, onViewChange, viewR
       </InspectorSection>
 
       <InspectorSection title="Configuration">
-        <form id="proxy-form" onSubmit={(e) => { e.preventDefault(); updateMutation.mutate({ host: form.host, port: parseInt(form.port), protocol: form.protocol, username: form.username || undefined, password: form.password || undefined, ...(isStatic && form.country !== (proxy.country || '') ? { country: form.country } : {}), ...(isStatic && form.state !== pinnedState ? { state: form.state } : {}), ...(isStatic && form.city !== pinnedCity ? { city: form.city } : {}) }) }} className="space-y-3">
+        <form id="proxy-form" onSubmit={(e) => { e.preventDefault(); updateMutation.mutate({ host: form.host, port: parseInt(form.port), protocol: form.protocol, username: form.username || undefined, password: form.password || undefined, ...(moving ? { connector_id: form.connector_id } : {}), ...(isStatic && form.country !== (proxy.country || '') ? { country: form.country } : {}), ...(isStatic && form.state !== pinnedState ? { state: form.state } : {}), ...(isStatic && form.city !== pinnedCity ? { city: form.city } : {}) }) }} className="space-y-3">
           <div>
             <Label className="text-xs">Connector</Label>
-            <div className="min-h-9 px-3 rounded-lg bg-surface-raised text-fg-muted text-sm flex items-center gap-2">
-              {connectorType && <ProviderLogo type={connectorType} className="w-4 h-4 text-[16px]" />}
-              {proxy.connector_name && selectedProjectId ? (
-                <ConnectorLink projectId={selectedProjectId} connectorId={proxy.connector_id} className="flex-1 font-normal">{proxy.connector_name}</ConnectorLink>
-              ) : (
-                <span className="truncate flex-1">{proxy.connector_name || '-'}</span>
-              )}
-              <Lock className="w-3.5 h-3.5 text-fg-subtle" />
-            </div>
+            {movable ? (
+              <>
+                <Select value={form.connector_id} onChange={(e) => setForm({ ...form, connector_id: e.target.value })}>
+                  {staticConnectors.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+                </Select>
+                {moving && <p className="text-xs text-fg-subtle mt-1">Moves the proxy under the same ID, so -prxy- pins keep working. Its old connector keeps the traffic it already carried.</p>}
+              </>
+            ) : (
+              <div className="min-h-9 px-3 rounded-lg bg-surface-raised text-fg-muted text-sm flex items-center gap-2">
+                {connectorType && <ProviderLogo type={connectorType} className="w-4 h-4 text-[16px]" />}
+                {proxy.connector_name && selectedProjectId ? (
+                  <ConnectorLink projectId={selectedProjectId} connectorId={proxy.connector_id} className="flex-1 font-normal">{proxy.connector_name}</ConnectorLink>
+                ) : (
+                  <span className="truncate flex-1">{proxy.connector_name || '-'}</span>
+                )}
+                <Lock className="w-3.5 h-3.5 text-fg-subtle" />
+              </div>
+            )}
           </div>
           <div className="grid grid-cols-[minmax(0,1fr)_110px] gap-3">
             <div>

@@ -65,7 +65,7 @@ _AWAITING_FIRST_CHECK = frozenset({ProxyStatus.UNKNOWN, ProxyStatus.INITIALIZING
 
 # The editable definition fields a proxy edit copies as given; the exit
 # country and the pinned place are applied into the metadata after them.
-_EDITABLE = frozenset({"host", "port", "protocol", "username", "password", "tags", "metadata"})
+_EDITABLE = frozenset({"host", "port", "protocol", "username", "password", "connector_id", "tags", "metadata"})
 # The definition fields a sync's refresh may change, written as the vendor
 # left them (a credential a listed endpoint no longer has is cleared).
 _SYNCED = ("host", "port", "protocol", "username", "password")
@@ -215,7 +215,8 @@ class ProxyService:
     async def update(self, project_id: str, proxy_id: str, data: ProxyUpdate, actor: Actor) -> Proxy:
         """Apply the fields ``data`` sets, never the status, to a proxy of the project; the saved proxy.
 
-        A country, state or city set here is pinned for routing, and an empty string unpins it.
+        A country, state or city set here is pinned for routing, and an empty string unpins it. A ``connector_id``
+        moves the proxy from one static connector of the project to another under the same ID, so its pins keep working.
         """
         async with self._session_factory() as session:
             proxies = ProxyRepository(session)
@@ -225,6 +226,8 @@ class ProxyService:
             current = await proxies.get_in_project(project_id, proxy_id, for_update=True)
             if current is None:
                 raise NotFoundError("Proxy not found")
+            if data.connector_id is not None and data.connector_id != current.connector_id:
+                await self._check_move(session, project_id, current, data.connector_id)
             await proxies.update(self._edited(current, data))
             saved = await proxies.get_by_id(proxy_id)
             if saved is not None:
@@ -234,6 +237,13 @@ class ProxyService:
             # Deleted between the read and the write.
             raise NotFoundError("Proxy not found")
         logger.info("Updated proxy", proxy_id=proxy_id, host=saved.host)
+        if saved.connector_id != current.connector_id:
+            logger.info(
+                "Moved proxy to another connector",
+                proxy_id=proxy_id,
+                from_connector_id=current.connector_id,
+                to_connector_id=saved.connector_id,
+            )
         await self._announce([proxy_id])
         await self._alerts.request(project_id)
         return saved
@@ -439,6 +449,20 @@ class ProxyService:
         if connector.credential_type != CredentialType.STATIC_PROXY_PROVIDER.value:
             raise WriteRejectedError(refusal)
         return connector
+
+    @classmethod
+    async def _check_move(cls, session: AsyncSession, project_id: str, proxy: Proxy, connector_id: str) -> None:
+        """Refuse moving ``proxy`` to ``connector_id`` unless both connectors are static ones of the project.
+
+        A synced row's ID is derived from its connector and vendor entry, and a cloud row owns an instance, so only a
+        proxy added by hand moves.
+        """
+        current = await ConnectorRepository(session).get_by_id(proxy.connector_id)
+        if current is None or current.credential_type != CredentialType.STATIC_PROXY_PROVIDER.value:
+            raise WriteRejectedError("Only proxies of STATIC_PROXY_PROVIDER connectors can be moved")
+        await cls._static_connector(
+            session, project_id, connector_id, "Proxies can only be moved to STATIC_PROXY_PROVIDER connectors"
+        )
 
     async def _quarantine_ends(
         self, project_id: str, asked: Sequence[str], connector_id: str | None

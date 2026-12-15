@@ -132,9 +132,11 @@ class Proxy(Audited):
         return f"{self.host}:{self.port}"
 
     def audit_fields(self) -> dict[str, Any]:
-        """The definition and tags a person sets, and the country, state and city pinned by hand; never what health
-        checks, syncs or attribution write."""
-        fields = self.model_dump(mode="json", include={"host", "port", "protocol", "username", "password", "tags"})
+        """The definition, connector and tags a person sets, and the country, state and city pinned by hand; never what
+        health checks, syncs or attribution write."""
+        fields = self.model_dump(
+            mode="json", include={"host", "port", "protocol", "username", "password", "connector_id", "tags"}
+        )
         pinned = self.manual_location
         fields["country"] = self.country if self.metadata.get(META_COUNTRY_SOURCE) == MANUAL_SOURCE else None
         fields["state"] = pinned.get("state_code")
@@ -333,6 +335,8 @@ class ProxyUpdate(BaseModel):
     protocol: ProxyProtocol | None = None
     username: str | None = None
     password: str | None = None
+    # Another static connector of the project to move the proxy to; its ID, and so its pins, stay as they are.
+    connector_id: str | None = None
     tags: list[str] | None = None
     metadata: dict[str, Any] | None = None
     # Exit country (ISO code); an empty string clears it.
