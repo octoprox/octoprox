@@ -13,7 +13,8 @@ The endpoint is unauthenticated by nature and reflects nothing from the
 request beyond the peer address and a nonce the caller may pass to defeat
 caches. Behind a load balancer the peer is the balancer, so the client IP is
 read from ``X-Forwarded-For`` only when the peer is in ``trusted_proxies``
-(api.core.client_address).
+(api.core.client_address). A process may answer it over HTTP/3 too
+(api.geo.echo_h3), and every answer's ``Alt-Svc`` says whether it does.
 """
 
 from __future__ import annotations
@@ -25,6 +26,11 @@ from pydantic import BaseModel, Field
 from api.core import utc_now
 from api.geo.models import IpLocation
 from api.geo.store import GeoDatabaseStore
+
+# The ``Alt-Svc`` of an answer while the process serves no HTTP/3 echo: clients
+# forget any HTTP/3 advertised before (RFC 7838), so turning it off moves
+# gateways back to the TCP echo at their next one.
+ALT_SVC_CLEAR = "clear"
 
 
 class EchoResponse(BaseModel):

@@ -191,7 +191,7 @@ Secret fields render as `{key}` runtime placeholders inside stored proxies; ever
 
 | Mode | What it does | Key settings |
 |------|--------------|--------------|
-| `session` | One gateway; each slot gets a fresh session id and the vendor rotates the exit IP. A connector can instead run the type with **dynamic sessions** (below). | `host`, `port`, `username`, `password`, `session_id` (`length`, `alphabet`, `prefix`), `session_mode_field`, `session_length_field` (`session_length_unit`), `targeting` |
+| `session` | One gateway; each slot gets a fresh session id and the vendor rotates the exit IP. A connector can instead run the type with **dynamic sessions** (below). | `host`, `port`, `username`, `password`, `session_id` (`length`, `alphabet`, `prefix`), `session_mode_field`, `session_length_field` (`session_length_unit`), `targeting`, `udp` (`port`, `username_suffix`, see [HTTP/3 (UDP)](#http3-udp)) |
 | `port` | One exit IP per slot. `port_strategy: sequential` uses `port + index` (Oxylabs); `fixed` keeps one port and pins the IP with `{discovered_ip}` in the username (Bright Data). IPs come from `known_ips` (vendor API) when configured, otherwise from `discovery` (a request made *through* the proxy). `discovery.country_path`, `state_path` and `city_path` record the place the endpoint reports (the state as an ISO 3166-2 code or a US state name, the city as a name), which routing uses until attribution resolves it; `discovery.vendor_operated` (default `true`) says the URL is the vendor's own service, so that place is the vendor's claim for IP attribution to judge at every level, while `false` marks a third-party echo whose place counts as independent evidence. Bright Data's echo reports state and city, Oxylabs' and Decodo's the city. The periodic refresh re-probes `refresh_concurrency` proxies at a time (default 8) and writes back only the ones that changed. | `port_strategy`, `discovery` (`url`, `ip_path`, `country_path`, `state_path`, `city_path`, `vendor_operated`, `refresh_concurrency`, retry limits), `known_ips` (`call`, `items`, `ip`, `country`, `state`, `city`) |
 | `list` | The vendor API returns concrete `host:port` entries which Octoprox mirrors, including per-proxy credentials. `country`, `state` and `city` are the vendor's claims about each exit's place, judged by attribution like any other (Webshare lists a city per IP). | `list` (`call`, `items`, `host`, `port`, `username`, `password`, `protocol`, `country`, `state`, `city`, `identity`, `filter`) |
 
@@ -221,6 +221,89 @@ The gateway row is not health-checked: no single exit speaks for a pool that han
 - **Validation**: a call plus optional `success` predicate, `capture` (stored on the credential), `error_message` and `when`.
 
 Value mappings turn API values into yours: `{ path: type, map: [{ starts_with: res, to: residential }], default: unknown }`.
+
+## HTTP/3 (UDP)
+
+A connector can carry HTTP/3 for [SOCKS5 clients that associate]({{ site.baseurl }}/connecting#http3-over-socks5-udp) when its provider's YAML declares where the vendor relays UDP, its HTTP/3 switch is on, and the gateways run their UDP relay, which is off by default (see [Reaching the relay]({{ site.baseurl }}/connecting#reaching-the-relay)).
+
+**In the provider's YAML**, a `udp` block on a `session` proxy type says where the vendor relays UDP. Its `port` is a number, the same for every connector of the type (`port: 1080`), or a template, like the type's own `port`, so each connector can change it the way it changes the gateway port. Here a connector field holds it, with the vendor's port as its default:
+
+```yaml
+connector_fields:
+  - key: gateway_host
+    label: Gateway host
+    default: res-v2.pr.plainproxies.com
+  - key: gateway_port
+    label: Gateway port
+    type: number
+    default: 8080
+    min: 1
+    max: 65535
+  - key: udp_port
+    label: HTTP/3 (UDP) port
+    type: number
+    default: 1080
+    min: 1
+    max: 65535
+    help: The vendor's SOCKS5 port for HTTP/3, used while the connector's HTTP/3 switch is on.
+
+proxy_types:
+  - key: unlimited_residential
+    mode: session
+    host: "{connector.gateway_host|or:res-v2.pr.plainproxies.com}"
+    port: "{connector.gateway_port|or:8080}"
+    # username, password, ... as usual
+    udp:
+      port: "{connector.udp_port|or:1080}"
+```
+
+| Key | Meaning |
+|-----|---------|
+| `port` | The port the vendor relays UDP on with SOCKS5 UDP ASSOCIATE, on the same host as the type's proxies: a number from 1 to 65535, or a template that renders to one |
+| `username_suffix` | Optional, added to the vendor session username for UDP only, for vendors that ask for a flag there; may be a template too. At most 255 bytes, and the whole username too |
+
+Templates in the block render once per connector, from its settings and its credential, as the gateway port does; values that change per request (`{geo.*}`, `{session_id}`) are empty there. A connector whose port renders to no port from 1 to 65535, or whose suffix renders past 255 bytes, takes no UDP: its TCP goes on as before, and the gateways log why.
+
+A `port` or `list` type with a `udp` block is refused when the YAML is saved. The provider builder edits the block as the proxy type's **HTTP/3 (UDP) port** (a number or a template, as the gateway **Port**) and **UDP username suffix**. The provider's details show `HTTP/3 :<port>` beside a type that declares one: the port, or a template's `|or:` default, or just `HTTP/3` for a template without one.
+
+**On the connector**, the **HTTP/3 (UDP)** switch at the end of its General tab (the first tab of its provider's fields) turns HTTP/3 on, off by default (`udp_enabled` in the [API]({{ site.baseurl }}/api#http3-udp_enabled) and the [MCP tool]({{ site.baseurl }}/mcp)). The switch shows only when the connector's proxy type declares `udp`, and while it is on its line names the port the connector uses: the YAML's number, or the value of the connector field a `{connector.<key>|or:<n>}` template reads (`n` while that field is hidden, as a hidden field is not saved).
+
+TCP keeps the connector's proxies either way: only an association goes to the SOCKS5 port, with the same rendered host, session username (plus the suffix) and password as the session's TCP requests, so a vendor that gives one session one exit on both ports gives the site one IP for both.
+
+**Which connectors take it.** Only descriptor connectors whose proxy type runs sessions (`session` mode) and declares `udp`, with dynamic sessions or a fixed pool. Turning the switch on for any other connector is refused with the reason:
+
+| Connector | Why not |
+|-----------|---------|
+| Cloud (AWS, GCP, Azure) | Its instances run Squid, which relays no UDP |
+| Static list | Its entries are whatever proxies were listed, with no vendor relay behind them |
+| `port` mode (sequential or fixed ports) | One exit per port, with no session to share with a SOCKS5 port |
+| `list` mode (Webshare) | Per-entry endpoints from the vendor's list |
+| `session` mode without `udp` | Its provider's YAML names no UDP relay |
+| `session` mode whose `udp` port renders to no port | The value it renders to, such as `the UDP port renders to '70000', not a port from 1 to 65535` |
+
+Only turning the switch on is checked: a connector whose switch is already on takes any other edit, one that gives the switch on again included (as the connector form does on every save), even after a YAML or settings change leaves it without UDP, and can always be turned off.
+
+A connector with a [domain whitelist]({{ site.baseurl }}/domain-filtering) keeps its switch on but takes no UDP while the whitelist is set, since its connector is chosen before any datagram names a site. A blacklist applies to each QUIC connection by its site name. The proxy type and its `udp` block are read again, and the port rendered again, whenever the routing feed is built, so a credential edit that moves a connector to a type without one, a YAML edit that removes it, or a port that no longer renders to one stops its UDP too.
+
+**Add `udp` only once every node runs 7.1.** A release before 7.1 does not know the key: a node on one logs a provider YAML that has it as invalid and leaves the provider out, so that node stops serving the provider's connectors. Upgrade every node first, then add the block to the YAML, by importing it again or in the provider builder.
+
+**What vendors document.** Check the vendor before adding `udp` to its YAML: the block only tells Octoprox where to send UDP.
+
+| Vendor | UDP |
+|--------|-----|
+| Plainproxies | "HTTP/3 is supported only when using the SOCKS5 protocol": SOCKS5 on port 1080 of the same host, with the same username. `udp: { port: 1080 }`, no suffix. One session gave the same exit on its HTTP port and on 1080 when checked; UDP was refused for US exits and relayed for others |
+| Geonode | Documents port 12000 and `-requireUdp-true` in the username (`port: 12000`, `username_suffix: -requireUdp-true`). Not checked; the suffix may give UDP another vendor session than TCP, so another exit |
+| Oxylabs | Refused UDP on the account checked |
+| Bright Data, Decodo, IPRoyal, NetNut | Not checked |
+
+To check a vendor yourself, fetch an IP echo through its HTTP port and through its SOCKS5 port with one session username, twice on each, and compare the exits. Use a session id the vendor accepts: some take digits only and rotate the exit on every request for any other id, which looks like a mismatch.
+
+```bash
+curl -s --proxy 'http://gate.vendor.example:8080' --proxy-user 'user-session-123456:pass' https://cloudflare.com/cdn-cgi/trace | grep '^ip='
+curl -s --proxy 'socks5h://gate.vendor.example:1080' --proxy-user 'user-session-123456:pass' https://cloudflare.com/cdn-cgi/trace | grep '^ip='
+```
+
+That shows the exits match; whether the vendor relays UDP for a place shows on the first associations. There is no health check over UDP: a vendor that refuses an association, or whose relay never answers, shows on the Failures page under the connector, in its success rate and in [Needs attention]({{ site.baseurl }}/metrics#needs-attention), like a refused TCP tunnel. Turning the connector's HTTP/3 switch off, removing the `udp` block from its provider's YAML, or adding a domain whitelist ends the connector's live associations within about 5 seconds of the gateway receiving the change; their clients associate again and go to a connector that still takes UDP, or are refused.
 
 ## Configuration
 

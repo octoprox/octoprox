@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import resource
 import socket
 from collections.abc import AsyncIterator, Callable, Iterator
 from datetime import timedelta
@@ -22,7 +23,7 @@ from unittest.mock import AsyncMock
 import pytest
 import structlog
 
-from api.core import utc_now
+from api.core import socks5, utc_now
 from api.core.config import Settings
 from api.core.failure_log import build_failure
 from api.core.job_stats import job_stats
@@ -30,6 +31,7 @@ from api.core.roles import Role
 from api.core.signals import request_completed, request_failed
 from api.core.stats import FailureKind
 from api.core.tasks import TaskSet
+from api.core.udp_relay import UdpRelay, UdpRelayOff
 from api.core.workers import LeaseName, WorkerName
 from api.db import streams
 from api.db.redis import FAILURE_LOG_KEY, LEASE_KEY, PROXY_WINDOWS, RedisClient
@@ -52,6 +54,7 @@ from api.reputation.tag_note import TagNote
 from api.roles import gateway as gateway_module
 from api.roles.gateway import GatewayRuntime
 from api.strategies.health_based import HEALTH_MIN_SAMPLES
+from tests.core.test_udp_relay import LOWERED_WARNING, OpenFileLimits
 from tests.feed.test_compiler import ACME
 from tests.geo.test_readers import MAXMIND_RECORD, write_mmdb
 from tests.routing.builder import FeedBuilder, healthy
@@ -206,6 +209,12 @@ def _quick_retries(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     job_stats.reset()
 
 
+@pytest.fixture(autouse=True)
+def _open_files(monkeypatch: pytest.MonkeyPatch) -> OpenFileLimits:
+    """No open-file limit for each gateway's start to raise, so the test process's own stays as it is."""
+    return OpenFileLimits.patched(monkeypatch, resource.RLIM_INFINITY, resource.RLIM_INFINITY)
+
+
 def _free_port() -> int:
     """A port nothing listens on: bound and let go at once, so the gateway can be given it before it binds."""
     with socket.socket() as probe:
@@ -322,6 +331,96 @@ class TestServing:
         await gateway.stop()
         examples = FAILURE_LOG_KEY.format(project_id="project-1", kind="no_proxy_available")
         assert await redis_client.client.zcard(examples) == 1
+
+    async def test_an_associate_no_connector_could_serve_is_counted_by_the_relay_alone(
+        self, gateways: Gateways, feed: FeedBuilder, publish: Any
+    ) -> None:
+        """The static connector takes no UDP: refused by design, so neither a failure nor a request."""
+        gateway = gateways.build(
+            udp_relay_enabled=True,
+            udp_relay_advertise_host="203.0.113.10",
+            udp_relay_port_range="40000-40099",
+            udp_relay_max_sockets=500,
+        )
+        await publish(feed, changes="1-0")
+        await gateway.start()
+        await until(lambda: gateway.readiness() is None)
+        assert gateway.udp_relay.advertised("127.0.0.1") == "203.0.113.10"
+        assert isinstance(gateway.udp_relay, UdpRelay) and gateway.udp_relay.max_sockets == 500
+
+        reader, writer = await asyncio.open_connection("127.0.0.1", gateway.proxy_server.port)
+        writer.write(
+            socks5.greeting()
+            + socks5.credentials("client", "secret")
+            + socks5.Socks5Request(socks5.Command.UDP_ASSOCIATE, "0.0.0.0", 0).to_bytes()
+        )
+        assert await asyncio.wait_for(reader.read(), 5) == b"\x05\x02\x01\x00" + socks5.reply(socks5.Rep.NOT_ALLOWED)
+        writer.close()
+
+        snapshot = gateway.snapshot()
+        assert snapshot.udp_associate_refused == {"no_udp_connector": 1}
+        assert (snapshot.udp_associations, snapshot.udp_associate_setups) == (0, 0)
+        assert (snapshot.requests, snapshot.failures_by_kind) == (0, {})
+        # No association was checked over HTTP/3, so the gateway has no client for it yet.
+        assert snapshot.h3_echo is None
+
+    async def test_with_the_relay_off_an_associate_is_answered_as_not_supported_and_counted(
+        self, gateways: Gateways, feed: FeedBuilder, publish: Any
+    ) -> None:
+        """The relay is off unless turned on, so no socket or sweep; the client hears at once that it should use TCP."""
+        gateway = gateways.build()
+        assert isinstance(gateway.udp_relay, UdpRelayOff)
+        await publish(feed, changes="1-0")
+        with structlog.testing.capture_logs() as logs:
+            await gateway.start()
+        await until(lambda: gateway.readiness() is None)
+        assert [entry["setting"] for entry in logs if entry["event"].startswith("UDP relay off")] == [
+            "OCTOPROX_UDP_RELAY_ENABLED"
+        ]
+
+        reader, writer = await asyncio.open_connection("127.0.0.1", gateway.proxy_server.port)
+        writer.write(
+            socks5.greeting()
+            + socks5.credentials("client", "secret")
+            + socks5.Socks5Request(socks5.Command.UDP_ASSOCIATE, "0.0.0.0", 0).to_bytes()
+        )
+        assert await asyncio.wait_for(reader.read(), 5) == b"\x05\x02\x01\x00" + socks5.reply(
+            socks5.Rep.COMMAND_NOT_SUPPORTED
+        )
+        writer.close()
+
+        snapshot = gateway.snapshot()
+        assert snapshot.udp_associate_refused == {"relay_off": 1}
+        assert (snapshot.udp_associations, snapshot.udp_associate_setups, snapshot.udp_bytes) == (0, 0, {})
+        assert (snapshot.requests, snapshot.failures_by_kind) == (0, {})
+        # TCP through the same port is served as ever.
+        assert (await _connect(gateway, "example.com:443", b"ping")).endswith(b"ping")
+        await gateway.stop()
+        assert not gateway.proxy_server.is_listening
+
+    async def test_a_connect_udp_request_is_answered_501_and_counted_in_the_snapshot_alone(
+        self, gateways: Gateways, feed: FeedBuilder, publish: Any, upstream: _ConnectProxy
+    ) -> None:
+        gateway = gateways.build()
+        await publish(feed, changes="1-0")
+        await gateway.start()
+        await until(lambda: gateway.readiness() is None)
+        token = base64.b64encode(b"client:secret").decode()
+
+        reader, writer = await asyncio.open_connection("127.0.0.1", gateway.proxy_server.port)
+        writer.write(
+            b"GET /.well-known/masque/udp/192.0.2.6/443/ HTTP/1.1\r\nHost: proxy.example.com\r\n"
+            b"Connection: Upgrade\r\nUpgrade: connect-udp\r\nCapsule-Protocol: ?1\r\n"
+            + f"Proxy-Authorization: Basic {token}\r\n\r\n".encode()
+        )
+        received = await asyncio.wait_for(reader.read(), 5)
+        writer.close()
+
+        assert received.startswith(b"HTTP/1.1 501 Not Implemented")
+        assert upstream.targets == []
+        snapshot = gateway.snapshot()
+        assert snapshot.connect_udp_refused == 1
+        assert (snapshot.requests, snapshot.failures_by_kind) == (0, {})
 
     async def test_a_disabled_failure_log_keeps_no_examples_but_the_kind_is_counted(
         self, gateways: Gateways, feed: FeedBuilder, publish: Any, redis_client: RedisClient
@@ -721,6 +820,35 @@ class TestStart:
         failure = build_failure("project-1", FailureKind.NO_PROXY_AVAILABLE, 502, "no proxy")
         await request_failed.send_async(gateway.proxy_server, failure=failure)
         assert gateway.snapshot().failures_by_kind == {}
+
+    async def test_the_open_file_limit_is_raised_and_a_relay_cap_above_half_of_it_lowered_once(
+        self, gateways: Gateways, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        limits = OpenFileLimits.patched(monkeypatch, 1024, 4096)
+        gateway = gateways.build(udp_relay_enabled=True)
+        with structlog.testing.capture_logs() as logs:
+            await gateway.start()
+
+        assert limits.set == [(4096, 4096)]
+        assert isinstance(gateway.udp_relay, UdpRelay) and gateway.udp_relay.max_sockets == 2048
+        assert [
+            (entry["configured_max_sockets"], entry["max_sockets"], entry["open_file_limit"])
+            for entry in logs
+            if entry["event"] == LOWERED_WARNING
+        ] == [(12_000, 2048, 4096)]
+
+    async def test_with_the_relay_off_the_open_file_limit_is_raised_all_the_same(
+        self, gateways: Gateways, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """TCP connections are file descriptors too; there is no cap to lower."""
+        limits = OpenFileLimits.patched(monkeypatch, 1024, 4096)
+        gateway = gateways.build()
+        with structlog.testing.capture_logs() as logs:
+            await gateway.start()
+
+        assert limits.set == [(4096, 4096)]
+        assert isinstance(gateway.udp_relay, UdpRelayOff)
+        assert [entry for entry in logs if entry["event"] == LOWERED_WARNING] == []
 
     async def test_a_failed_start_is_cleaned_up_by_stop(self, gateways: Gateways, tmp_path: Path) -> None:
         """A CA that cannot be loaded fails the start, and stop() after it leaves nothing running or listening."""

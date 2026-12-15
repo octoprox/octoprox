@@ -31,7 +31,7 @@ docker compose -f docker-compose.ghcr.yml up -d --remove-orphans
 
 ## Role cluster
 
-Each role runs in containers of its own, so each is scaled on its own: gateways for traffic, workers for background jobs, the api for people and scripts, and a controller pair for failover. They share one Postgres and one Redis, and nginx (in the bundled compose files; any balancer that forwards HTTP, TCP and UDP works) sends the web UI and API to the api and the proxy and tunnel ports to the gateways.
+Each role runs in containers of its own, so each is scaled on its own: gateways for traffic, workers for background jobs, the api for people and scripts, and a controller pair for failover. They share one Postgres and one Redis, and nginx (in the bundled compose files) sends the web UI and API to the api and the proxy and tunnel ports to the gateways. Any balancer that forwards HTTP, TCP and UDP can take its place. The bundled gateways serve only proxy connections that open with a PROXY protocol version 1 header, so a balancer that sends none needs `proxy.proxy_protocol.enabled` off on them, and then carries no [HTTP/3](#http3-through-the-proxy). HTTP/3 datagrams skip the balancer and go straight to the gateways.
 
 ```mermaid
 flowchart TD
@@ -40,6 +40,7 @@ flowchart TD
     devices["Tunnel devices"] -->|"51820/udp, 1194"| nginx
     nginx["nginx"] -->|"8000"| api["api-1, api-2"]
     nginx -->|"8080, 51820/udp, 1194"| gateways["gateway-1, gateway-2"]
+    clients -.->|"HTTP/3: each gateway's UDP range"| gateways
     gateways -.->|"IP database files"| api
     controllers["controller-1, controller-2<br/>one leads"]
     workers["worker-1, worker-2"]
@@ -93,7 +94,7 @@ On Kubernetes, the same layout is one Deployment per role: see [Running on Kuber
 | controller | 2, small | Never: one leads, the other waits | A Postgres pool; its compile grows with the number of proxies |
 | echo | Optional | Echo traffic | Nothing shared |
 
-In the compose files, add a replica by copying a service under a new name (`gateway-3`, with its own `OCTOPROX_INSTANCE_ID`) and, for an api or a gateway, a `server` line in `nginx/nginx.conf`. `OCTOPROX_WORKER_JOBS` gives a worker only some job kinds (`health`, or `sync,scale`), so a set of workers can be kept for health checks and never hold up syncs and scaling, or the hourly IP database downloads (`geo_update`) can run on a worker sized for them; make sure every kind has a worker that takes it, `alerts` included, or the [Needs attention]({{ site.baseurl }}/metrics#needs-attention) lines stop updating (the Projects page then says Octoprox is not checking for problems). Every worker takes every kind by default.
+In the compose files, add a replica by copying a service under a new name (`gateway-3`, with its own `OCTOPROX_INSTANCE_ID`) and, for an api or a gateway, a `server` line in `nginx/nginx.conf` (a gateway's in each of its three stream upstreams). With the [UDP relay](#http3-through-the-proxy) on, a new gateway also needs its own UDP range, published and set alike (`40100-40149` for `gateway-3`), and opened in the firewall. `OCTOPROX_WORKER_JOBS` gives a worker only some job kinds (`health`, or `sync,scale`), so a set of workers can be kept for health checks and never hold up syncs and scaling, or the hourly IP database downloads (`geo_update`) can run on a worker sized for them; make sure every kind has a worker that takes it, `alerts` included, or the [Needs attention]({{ site.baseurl }}/metrics#needs-attention) lines stop updating (the Projects page then says Octoprox is not checking for problems). Every worker takes every kind by default.
 
 Adding replicas does not divide the controller's work (one leader compiles the feed and publishes the periodic jobs), nor the writes Postgres takes, nor what Redis carries. Those are the ceilings of an install: the controller's compile time, which grows with the number of proxies; Postgres write throughput; and one Redis for every gateway's per-key request state.
 
@@ -101,7 +102,7 @@ Adding replicas does not divide the controller's work (one leader compiles the f
 
 - **Controller.** One controller holds the lease `o6:lease:controller` and runs the feed builder and the job producers; the other asks for the lease every second. A leader that stops cleanly releases the lease, and the standby leads within about a second. One that crashes or freezes keeps it until its 30-second TTL runs out, so the standby leads within about 31 seconds. The TTL is that long so a leader whose event loop is held up by a large compile keeps its lease. A new leader compiles the definitions from Postgres before it publishes anything, and its producers go on from the current second: periodic job messages pause only for the handover, and work asked for now goes on throughout. Gateways go on routing on the feed they have meanwhile; what waits is new changes reaching them. A stalled former leader can never overwrite the feed: every publish checks the lease inside its own script.
 - **Workers.** Every worker takes entries from the same consumer groups, one per work stream, and keeps the ones it runs alive every 20 seconds. The entries of a worker that dies stay pending, and another worker reclaims them once they have been idle for 60 seconds. A worker that stops cleanly gives the batches it is running up to 30 seconds to finish, so a cloud instance being created gets its row, then leaves the rest to be reclaimed the same way. An entry delivered five times is given up rather than run again.
-- **Gateways.** The connections a gateway carries end with it, and clients reconnect through the balancer to another gateway. What a gateway keeps of its own (open-transfer counts for `least_used`, outcomes for `health_based`, slots it took out after a refused preflight) is rebuilt as it serves; everything shared is in Redis.
+- **Gateways.** The connections a gateway carries end with it, its [HTTP/3 associations]({{ site.baseurl }}/connecting#http3-over-socks5-udp) included, and clients reconnect through the balancer to another gateway. What a gateway keeps of its own (open-transfer counts for `least_used`, outcomes for `health_based`, slots it took out after a refused preflight) is rebuilt as it serves; everything shared is in Redis.
 - **api.** Any api answers any request, a write included, since every one reads the entities from Postgres on each request, and the provider catalog and the attribution settings it shows as well. Each api also keeps the custom provider descriptors, the attribution settings and the IP database list in memory for its checks, previews and lookups; those follow a change made through another api as soon as the change stream announces it. No session affinity is needed.
 
 ## Restarts and upgrades
@@ -147,6 +148,25 @@ docker compose -f docker-compose.cluster.ghcr.yml stop
 docker compose -f docker-compose.cluster.ghcr.yml run --rm api-1 \
   python -c "from alembic import command; from api.core.config import settings; from api.db.migrations import alembic_config; command.downgrade(alembic_config(settings.database_url_sync), '065')"
 ```
+
+**An upgrade from 7.0 to 7.1 can roll in any order, except in the bundled role cluster on Docker (below).** The new release adds one column, each connector's [HTTP/3 (UDP)]({{ site.baseurl }}/providers#http3-udp) switch, off for every connector, and the routing feed keeps its layout. Until every gateway runs 7.1, a SOCKS5 client whose connection reaches a 7.0 gateway is not understood; HTTP clients see nothing new. Leave the `udp` blocks out of provider YAMLs, the connectors' HTTP/3 switches off and the [HTTP/3 echo]({{ site.baseurl }}/ip-attribution#http3-echo) off until the upgrade is done: a node before 7.1 leaves out a provider whose YAML has a `udp` block.
+
+**Never let a tool roll the upgrade to 7.1 back on its own.** Once 7.1 has migrated the database, 7.0 does not start on it, so a deploy tool that rolls back by itself, such as Helm's `--atomic`, leaves the api, controller and worker unable to start. 7.0 ignores the new column, so the way back is short: take any `udp` block out of the provider YAMLs (7.0 leaves out a provider whose YAML has one), stop the api, controllers and workers, set the schema version back with one SQL statement, then start 7.0 in every role. A later upgrade to 7.1 finds the connectors' HTTP/3 switches where they were.
+
+```sql
+UPDATE alembic_version SET version_num = '067';
+```
+
+**The bundled role cluster's upgrade to 7.1 is a short downtime.** Its new `nginx/nginx.conf` opens every proxy connection with a PROXY protocol header that only 7.1 gateways with the new compose file's switch read, so the compose file, `nginx.conf` and the image change together:
+
+1. Download the new cluster compose file and `nginx/nginx.conf` together, and carry your own edits (secrets, URLs) over.
+2. While the old cluster still runs, fetch the new image: `docker compose -f docker-compose.cluster.ghcr.yml pull` (or `build` with `docker-compose.cluster.yml`).
+3. Stop the old cluster: `docker compose -f <old file> down`. Compose does not recreate a container whose mounted file changed, so a running nginx would keep its old config.
+4. Start the new one: `docker compose -f docker-compose.cluster.ghcr.yml up -d --remove-orphans`.
+5. Check that a request through port 8080 works and that the gateway logs show neither `No PROXY protocol header on a proxy connection` nor `A PROXY protocol header arrived, but proxy.proxy_protocol.enabled is off`.
+6. For HTTP/3, turn the relay on as [HTTP/3 through the proxy](#http3-through-the-proxy) says, then `up -d` again.
+
+A mismatch stops every proxy connection. With the old `nginx.conf`, or an nginx that was not recreated, every client is closed and the gateways log the first warning; with the old compose file, every client gets `400 Bad Request` and the gateways log the second. The new `nginx.conf` in front of 7.0 gateways (a skipped `pull`, or an image rolled back alone) fails every request and logs no warning. Go back with the old files and the old image together, `down` first.
 
 ## When Redis or Postgres is lost
 
@@ -237,11 +257,70 @@ In the bundled cluster every gateway terminates the tunnel, and nginx forwards t
 
 Each carrying gateway publishes its peer status to Redis every 10 seconds and the admin views merge them, so the device list is correct whichever gateway a device is currently talking to; a worker's `tunnel_last_seen` job writes the newest handshake to the device's row every 10 seconds, so where a device was last seen survives the gateway restarting. A device's traffic is metered on the proxy path of whichever gateway relays it and flows into the shared metrics pipeline, so its totals and history are install-wide like a connector's. The endpoint a device appears to connect from is nginx's address, since nginx proxies the datagrams. See [WireGuard Devices](wireguard).
 
+## HTTP/3 through the proxy
+
+A SOCKS5 client gets [HTTP/3 through Octoprox]({{ site.baseurl }}/connecting#http3-over-socks5-udp) with UDP ASSOCIATE: the gateway replies with an address and UDP port of its relay, and the client sends its QUIC datagrams there, from the address its TCP connection came from. So the relay must be reachable at the address the reply names, and the gateway must see each client's own address on its TCP connection.
+
+It is for clients that reach a gateway directly over UDP with their own address. The relay is off by default and switched on per deployment (`proxy.udp_relay.enabled`, `OCTOPROX_UDP_RELAY_ENABLED`). Clients cannot use it where a balancer or NAT hides their address from the gateway (a TLS-terminating balancer, or an L4 one that neither keeps it nor sends it in a PROXY protocol version 1 header, as the role cluster's nginx does), or where they cannot send UDP straight to the gateway; leave the relay off for them, and they use TCP at once. Read the two cautions for clients in [Connecting Clients]({{ site.baseurl }}/connecting#http3-over-socks5-udp) before turning it on.
+
+**Single instance on Docker.** `docker-compose.yml` and `docker-compose.ghcr.yml` ship with the relay off (`OCTOPROX_UDP_RELAY_ENABLED=false`): a UDP ASSOCIATE is answered with `0x07` command not supported, and clients use TCP at once. Turned on alone, the relay's reply would name the container's address, which clients cannot reach. So HTTP/3 needs three things: the switch set to `true`, a published range, and the host's address. Uncomment the range and the two settings:
+
+```yaml
+    ports:
+      - "40000-40099:40000-40099/udp"
+    environment:
+      - OCTOPROX_UDP_RELAY_ENABLED=true
+      - OCTOPROX_UDP_RELAY_PORT_RANGE=40000-40099
+      - OCTOPROX_UDP_RELAY_ADVERTISE_HOST=203.0.113.10   # the IPv4 address clients reach this host at
+```
+
+The gateway binds one port of the range per association, so the range caps the associations open at once: one more is refused with SOCKS5 reply `0x01` and a `UDP ASSOCIATE refused: no relay socket free` warning, counted as `no_port` in `octoprox_gateway_udp_associate_refused_total`. A port rests 60 seconds after its association ends before it is bound again, so size the range for the associations open at once plus those ended in the last minute; a refused association's port was never named to its client and is free at once. Docker sets up a forwarding rule per published port, so keep the range to what you need: a hundred ports is a hundred associations. Datagrams are taken only from the address the TCP connection came from, so clients that share an address (behind one NAT) can send datagrams to each other's associations, billed to the association's project.
+
+**Role cluster on Docker.** nginx opens every connection to a gateway's port 8080 with a PROXY protocol header that names the client, and the gateways run with `OCTOPROX_PROXY_PROTOCOL_ENABLED=true`, so they see each client's own address. Datagrams skip nginx: each gateway publishes a UDP range of its own and its replies name the host's address, so a client's datagrams reach the gateway that holds its association, from the client's own address. The relay ships off (`OCTOPROX_UDP_RELAY_ENABLED=false`), so a UDP ASSOCIATE is answered with `0x07` command not supported and clients use TCP at once. For HTTP/3, in the compose file:
+
+- In `x-gateway`, set `OCTOPROX_UDP_RELAY_ENABLED` to `true` and uncomment `OCTOPROX_UDP_RELAY_ADVERTISE_HOST`, set to the IPv4 address clients reach the host at.
+- On each gateway, uncomment its `ports` range and its `OCTOPROX_UDP_RELAY_PORT_RANGE`: `40000-40049` for `gateway-1`, `40050-40099` for `gateway-2`. The port in a reply is what brings the datagrams to the gateway holding the association, so ranges must not overlap and each must be published on the same ports it is set to. A gateway without its range, or with a range published on other ports, gets no datagrams: its clients wait for QUIC to time out and stay on HTTP/2.
+- Open the UDP ranges in the host's firewall and any cloud firewall.
+
+```yaml
+x-gateway: &gateway
+  environment: &gateway-env
+    OCTOPROX_UDP_RELAY_ENABLED: "true"
+    OCTOPROX_UDP_RELAY_ADVERTISE_HOST: 203.0.113.10   # the IPv4 address clients reach this host at
+
+services:
+  gateway-1:
+    ports:
+      - "40000-40049:40000-40049/udp"   # this gateway's own UDP relay range, straight to it, not through nginx
+    environment:
+      <<: *gateway-env
+      OCTOPROX_INSTANCE_ID: gateway-1
+      OCTOPROX_UDP_RELAY_PORT_RANGE: 40000-40049
+```
+
+Each gateway then holds up to 50 associations at once, counting those ended in the last minute. Also:
+
+- **Point clients at nginx.** With the switch on, a gateway's port 8080 serves only connections that open with a PROXY protocol header, so a client that dials it directly is closed; the bundled files publish no gateway's 8080. Anything that does reach it (the compose network, the Docker host) could claim any address in a header, which changes only whose datagrams its own association takes.
+- **Test from another machine.** Clients on the Docker host that dial `localhost` reach nginx through Docker's port forwarding, which gives them all one address, so they can send datagrams to each other's associations.
+- **Reach the proxy over IPv4.** nginx listens on IPv4. An IPv6 client's connection reaches it through Docker's port forwarding under another address than its datagrams come from, so every datagram is dropped and the client stays on HTTP/2.
+- **Docker Desktop (macOS, Windows) and rootless Docker** do not keep client addresses by default, so the relay cannot work there. Run the cluster with HTTP/3 on a Linux host.
+- **One process per published port.** Docker's userland proxy runs a `docker-proxy` process per published port, two on hosts with IPv6, so the two default ranges cost 100 to 200 processes. `"userland-proxy": false` in Docker's `daemon.json` removes them, for every container on the host.
+
+**Behind a balancer of your own.** A single instance, or gateways, behind an L4 balancer that replaces the client's address can relay UDP the same way: the balancer sends a PROXY protocol version 1 header on every connection to port 8080 (nginx 1.30's `proxy_protocol on` does), the gateways run with `proxy.proxy_protocol.enabled` on, nothing but the balancer reaches their port 8080, and datagrams go straight to each gateway's own published range. Version 2, the only one an AWS NLB sends, is not read: a connection that opens with one is closed, and the gateway logs `The front end sent PROXY protocol version 2, which the gateway does not read` at most once a minute. Behind such a balancer, turn proxy protocol off on it and on the gateways, as for a balancer that sends no header.
+
+**Kubernetes.** The reply names the gateway pod's own IP, so clients must reach pod IPs: see [Running on Kubernetes]({{ site.baseurl }}/kubernetes#http3-through-the-proxy).
+
+**Restarts.** An association lives on one gateway and ends with it, on every restart and deploy as on a crash: its client sees its TCP connection close and associates again, on whichever gateway its next connection reaches.
+
+**Sockets.** Whatever the range, `proxy.udp_relay.max_sockets` (`OCTOPROX_UDP_RELAY_MAX_SOCKETS`, 12000 by default) caps the UDP sockets one gateway's relay holds, the ones clients send to and the ones toward vendors together, site-name lookups' included. An association takes one, and one more for each QUIC connection it carries: two or three for most clients, up to 17, plus up to 8 more for a second or two while site names are looked up. The ones toward vendors (all of them without a range) take ports from the kernel's ephemeral range (`net.ipv4.ip_local_port_range`, 28,232 ports by default), which the gateway's DNS lookups need too: keep the cap well inside that range, and add gateways rather than raise it past it. Each socket is also a file descriptor, as is each TCP connection. At start the gateway raises its soft open-file limit to the hard limit, so the hard limit is the one to raise, with `ulimits` `nofile` in the compose file or the container runtime's own setting. If the limit is still under twice the cap, the gateway lowers the cap to half the limit and logs `UDP relay socket cap lowered to half the open-file limit` once at start, with the configured cap, the cap used and the limit. A new association is refused with SOCKS5 reply `0x01` unless two sockets are left under the cap, and at the cap a new QUIC connection is dropped, both counted as `at_capacity` (in `octoprox_gateway_udp_associate_refused_total` and `octoprox_gateway_udp_dropped_total`), and the gateway logs `UDP relay at its socket cap` at most once a minute; open connections go on.
+
 ## Echo endpoint
 
 The api serves `GET /echo` on port 8000 for [IP attribution]({{ site.baseurl }}/ip-attribution): health checks, discovery and preflight request it *through* a proxy to learn the exit IP. The bundled nginx config adds `X-Forwarded-For` on the API listener; set `geo.echo.trusted_proxies` on the api services to the nginx address range so they report the real client instead of the balancer. Octoprox Enterprise reads the address of each sign-in through the same setting for its [audit log]({{ site.baseurl }}/audit-log#client-addresses), and the per-address limits of [AI assistants]({{ site.baseurl }}/mcp#safety) count by it. List balancers there. Keep uvicorn's `FORWARDED_ALLOW_IPS` at its default only while nothing forwards to the api over `127.0.0.1`; with a proxy or sidecar on the same host or in the same pod, set it to an empty value, so that one setting decides which `X-Forwarded-For` entries are believed (see [Client addresses]({{ site.baseurl }}/audit-log#client-addresses)).
 
 The request travels out through the vendor and back in from the public internet, so the echo URL in the attribution settings must be reachable from there. When the cluster sits on a private network, or to keep echo traffic off the api, run a process of role `echo` on a public host (same image, port 8000, no Postgres, Redis or secret) and point the settings' echo URL at it. See [IP Attribution]({{ site.baseurl }}/ip-attribution#echo-endpoint).
+
+The echo can also answer over HTTP/3, on a UDP port of its own, so gateways check [HTTP/3 associations]({{ site.baseurl }}/location-routing#udp-associations-http3) through the vendor's UDP relay (see [HTTP/3 echo]({{ site.baseurl }}/ip-attribution#http3-echo)). It answers with its peer's address, since QUIC carries no `X-Forwarded-For`, so publish that UDP port straight to the container that serves it, as `- "8443:8443/udp"`, never through nginx, and mount the certificate and key it names. In the bundled cluster that is one api service, or an `echo` container on a host of its own; point the echo URL's host at it.
 
 Health checks lean on it: every proxy whose connector names no `healthcheck_url` of its own is checked against the echo URL (httpbin's, until the attribution settings name another). So that an echo outage does not take all those proxies out of routing, a worker counts a failed check against the echo only while the echo itself answers. A check through another proxy that reached it within the last ten seconds shows it up; otherwise the worker requests the echo URL directly, at most once every ten seconds. While it does not answer, those proxies keep their status and are checked again an interval later, and the worker logs `Echo endpoint does not answer; failed health checks against it are not counted` once, then `Echo endpoint answers again; failed health checks count again` when it is back. So workers should reach the echo URL directly too: one that cannot (an echo on the install's own public address, behind a NAT that does not hairpin) counts failed checks only while checks through other proxies reach the echo. A connector's own `healthcheck_url` is judged as always.
 

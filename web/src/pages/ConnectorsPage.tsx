@@ -32,9 +32,9 @@ import { NewCredentialPanel, TypePicker, TypeCard } from '../components/Credenti
 import { GuardedLink } from '../components/RouteList'
 import { EntityHistory } from '../components/audit/EntityHistory'
 import { ProviderLogo } from '../components/ProviderLogo'
-import { SchemaForm, MultiCountryPicker, defaultValues, isCountryField, serializeValues, splitCountries } from '../components/SchemaForm'
+import { SchemaForm, MultiCountryPicker, defaultValues, evaluateCondition, isCountryField, serializeValues, splitCountries } from '../components/SchemaForm'
 import { relativeTime, formatDateTime, formatDate, formatBytesDecimal, formatMoney, plural } from '../utils/format'
-import { targetTotal, describeTarget, isDynamic, hasError } from '../utils/connectors'
+import { targetTotal, describeTarget, isDynamic, hasError, selectedProxyType, takesUdp, udpPortOfConnector } from '../utils/connectors'
 import { coverageLabel } from '../components/geo/coverage'
 import { MismatchSummary, rateClass, ratePercent } from '../components/geo/AccuracyDetails'
 import { RichSelect, RichSelectOption } from '../components/RichSelect'
@@ -54,10 +54,12 @@ interface ConnectorFormData {
   rate_limit_config: RateLimitConfig
   traffic_config: TrafficConfig
   health_check_config: HealthCheckConfig
+  udp_enabled: boolean
   enabled: boolean
 }
 
-const EMPTY_FORM: ConnectorFormData = { name: '', credential_id: '', config: {}, routing_config: {}, rate_limit_config: {}, traffic_config: {}, health_check_config: {}, enabled: true }
+const EMPTY_FORM: ConnectorFormData = { name: '', credential_id: '', config: {}, routing_config: {}, rate_limit_config: {}, traffic_config: {}, health_check_config: {}, udp_enabled: false, enabled: true }
+
 
 // Health check intervals the form offers, in seconds; the API takes any from 10 to 86400.
 const HEALTH_CHECK_CHOICES = [60, 300, 600, 1800, 3600]
@@ -434,6 +436,7 @@ function ConnectorEditor({ connector, siblings, canMutate, onClose, onDelete, on
       rate_limit_config: connector.rate_limit_config || {},
       traffic_config: connector.traffic_config || {},
       health_check_config: connector.health_check_config || {},
+      udp_enabled: connector.udp_enabled ?? false,
       enabled: connector.enabled,
     }
   })
@@ -509,6 +512,12 @@ function ConnectorEditor({ connector, siblings, canMutate, onClose, onDelete, on
   }
 
   const schemaScopes = { credential: (selectedCredentialData?.config as Record<string, unknown>) ?? {}, connector: formData.config }
+  // The proxy type the connector uses, and whether it can turn HTTP/3 (UDP) on, as the API decides it: its provider's
+  // YAML declares a UDP relay for it. Null until its credential loads.
+  const proxyType = selectedProxyType(provider, selectedCredentialData?.config as Record<string, unknown> | undefined, formData.config)
+  const udpKind = takesUdp(proxyType)
+  // A type that cannot take it saves it off; one not known yet leaves the stored switch alone.
+  const udpForSubmit = (): boolean | undefined => (udpKind === true ? formData.udp_enabled : udpKind === false ? false : undefined)
   // The countries the connector lists, from whichever field its type keeps them in; none means every country.
   const countryKey = isDescriptor ? descriptorFields.find(isCountryField)?.key : 'countries'
   const listedCountries = countryKey ? splitCountries(formData.config[countryKey]) : []
@@ -536,9 +545,9 @@ function ConnectorEditor({ connector, siblings, canMutate, onClose, onDelete, on
     if (!formData.credential_id) { setError('Select or create a credential first.'); return }
     const preparedConfig = isDescriptor ? serializeValues(descriptorFields, formData.config, schemaScopes) : prepareConfigForSubmit(formData.config)
     if (isEdit) {
-      updateMutation.mutate({ name: formData.name, credential_id: formData.credential_id, enabled: formData.enabled, config: preparedConfig, routing_config: routingForSubmit(), rate_limit_config: formData.rate_limit_config, traffic_config: formData.traffic_config, health_check_config: formData.health_check_config })
+      updateMutation.mutate({ name: formData.name, credential_id: formData.credential_id, enabled: formData.enabled, config: preparedConfig, routing_config: routingForSubmit(), rate_limit_config: formData.rate_limit_config, traffic_config: formData.traffic_config, health_check_config: formData.health_check_config, udp_enabled: udpForSubmit() })
     } else {
-      createMutation.mutate({ name: formData.name, credential_id: formData.credential_id, config: preparedConfig, routing_config: routingForSubmit(), rate_limit_config: formData.rate_limit_config, traffic_config: formData.traffic_config, health_check_config: formData.health_check_config, enabled: formData.enabled })
+      createMutation.mutate({ name: formData.name, credential_id: formData.credential_id, config: preparedConfig, routing_config: routingForSubmit(), rate_limit_config: formData.rate_limit_config, traffic_config: formData.traffic_config, health_check_config: formData.health_check_config, udp_enabled: udpForSubmit(), enabled: formData.enabled })
     }
   }
 
@@ -733,10 +742,44 @@ function ConnectorEditor({ connector, siblings, canMutate, onClose, onDelete, on
     )
   }
 
+  // HTTP/3 (UDP): one switch; the relay it goes through is the one the provider's YAML declares for the proxy type,
+  // its port a number or a template this connector's settings fill.
+  const udpRelay = proxyType?.udp ?? null
+  const udpPort = udpRelay
+    ? udpPortOfConnector(udpRelay.port, formData.config, descriptorFields, (f) => evaluateCondition(f.show_when, schemaScopes))
+    : null
+  const udpPortLine = udpPort == null
+    ? "the vendor's SOCKS5 port the provider's YAML names"
+    : `the vendor's SOCKS5 port ${udpPort}, as ${typeof udpRelay?.port === 'number' ? "the provider's YAML says" : "this connector's settings give it"}`
+  // The gateway sends no UDP through a connector with a domain whitelist, as it picks the connector before any site.
+  const udpWhitelisted = (formData.routing_config.domain_whitelist?.length ?? 0) > 0
+  const renderUdp = () => (
+    <div className="border-t border-line pt-3">
+      <div className="flex items-center justify-between gap-4">
+        <Label className="text-xs mb-0">
+          <span className="inline-flex items-center gap-1.5">
+            <span>HTTP/3 (UDP)</span>
+            <InfoTip label="About HTTP/3 (UDP)">
+              Lets SOCKS5 clients send HTTP/3 (QUIC) through this connector with UDP ASSOCIATE. UDP goes through only once the deployment turns on the gateways' UDP relay, which is off by default. The provider's YAML names the vendor's UDP port: the gateway opens a SOCKS5 UDP relay there, on the host of the connector's proxies, with the same vendor session as the client's TCP requests, so both leave from one exit IP. Only connectors with this switch on take UDP. A domain whitelist turns UDP off; a blacklist applies to each QUIC connection by the site it asks for, and one whose site is unknown is let through.
+            </InfoTip>
+          </span>
+        </Label>
+        {!readOnly && <Toggle checked={formData.udp_enabled} onChange={(on) => setFormData({ ...formData, udp_enabled: on })} />}
+      </div>
+      {formData.udp_enabled && udpWhitelisted && <p className="text-xs text-warning mt-1.5">This connector has a domain whitelist, so it takes no UDP until the whitelist is removed.</p>}
+      <p className="text-xs text-fg-muted mt-1.5">
+        {formData.udp_enabled
+          ? `On: UDP goes to ${udpPortLine}; TCP keeps this connector's proxies.`
+          : 'Off: this connector takes no UDP. Clients\' HTTP/3 goes to connectors with it on, or stays on TCP.'}
+      </p>
+    </div>
+  )
+
+  // On a touch screen the switch takes a 44 px tap without the row growing; the knob sits on the track, not the label.
   const Toggle = ({ checked, onChange }: { checked: boolean; onChange: (v: boolean) => void }) => (
-    <label className="relative inline-flex items-center cursor-pointer shrink-0">
+    <label className="relative inline-flex items-center justify-end cursor-pointer shrink-0 pointer-coarse:min-w-11 pointer-coarse:min-h-11 pointer-coarse:-my-3">
       <input type="checkbox" checked={checked} onChange={(e) => onChange(e.target.checked)} className="sr-only peer" />
-      <div className="w-9 h-5 bg-surface-raised peer-focus:outline-hidden peer-focus:ring-2 peer-focus:ring-ring rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:inset-s-[2px] after:bg-white after:border-line-strong after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-primary" />
+      <div className="relative w-9 h-5 bg-surface-raised peer-focus:outline-hidden peer-focus:ring-2 peer-focus:ring-ring rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:inset-s-[2px] after:bg-white after:border-line-strong after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-primary" />
     </label>
   )
 
@@ -946,6 +989,8 @@ function ConnectorEditor({ connector, siblings, canMutate, onClose, onDelete, on
   const renderDescriptorGroup = (group: string) => {
     if (!provider) return null
     const fields = descriptorFields.filter((f) => f.group === group)
+    // HTTP/3 (UDP) closes the first group's tab, for a proxy type whose provider's YAML declares a relay.
+    const firstGroup = (descriptorFields[0]?.group ?? 'general') === group
     return (
       <div className="space-y-3">
         <SchemaForm
@@ -963,6 +1008,7 @@ function ConnectorEditor({ connector, siblings, canMutate, onClose, onDelete, on
         {!formData.credential_id && descriptorFields.some((f) => f.options_from) && (
           <p className="text-xs text-warning bg-warning-soft p-3 rounded-lg">Select a credential to load options from the provider.</p>
         )}
+        {firstGroup && udpKind === true && renderUdp()}
       </div>
     )
   }

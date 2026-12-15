@@ -4,17 +4,22 @@
 """Logging for Octoprox: one formatter for the lines of structlog and of the standard library, as console text or JSON.
 
 Every line carries the request context bound with ``structlog.contextvars`` and the ``instance`` and ``role`` of the
-process that wrote it; ``error_text`` is how a line names an error, and ``scrubbed`` how text from elsewhere is quoted.
+process that wrote it; ``error_text`` is how a line names an error, ``scrubbed`` how text from elsewhere is quoted, and
+``RareWarning`` how a warning every connection could repeat is kept to one a minute.
 """
 
 import logging
 import re
 import sys
+import time
 from typing import Any
 
 import structlog
 
 LOG_FORMATS = ("console", "json")
+
+# How often a warning every connection would repeat is logged at most, in seconds.
+RARE_WARNING_SECONDS = 60.0
 
 # Loggers uvicorn configures itself when launched from its CLI.
 UVICORN_LOGGERS = ("uvicorn", "uvicorn.error", "uvicorn.access")
@@ -181,3 +186,20 @@ def error_label(error: BaseException) -> str:
 def scrubbed(text: str) -> str:
     """``text`` without the credentials or the query of any URL it quotes."""
     return _URL_QUERY.sub(r"\1", _URL_CREDENTIALS.sub(r"\1", text))
+
+
+class RareWarning:
+    """A warning that every connection could repeat, logged at most once per ``RARE_WARNING_SECONDS``."""
+
+    def __init__(self, event: str, **fields: object) -> None:
+        self._event = event
+        self._fields = fields
+        self._logged_at: float | None = None
+
+    def warn(self, **fields: object) -> None:
+        """Log the warning with ``fields`` added, unless it was logged less than ``RARE_WARNING_SECONDS`` ago."""
+        now = time.monotonic()
+        if self._logged_at is not None and now - self._logged_at < RARE_WARNING_SECONDS:
+            return
+        self._logged_at = now
+        structlog.get_logger().warning(self._event, **self._fields, **fields)

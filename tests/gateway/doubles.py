@@ -13,6 +13,7 @@ from api.core.traffic_limiter import TrafficMeter
 from api.db.redis import RedisClient
 from api.gateway.metering import RequestMetering
 from api.models.connector import DEFAULT_TRAFFIC_LIMIT_STATUS
+from api.models.location import LocationTarget
 from api.models.proxy import Proxy
 from api.providers.registry import ProviderRegistry
 from api.routing.inflight import InFlight
@@ -45,6 +46,17 @@ class MeterRequest(NamedTuple):
     target_host: str | None
 
 
+class HostRequest(NamedTuple):
+    """One request counted on its host row alone: a UDP association's QUIC connection."""
+
+    proxy_id: str
+    project_id: str
+    host: str
+    success: bool
+    latency_ms: float
+    location: LocationTarget | None
+
+
 class QuietMetering(RequestMetering):
     """Request metering as a gateway runs it, minus Redis and connectors: it hands out meters and counts them in flight."""
 
@@ -70,6 +82,7 @@ class RecordingMetering(QuietMetering):
         self.status = DEFAULT_TRAFFIC_LIMIT_STATUS
         self.reports: list[Progress] = []
         self.meters: list[MeterRequest] = []
+        self.host_requests: list[HostRequest] = []
 
     def meter(
         self, proxy: Proxy, project_id: str, *, peer_id: str | None = None, target_host: str | None = None
@@ -88,6 +101,18 @@ class RecordingMetering(QuietMetering):
         target_host: str | None = None,
     ) -> None:
         self.reports.append(Progress(proxy_id, project_id, connector_id, peer_id, sent, received, target_host))
+
+    def record_host_request(
+        self,
+        proxy_id: str,
+        project_id: str,
+        host: str,
+        success: bool,
+        latency_ms: float,
+        *,
+        location: LocationTarget | None = None,
+    ) -> None:
+        self.host_requests.append(HostRequest(proxy_id, project_id, host, success, latency_ms, location))
 
     def is_interrupted(self, connector_id: str) -> bool:
         return self.interrupted

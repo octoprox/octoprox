@@ -9,14 +9,16 @@ record what they find.
 
 from __future__ import annotations
 
+import time
 from collections.abc import Sequence
 from datetime import datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import structlog
 
 from api.core import utc_now
 from api.core.config import Settings
+from api.geo.alt_svc import AltSvcMemory
 from api.geo.models import (
     JUDGEMENT_SOURCE,
     MANUAL_SOURCE,
@@ -56,6 +58,9 @@ from api.models.location import LocationTarget
 from api.models.proxy import Proxy
 from api.providers.sdk.descriptor import IpDiscoverySpec
 from api.providers.sdk.sources import IpDiscoverer
+
+if TYPE_CHECKING:
+    from api.geo.relay_echo import RelayEchoClient
 
 logger = structlog.get_logger()
 
@@ -102,6 +107,11 @@ class GeoService:
         # One discoverer per echo spec; rebuilt only when a policy change moves the spec.
         self._discoverer: IpDiscoverer | None = None
         self._discoverer_spec: IpDiscoverySpec | None = None
+        # What every echo answer the discoverers read advertised for HTTP/3, kept across spec changes: a changed URL is
+        # another origin.
+        self._alt_svc = AltSvcMemory()
+        # The HTTP/3 client for echoes through vendors' relays, made on the first.
+        self._relay_echo: RelayEchoClient | None = None
 
     # --- access --------------------------------------------------------------------
 
@@ -143,9 +153,26 @@ class GeoService:
         """The discoverer for the current echo spec, rebuilt only when a settings change moves the spec."""
         spec = self.echo_spec()
         if self._discoverer is None or self._discoverer_spec != spec:
-            self._discoverer = IpDiscoverer(spec)
+            self._discoverer = IpDiscoverer(spec, alt_svc=self._alt_svc, relay_echo=self.relay_echo)
             self._discoverer_spec = spec
         return self._discoverer
+
+    def relay_echo(self) -> RelayEchoClient:
+        """The process's client for echoes over HTTP/3 through a vendor's UDP relay, made on the first: only then are its
+        aioquic modules loaded."""
+        if self._relay_echo is None:
+            from api.geo.relay_echo import RelayEchoClient
+
+            self._relay_echo = RelayEchoClient()
+        return self._relay_echo
+
+    def h3_authority(self) -> tuple[str, int] | None:
+        """The host and UDP port the echo endpoint speaks HTTP/3 at, while an answer of its advertised it; None otherwise."""
+        return self._alt_svc.h3_authority(self.settings.echo_url, time.monotonic())
+
+    def relay_echo_outcomes(self) -> dict[str, int] | None:
+        """Echoes through vendors' relays since the process started, by outcome; None before the first."""
+        return self._relay_echo.counts() if self._relay_echo is not None else None
 
     async def resync(self) -> None:
         """Re-read the settings row and the database list from Postgres; both apply only what changed.

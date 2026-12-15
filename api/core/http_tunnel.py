@@ -45,15 +45,36 @@ _SPACE = re.compile(r"\s+")
 _WORD = re.compile(r"[a-z0-9]")
 
 
-class TunnelRefusedError(ProxyError):
-    """An HTTP upstream answered the CONNECT with a status other than 2xx, worded as python-socks words it.
+class UpstreamRefusalError(ProxyError):
+    """The upstream proxy refused what Octoprox asked of it, worded as python-socks words it.
 
-    ``vendor_message`` is what the vendor said about it besides the status line, None when nothing.
+    ``vendor_message`` is what the vendor said about it besides its answer, None when nothing.
     """
 
-    def __init__(self, status: int, reason: str, vendor_message: str | None = None) -> None:
-        super().__init__(f"{status} {reason}".rstrip(), error_code=status)
+    def __init__(self, message: str, error_code: int | None = None, vendor_message: str | None = None) -> None:
+        super().__init__(message, error_code=error_code)
         self.vendor_message = vendor_message
+
+    @property
+    def upstream_status(self) -> int | None:
+        """The vendor's HTTP status, None when it did not answer in HTTP."""
+        return None
+
+    @property
+    def socks_reply(self) -> int | None:
+        """The vendor's SOCKS5 reply code, None when it did not answer with one."""
+        return None
+
+
+class TunnelRefusedError(UpstreamRefusalError):
+    """An HTTP upstream answered the CONNECT with a status other than 2xx; ``vendor_message`` is what it said besides the status line."""
+
+    def __init__(self, status: int, reason: str, vendor_message: str | None = None) -> None:
+        super().__init__(f"{status} {reason}".rstrip(), status, vendor_message)
+
+    @property
+    def upstream_status(self) -> int | None:
+        return self.error_code
 
 
 async def open_http_tunnel(

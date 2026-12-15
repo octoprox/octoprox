@@ -12,7 +12,8 @@ for a vendor and to talk to that vendor's management API is expressed here:
 * ``proxy_types`` describe how a connector's slots become proxy endpoints
   (``session``: gateway + fresh session id per slot, ``port``: one exit IP per
   slot exposed via a gateway port or a pinned-IP username, ``list``: the
-  vendor API hands back concrete host:port entries).
+  vendor API hands back concrete host:port entries). A session type may also
+  name the vendor's SOCKS5 UDP relay (``udp``) for HTTP/3.
 * ``auth`` / ``options`` / ``validation`` are declarative HTTP calls with
   JMESPath extraction for two-step logins, dynamic select options (zones,
   sub-users, entry nodes) and credential checks.
@@ -53,6 +54,23 @@ def check_port_range(port: int) -> int:
     if not 1 <= port <= 65535:
         raise ValueError(f"port {port} is out of range (1-65535)")
     return port
+
+
+def parse_port(value: int | str) -> int | str:
+    """A port as a descriptor gives it: a number checked for range, a number spelled out as that number, or a template
+    kept as text; ``ValueError`` for anything else."""
+    if isinstance(value, int):
+        return check_port_range(value)
+    text = value.strip()
+    if "{" in text:
+        return text
+    try:
+        number = int(text)
+    except ValueError as exc:
+        raise ValueError(f"port '{value}' must be a number or a template such as '{{connector.port}}'") from exc
+    return check_port_range(number)
+
+
 FieldScope = Literal["credential", "connector"]
 
 # Namespaces a template may reference. ``credential``/``connector`` come from
@@ -528,6 +546,67 @@ class TargetingSpec(BaseModel):
     )
 
 
+# RFC 1929 carries a SOCKS5 username in a field of at most this many bytes.
+MAX_SOCKS_USERNAME_BYTES = 255
+
+
+class UdpSpec(BaseModel):
+    """Session mode only: the vendor relays UDP for HTTP/3 through a SOCKS5 port on the host of the type's proxies, the
+    vendor session username taking ``username_suffix`` for UDP only; TCP keeps the type's proxies."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    port: int | str = Field(
+        description=(
+            "The vendor's SOCKS5 port, on the host of the type's proxies: a number, or a template that renders to one "
+            "for each connector ('{connector.udp_port|or:1080}')"
+        )
+    )
+    username_suffix: str | None = Field(
+        default=None,
+        description=(
+            "Added to the vendor session username for UDP only, such as -requireUdp-true; may be a template, rendered "
+            "for each connector. Unset for none"
+        ),
+    )
+
+    @field_validator("port")
+    @classmethod
+    def _check_port(cls, value: int | str) -> int | str:
+        return parse_port(value)
+
+    @field_validator("username_suffix")
+    @classmethod
+    def _check_suffix(cls, value: str | None) -> str | None:
+        suffix = (value or "").strip() or None
+        if suffix is not None and len(suffix.encode()) > MAX_SOCKS_USERNAME_BYTES:
+            raise ValueError(f"username_suffix is longer than a SOCKS5 username can be ({MAX_SOCKS_USERNAME_BYTES} bytes)")
+        return suffix
+
+    @property
+    def port_template(self) -> str | None:
+        """The port as a template string when it is one, else None."""
+        return self.port if isinstance(self.port, str) else None
+
+
+class UdpRelay(BaseModel):
+    """A proxy type's ``udp`` rendered for one connector: the vendor's SOCKS5 port and the suffix its username takes."""
+
+    model_config = ConfigDict(frozen=True)
+
+    port: int = Field(description="The vendor's SOCKS5 port, on the host of the connector's proxies")
+    username_suffix: str | None = Field(
+        default=None, description="Added to the vendor session username for UDP only; null for none"
+    )
+
+    def vendor_username(self, session_username: str) -> str:
+        """The username the vendor's SOCKS5 port takes: ``session_username`` and the suffix; ValueError past 255 bytes."""
+        username = session_username + (self.username_suffix or "")
+        if len(username.encode()) > MAX_SOCKS_USERNAME_BYTES:
+            raise ValueError(f"The vendor username for UDP is longer than {MAX_SOCKS_USERNAME_BYTES} bytes")
+        return username
+
+
 class ProxyTypeSpec(BaseModel):
     """How one kind of proxy (residential, ISP, ...) is provisioned."""
 
@@ -584,6 +663,15 @@ class ProxyTypeSpec(BaseModel):
     session_length_unit: SessionLengthUnit = Field(
         default="minutes", description="Unit of a session_length_field value that has no suffix"
     )
+    # Left out of a dump while unset: nodes before 7.1.0 refuse a proxy type with any key they do not know.
+    udp: UdpSpec | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description=(
+            "Session mode only: where the vendor relays UDP for HTTP/3 through SOCKS5 UDP ASSOCIATE; a connector "
+            "of the type takes UDP once its udp_enabled switch is on. Unset: the type takes no UDP"
+        ),
+    )
     healthcheck_url: str | None = None
 
     @field_validator("key")
@@ -597,18 +685,7 @@ class ProxyTypeSpec(BaseModel):
     @classmethod
     def _validate_port(cls, value: int | str | None) -> int | str | None:
         """A literal port is range-checked; a string is a template or a number spelled out."""
-        if value is None:
-            return None
-        if isinstance(value, int):
-            return check_port_range(value)
-        text = value.strip()
-        if "{" in text:
-            return text
-        try:
-            number = int(text)
-        except ValueError as exc:
-            raise ValueError(f"port '{value}' must be a number or a template such as '{{connector.port}}'") from exc
-        return check_port_range(number)
+        return None if value is None else parse_port(value)
 
     def session_seconds(self, raw: object) -> int | None:
         """A ``session_length_field`` value in seconds; None when it is unset, zero or unreadable."""
@@ -644,6 +721,11 @@ class ProxyTypeSpec(BaseModel):
                 raise ValueError(f"proxy type '{self.key}': list mode does not use discovery")
         if self.mode == "session" and (self.known_ips is not None or self.discovery is not None):
             raise ValueError(f"proxy type '{self.key}': session mode does not use discovery")
+        if self.udp is not None and self.mode != "session":
+            raise ValueError(
+                f"proxy type '{self.key}': udp only applies to session mode, since each proxy of a {self.mode} mode "
+                "type is its own exit, which one UDP port cannot reach"
+            )
         return self
 
 

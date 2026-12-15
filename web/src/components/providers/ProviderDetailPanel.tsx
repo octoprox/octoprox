@@ -11,8 +11,18 @@ import { ProviderLogo } from '../ProviderLogo'
 import { TestPanel } from './TestPanel'
 import { EntityHistory } from '../audit/EntityHistory'
 import { formatDateTime } from '../../utils/format'
+import { udpPortDefault } from '../../utils/connectors'
 
 type Tab = 'details' | 'test' | 'history'
+
+/** A proxy type's HTTP/3 relay: its port, or a port template's default, which each connector may change. */
+function UdpBadge({ port }: { port: number | string }) {
+  const shown = udpPortDefault(port)
+  const title = typeof port === 'number'
+    ? `HTTP/3 (UDP) through the vendor's SOCKS5 port ${port}`
+    : `HTTP/3 (UDP) through the vendor's SOCKS5 port ${port}${shown == null ? '' : `: ${shown} unless a connector sets its own`}`
+  return <Badge color="gray" className="py-0 text-[10px]" title={title}>{shown == null ? 'HTTP/3' : `HTTP/3 :${shown}`}</Badge>
+}
 
 /**
  * Read-only view of any provider; built-ins can be exported or duplicated into a
@@ -90,7 +100,18 @@ export function ProviderDetailPanel({ provider, onClose, onDuplicate, onEdit }: 
       </InspectorSection>
       {provider.kind === 'descriptor' && (
         <InspectorSection title="Proxy types">
-          {provider.proxy_types.map((t) => <KeyValue key={t.key} label={t.label} value={<Badge color="blue" className="py-0 text-[10px]">{t.mode}</Badge>} />)}
+          {provider.proxy_types.map((t) => (
+            <KeyValue
+              key={t.key}
+              label={t.label}
+              value={
+                <span className="inline-flex flex-wrap items-center justify-end gap-1">
+                  <Badge color="blue" className="py-0 text-[10px]">{t.mode}</Badge>
+                  {t.udp && <UdpBadge port={t.udp.port} />}
+                </span>
+              }
+            />
+          ))}
         </InspectorSection>
       )}
       <InspectorSection title="Fields">

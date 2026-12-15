@@ -3,9 +3,11 @@
 
 """Tests for the ExitVerifier: what preflight does with the selection, per assurance level and strategy."""
 
+import asyncio
 from collections.abc import Iterator
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import httpx
@@ -409,6 +411,81 @@ class TestMovingSessions:
         # Forwarded on the generation the verdict answers for, never the one the session left.
         assert not decision.rejected and decision.proxy is not None and decision.proxy.metadata["session_generation"] == 2
         assert _rendered_generations(router) == [1, 2] and checker.checks == 0
+
+
+class TestAssociationCheck:
+    """A UDP association's TCP-echo check: one attempt, no retry and no session move, each echo inside the setup budget."""
+
+    GB = LocationTarget(country="GB")
+
+    async def test_one_attempt_neither_retries_nor_moves_the_session(
+        self, checker: PreflightChecker, refusals: Refusals
+    ) -> None:
+        router = _session_router({1: "gb"}, picks=[_proxy("gb")])
+        decision = await ExitVerifier(checker, router).verify(
+            _project(move=True), _session_gateway(0, "us"), session_id="s", location=self.GB, target_host=None,
+            attempts=1,
+        )
+        assert decision.rejected and checker.checks == 1 and len(refusals.events) == 1
+        router.render_session.assert_not_called()
+        router.select_proxy_for_project.assert_not_called()
+
+    async def test_one_attempt_fails_a_movable_request_at_once(self, checker: PreflightChecker) -> None:
+        use_echo_by_proxy(checker._geo_service, {"bad": TunnelRefusedError(502, "Bad Gateway"), "gb": (GB_IP, "GB")})
+        router = _router(picks=[_proxy("gb")])
+        decision = await ExitVerifier(checker, router).verify(
+            _project(), _proxy("bad"), session_id=None, location=self.GB, target_host=None, attempts=1
+        )
+        assert isinstance(decision.upstream_error, TunnelRefusedError) and checker.checks == 1
+        router.select_proxy_for_project.assert_not_called()
+
+    async def test_a_session_moved_by_another_request_is_still_followed(self, checker: PreflightChecker) -> None:
+        """One attempt still goes on from the generation another request moved the session to, every echo bounded."""
+        stale = PreflightVerdict(
+            ok=True, expected=self.GB, observed=self.GB, ip=GB_IP, reason="match", required_by="request",
+            generation=1, fresh_until=datetime(2026, 1, 1),
+        )
+        reads = iter([stale._replace(cached=True), None])
+        checker._cached = AsyncMock(side_effect=lambda key: next(reads))  # type: ignore[method-assign]
+        timeouts: list[float | None] = []
+        check = checker.check
+
+        async def spy(*args: Any, **kwargs: Any) -> PreflightVerdict:
+            timeouts.append(kwargs.get("timeout"))
+            return await check(*args, **kwargs)
+
+        checker.check = spy  # type: ignore[method-assign]
+        router = _session_router({1: "gb"})
+        decision = await ExitVerifier(checker, router).verify(
+            _project(), _session_gateway(0, "us"), session_id="s", location=self.GB, target_host=None,
+            attempts=1, echo_timeout=2.5,
+        )
+        assert not decision.rejected and decision.proxy is not None and decision.proxy.metadata["session_generation"] == 1
+        assert timeouts == [2.5, 2.5] and checker.checks == 1
+
+    async def test_an_echo_past_the_budget_fails_where_the_rules_could_refuse(self, checker: PreflightChecker) -> None:
+        async def answer(request: httpx.Request) -> httpx.Response:
+            await asyncio.sleep(5.0)
+            return httpx.Response(200, json={"ip": GB_IP, "country": "GB"})
+
+        geo_service = checker._geo_service
+        geo_service.discoverer = lambda: IpDiscoverer(  # type: ignore[method-assign]
+            geo_service.echo_spec(),
+            client_factory=lambda url, timeout: httpx.AsyncClient(transport=httpx.MockTransport(answer), timeout=timeout),
+        )
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        verifying = await ExitVerifier(checker, _router()).verify(
+            _project(), _proxy("slow"), session_id=None, location=self.GB, target_host=None,
+            attempts=1, echo_timeout=0.05,
+        )
+        trusting = await ExitVerifier(checker, _router()).verify(
+            _project(TRUSTING), _proxy("slow"), session_id=None, location=self.GB, target_host=None,
+            attempts=1, echo_timeout=0.05,
+        )
+        assert loop.time() - started < 1.0
+        assert isinstance(verifying.upstream_error, TimeoutError)
+        assert trusting.upstream_error is None and not trusting.rejected
 
 
 class TestExitIp:

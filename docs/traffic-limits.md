@@ -32,6 +32,8 @@ When every connector that could serve a request is blocked, the client gets the 
 
 Cloud connectors take no scaling step while blocked: the requests they refuse would read as demand. Rotation and draining go on. Sticky sessions bound to a blocked connector fall back to another connector, as they do for quarantine.
 
+**HTTP/3 associations.** An [HTTP/3 association]({{ site.baseurl }}/connecting#http3-over-socks5-udp) is metered like a tunnel: the QUIC bytes past each datagram's SOCKS5 header, both ways, counted against its connector and reported every 64 KiB or 5 seconds, whichever comes first. A blocked connector takes no new associations, and when every connector that could take one is blocked, the SOCKS5 client gets reply `0x02` where an HTTP client gets the `limit_status`; running ones go on under `block`. Under `interrupt` a running association ends at its next report once the block reaches its gateway, and its client's TCP connection closes; it is logged on the Failures page as `traffic_limit_exceeded`.
+
 ## Configuration
 
 Traffic settings live in the **Traffic** tab of the connector editor (UI) or the `traffic_config` field (API). Only explicit choices are stored; a key at its default is dropped, so an unconfigured connector shows `{}` and is still metered.

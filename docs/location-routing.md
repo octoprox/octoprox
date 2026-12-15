@@ -185,6 +185,26 @@ Points that are easy to miss:
 * **Two decisions, one row.** A pooled slot in a project with preflight on is judged by every sighting of its exit, whether the health check saw it or preflight did: preflight hands its echo to attribution exactly as a health check does, and judges the slot on it at once: under `refuse` the gateway takes a contradicted slot out of its rotation on the spot, rather than a health check interval later, and a worker writes the row's location and verdict and replaces the slot within seconds, after which it leaves every other gateway's pool too. Preflight additionally judges the request itself against the place the client asked for. Under `evidence` the row keeps the slot and routes it on where it is; under `vendor` on the claim.
 * **The declared list is checked twice as well.** On the row, a resolved country outside the connector's countries makes the row ineligible under every setting; at preflight, `evidence` refuses an exit outside the list when only the vendor's promise was at stake, where `refuse` refuses it as a plain mismatch and `vendor` forwards it.
 
+### UDP associations (HTTP/3)
+
+An [HTTP/3 association]({{ site.baseurl }}/connecting#http3-over-socks5-udp) is checked once, while it is set up, before its success reply: whenever a TCP request with the same username would be (preflight on, a dynamic gateway or a pooled slot asked for a place), under the same two decisions. Its connector is one that takes UDP, so the check sees the vendor session the association's datagrams will use. It is never moved: one attempt, whatever the strategy, `preflight_max_attempts` and **Move refused sessions**, since moving it would move the session's TCP exit too. A session another request already moved is followed to its new vendor session. A refused client associates again later, or stays on HTTP/2 over TCP.
+
+The check takes one of two paths:
+
+- **Over HTTP/3, through the vendor's UDP relay**, while the echo endpoint advertises [HTTP/3]({{ site.baseurl }}/ip-attribution#http3-echo). The vendor association is opened first and the echo goes out through it, where the datagrams will go. Every failure refuses, under every pair of decisions, since nothing else checked where the UDP leaves:
+
+  | What happened | Answer | Failures page |
+  |---------------|--------|---------------|
+  | Exit placed where the decisions accept | Success reply | - |
+  | A mismatch, or an open level the decisions refuse | `0x02` | `preflight_mismatch`, with the messages above |
+  | No answer within 4 seconds, or what is left of the 8-second setup | `0x06` | `upstream_timeout` (504), latency step `preflight` |
+  | The handshake failed, the echo answered an error, or it gave no IP | `0x01` | `upstream_error` (502): `The HTTP/3 echo through the vendor's UDP relay gave no exit IP` |
+  | The check itself failed on the gateway | `0x01` | `upstream_error` (502), with the error, and a `Preflight check errored` warning in the gateway's log |
+
+- **Over TCP, through the vendor's HTTP port**, before the vendor association opens, while it does not. This is the TCP check with the same rules for an echo that fails, on the upstream or past it, with up to 5 seconds for the echo (what is left of the 8-second setup after 3 seconds kept for the vendor association). Its verdict is the one a TCP request of the same session would have cached, and the other way round.
+
+An HTTP/3 verdict is cached like a TCP one, for the same TTL, but apart from the TCP verdicts, and answers only for the vendor session it was echoed at. An HTTP/3 echo that gave no IP is cached for 30 seconds, so the session's next associations in that time are refused at once; a timeout is not cached.
+
 ## Scenarios
 
 **1. Residential pool, Germany and France listed, preflight off, `evidence` + `vendor` (the defaults).**

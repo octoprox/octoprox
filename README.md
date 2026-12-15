@@ -58,6 +58,7 @@ Requests, success rate, latency and bytes per proxy, project, connector, tunnel 
 - **Static Proxy Support**: Manage manually configured proxy servers
 - **Routing Strategies**: Round-robin, least-used, random, sticky session, and health-based routing
 - **Per-request Targeting**: Pick a sticky session (`-sessid-`) or an exit country (`-cc-`) from the proxy username, so one project can serve many locations
+- **HTTP/3 Support**: Clients that reach a gateway directly over UDP with their own address keep HTTP/3 through Octoprox with the vendors that carry it, leaving from the same exit as the rest of their session; off by default, switched on per deployment (see [docs/connecting.md](docs/connecting.md#http3-over-socks5-udp))
 - **IP Attribution**: Resolve exit locations from your own MaxMind, DB-IP, IPinfo or IP2Location databases, verify vendor claims, track each provider's accuracy, and optionally reject sessions that exit in the wrong country (see [docs/ip-attribution.md](docs/ip-attribution.md))
 - **Exit Reputation**: Clients report which requests a site blocked: an exit IP it blocked is kept away from that site alone for a while, and each connector's weight for the site follows its record there (a dynamic connector's block rate, the IPs a static pool still has), so a site's traffic shifts to the vendors that work for it (see [docs/exit-reputation.md](docs/exit-reputation.md))
 - **Traffic Limits & Billing**: Cap the bytes a connector carries per billing period, alert, block or cut transfers at the cap, and see spend from the price you pay per GB (see [docs/traffic-limits.md](docs/traffic-limits.md))
@@ -168,9 +169,10 @@ Endpoints exposed on the host (same for both cluster variants):
 | Port | What                                                    |
 |------|---------------------------------------------------------|
 | 8000 | API + Web UI (nginx → api-1, api-2, HTTP)               |
-| 8080 | Proxy traffic (nginx → gateway-1, gateway-2, TCP)       |
+| 8080 | Proxy traffic (nginx → gateway-1, gateway-2, TCP, with a PROXY protocol header naming the client) |
 | 51820/udp | WireGuard (nginx → gateway-1, gateway-2, each device pinned to one gateway) |
 | 1194 | OpenVPN, UDP and TCP (nginx → gateway-1, gateway-2, each device pinned to one gateway) |
+| 40000-40049/udp, 40050-40099/udp | Optional, off by default: HTTP/3 through the proxy, straight to gateway-1 and gateway-2, one range each, not through nginx (see [docs/deployment.md](docs/deployment.md#http3-through-the-proxy)) |
 
 Every Octoprox service runs the same image with its own `OCTOPROX_ROLE` and
 `OCTOPROX_INSTANCE_ID`, and every one but the gateways connects to Postgres;

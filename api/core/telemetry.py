@@ -22,10 +22,13 @@ from prometheus_client.core import (
     GaugeMetricFamily,
     HistogramMetricFamily,
     Metric,
+    SummaryMetricFamily,
 )
 from prometheus_client.registry import Collector, CollectorRegistry
 
 from api.core.stats import FailureKind
+from api.core.udp_relay import AssociateRefusal, Direction, LookupResult, NameSource
+from api.core.udp_relay import DropReason as UdpDropReason
 from api.db.streams import FullRead
 from api.gateway.latency import LATENCY_BUCKETS
 from api.models.exit_reports import DropReason, ExitVerdict
@@ -205,8 +208,27 @@ class ApiFamilies(RoleFamilies[ApiSnapshot]):
                 yield _sample(_gauge(name, documentation), role, value)
 
 
+class H3EchoFamilies(SectionFamilies):
+    """The HTTP/3 echo the process serves: its connections and requests by outcome; nothing while it does not run."""
+
+    def families(self, snapshot: InstanceSnapshot) -> Iterator[Metric]:
+        if snapshot.h3_echo is None:
+            return
+        role = snapshot.runtime.role.value
+        outcomes = _counter(
+            "api_h3_echo_total",
+            "HTTP/3 echo connections and requests since the process started, by outcome: served, handshake_failed "
+            "(a connection that ended without a handshake), trusted_peer (refused: the peer is a trusted proxy, whose "
+            "client QUIC cannot name), busy (a new connection's packet turned away while the echo held its most)",
+            "outcome",
+        )
+        for outcome, count in sorted(snapshot.h3_echo.items()):
+            outcomes.add_metric([role, outcome], count)
+        yield outcomes
+
+
 class GatewayFamilies(RoleFamilies[GatewaySnapshot]):
-    """A gateway's traffic, routing feed, preflight, exclusions, buffers, IP databases and tunnels."""
+    """A gateway's traffic, routing feed, preflight, exclusions, buffers, IP databases, UDP relay and tunnels."""
 
     def _section(self, snapshot: InstanceSnapshot) -> GatewaySnapshot | None:
         return snapshot.gateway
@@ -310,7 +332,120 @@ class GatewayFamilies(RoleFamilies[GatewaySnapshot]):
         databases.add_metric([role, "loaded"], len(gateway.geo_databases_loaded))
         databases.add_metric([role, "missing"], len(gateway.geo_databases_missing))
         yield databases
+        yield from self._udp_families(role, gateway)
         yield from self._tunnel_families(role, gateway.tunnels)
+
+    def _udp_families(self, role: str, gateway: GatewaySnapshot) -> Iterator[Metric]:
+        """The gateway's UDP relay for SOCKS5 UDP ASSOCIATE: associations, their setup, refusals, datagrams, QUIC
+        connections, site name lookups and drops, and their location checks over HTTP/3 once one ran; and the
+        CONNECT-UDP requests refused."""
+        yield _sample(
+            _gauge("gateway_udp_associations", "UDP associations open on this gateway now"),
+            role,
+            gateway.udp_associations,
+        )
+        setup = SummaryMetricFamily(
+            f"{METRIC_PREFIX}_gateway_udp_associate_seconds",
+            "Time from a UDP ASSOCIATE request to its success reply, over the associations this gateway set up",
+            labels=["role"],
+        )
+        setup.add_metric([role], count_value=gateway.udp_associate_setups, sum_value=gateway.udp_associate_seconds)
+        yield setup
+        refused = _counter(
+            "gateway_udp_associate_refused_total",
+            "UDP ASSOCIATE requests refused without a failure-log entry, by reason: no_port and no_socket (no relay "
+            "port or socket free on this gateway), at_capacity (the relay has fewer than the two sockets an "
+            "association needs left under udp_relay_max_sockets), no_udp_connector, held_without_udp (the session is "
+            "held to a connector that takes no UDP), intercepting (the project intercepts TLS), relay_off (this "
+            "gateway's relay is off, so the request is answered as not supported)",
+            "reason",
+        )
+        for reason, count in _counted_from_zero(AssociateRefusal, gateway.udp_associate_refused).items():
+            refused.add_metric([role, reason], count)
+        yield refused
+        for name, counts, documentation in (
+            (
+                "gateway_udp_bytes_total",
+                gateway.udp_bytes,
+                "Payload bytes this gateway relayed for UDP associations, past each datagram's SOCKS5 header: sent to "
+                "the vendor's relay, and received from it",
+            ),
+            (
+                "gateway_udp_datagrams_total",
+                gateway.udp_datagrams,
+                "Datagrams this gateway relayed for UDP associations: sent to the vendor's relay, and received from it",
+            ),
+        ):
+            family = _counter(name, documentation, "direction")
+            for direction, count in _counted_from_zero(Direction, counts).items():
+                family.add_metric([role, direction], count)
+            yield family
+        connections = _counter(
+            "gateway_udp_connections_total",
+            "QUIC connections this gateway's UDP relay carried, one per client source port, by where their site name "
+            "came from: header (the SOCKS5 UDP header named the site), handshake (read from the ClientHello), unknown "
+            "(neither)",
+            "name",
+        )
+        for source, count in _counted_from_zero(NameSource, gateway.udp_connections).items():
+            connections.add_metric([role, source], count)
+        yield connections
+        lookups = _counter(
+            "gateway_udp_lookups_total",
+            "Site names this gateway's UDP relay looked up near the exit, once per association and name while it stays "
+            "among the 256 used most recently, at a public resolver through the vendor's relay, by result: pinned (the "
+            "name's datagrams leave for one address it "
+            "gave), fallback (no usable answer in time, no socket free, or too many lookups under way, so they go by "
+            "name)",
+            "result",
+        )
+        for result, count in _counted_from_zero(LookupResult, gateway.udp_lookups).items():
+            lookups.add_metric([role, result], count)
+        yield lookups
+        dropped = _counter(
+            "gateway_udp_dropped_total",
+            "Datagrams this gateway's UDP relay dropped, by reason: source (not from the client or the vendor's relay), "
+            "header (a SOCKS5 header it cannot relay), port (a destination other than 443), write_pressure (the "
+            "socket it would leave on was full), socket (no upstream socket could be made or sent on), at_capacity (a "
+            "new QUIC connection while the relay held as many sockets as udp_relay_max_sockets allows), domain (a QUIC "
+            "connection to a site the connector's domain blacklist lists), lookup (it came while the most datagrams "
+            "already waited for its site name's lookup)",
+            "reason",
+        )
+        for reason, count in _counted_from_zero(UdpDropReason, gateway.udp_dropped).items():
+            dropped.add_metric([role, reason], count)
+        yield dropped
+        yield _sample(
+            _counter(
+                "gateway_connect_udp_refused_total",
+                "CONNECT-UDP (RFC 9298) requests the proxy port answered 501 Not Implemented, without contacting a "
+                "vendor",
+            ),
+            role,
+            gateway.connect_udp_refused,
+        )
+        if gateway.udp_rcvbuf_errors is not None:
+            yield _sample(
+                _counter(
+                    "gateway_udp_rcvbuf_errors_total",
+                    "UDP datagrams the kernel dropped for a full socket receive buffer in this gateway's network "
+                    "namespace (the pod's on Kubernetes), whichever socket they were for",
+                ),
+                role,
+                gateway.udp_rcvbuf_errors,
+            )
+        if gateway.h3_echo is not None:
+            echoes = _counter(
+                "gateway_h3_echo_total",
+                "Location checks of UDP associations over HTTP/3 through the vendor's relay, by outcome: ok (a 200 "
+                "answer), error_status (any other status), handshake_failed (the connection ended before its handshake: "
+                "the echo's certificate, or no HTTP/3 there), failed (the connection or stream ended before the answer, "
+                "or no local UDP socket), timeout (no whole answer in time)",
+                "outcome",
+            )
+            for outcome, count in sorted(gateway.h3_echo.items()):
+                echoes.add_metric([role, outcome], count)
+            yield echoes
 
     def _tunnel_families(self, role: str, tunnels: Sequence[TunnelEndpointState]) -> Iterator[Metric]:
         """The gateway's tunnel endpoints, one series per protocol it terminates; nothing without one."""
@@ -590,6 +725,7 @@ class SnapshotCollector(Collector):
             LoopFamilies(),
             StreamFamilies(),
             ApiFamilies(),
+            H3EchoFamilies(),
             GatewayFamilies(),
             LatencyFamilies(latencies),
             ControllerFamilies(),

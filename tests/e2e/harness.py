@@ -23,15 +23,18 @@ from uuid import uuid4
 import httpx
 import pytest
 
+from api.core import socks5
+from api.core.failure_log import FAILURE_LOG_INTERVAL_SECONDS
 from api.core.leadership import STANDBY_POLL_MS
 from api.core.roles import JobKind, Role
+from api.core.socks5 import Command, Method, Rep, Socks5Reply, Socks5Request, UdpHeader
 from api.core.system_stats import ClusterReader
 from api.db.redis import CHANGES_STREAM_KEY, PROJECT_WINDOWS, StreamId
 from api.db.repository import MetricsRepository, ProxyRepository
 from api.db.streams import KIND_FIELD, REF_FIELD, FullRead
 from api.feed.state import RuntimeStateReader
-from api.models.proxy import ProxyStatus
-from tests.e2e.fakes import ECHO_PATH, LOOPBACK, FakeTarget, FakeUpstream
+from api.models.proxy import ProxyProtocol, ProxyStatus
+from tests.e2e.fakes import ECHO_PATH, LOOPBACK, Account, FakeTarget, FakeUpstream
 
 if TYPE_CHECKING:
     from fastapi import FastAPI
@@ -40,7 +43,7 @@ if TYPE_CHECKING:
     from api.core.stats import MetricDelta
     from api.db.redis import RedisClient
     from api.db.streams import ChangeKind
-    from api.models.proxy import HealthSoft
+    from api.models.proxy import HealthSoft, Proxy
     from api.models.system import StreamState, WorkStream
     from api.roles.api import ApiRuntime
     from api.roles.controller import ControllerRuntime
@@ -102,6 +105,12 @@ FAILOVER_WITHIN_SECONDS = STANDBY_POLL_MS / 1000 + SLACK_SECONDS
 REGROUPED_WITHIN_SECONDS = 3.0
 # How long one client request through a gateway may take, connect to last byte.
 CLIENT_TIMEOUT_SECONDS = 10.0
+# How long a failure may take to reach the Failures page: the gateway's failure log writes its window to Redis on its
+# fixed cadence, and the api reads Redis as asked.
+FAILURE_LOGGED_WITHIN_SECONDS = FAILURE_LOG_INTERVAL_SECONDS + 5.0
+# How long every process may take to know a descriptor saved on the api: each refresher reads the descriptors again as
+# the change entry arrives; a gateway, once the feed carries it.
+DESCRIPTOR_KNOWN_WITHIN_SECONDS = 15.0
 # A follower's full reads when it read in full only as it started: whatever reached it since came by an entry.
 STARTED_ONLY = {FullRead.START.value: 1}
 # How often a wait checks its condition.
@@ -450,8 +459,12 @@ class Pool:
     username: str
     password: str
     connector_id: str
-    # The proxy :func:`create_pool` added first.
+    # The proxy :func:`create_pool` added first; the gateway row of :func:`create_session_pool`'s connector.
     proxy_id: str = field(init=False)
+
+    def with_params(self, **params: str) -> str:
+        """The client username carrying routing parameters, in the order given: ``sessid="7"`` adds ``-sessid-7``."""
+        return self.username + "".join(f"-{name}-{value}" for name, value in params.items())
 
     async def add_proxy(self, api: Process, upstream: FakeUpstream) -> str:
         """Add a proxy at ``upstream`` to the connector through the api, with the credentials the vendor demands; its id."""
@@ -509,7 +522,136 @@ async def create_pool(api: Process, upstream: FakeUpstream, **connector: Any) ->
     return pool
 
 
+# The custom vendor :func:`create_session_pool` saves: a session type whose connector renders a vendor session username
+# per request on one gateway row (dynamic sessions), as Plainproxies' does. Its proxies are the fake vendor's.
+SESSION_VENDOR_ID = "e2e_sessions"
+
+
+def session_vendor_descriptor(
+    port: int, protocol: ProxyProtocol, udp: Mapping[str, Any] | None = None
+) -> dict[str, Any]:
+    """The session vendor's descriptor: its proxies at ``LOOPBACK:port``, speaking ``protocol``, as
+    ``<account>-session-<vendor session id>``, with the UDP relay ``udp`` when given; no vendor API, so nothing leaves
+    the test machine."""
+    return {
+        "id": SESSION_VENDOR_ID,
+        "name": "E2E Sessions",
+        "credential_fields": [
+            {"key": "username", "label": "Username", "required": True},
+            {"key": "password", "label": "Password", "type": "password", "secret": True, "required": True},
+        ],
+        "connector_fields": [
+            {
+                "key": "session_mode",
+                "label": "Sessions",
+                "type": "select",
+                "default": "pool",
+                "options": [{"value": "pool", "label": "Fixed pool"}, {"value": "dynamic", "label": "Dynamic"}],
+            }
+        ],
+        "proxy_types": [
+            {
+                "key": "residential",
+                "label": "Residential",
+                "mode": "session",
+                "host": LOOPBACK,
+                "port": port,
+                "protocol": protocol.value,
+                "username": {"parts": [{"text": "{credential.username}"}, {"text": "session-{session_id}"}]},
+                "password": "{credential.password}",
+                **({"udp": dict(udp)} if udp else {}),
+            }
+        ],
+    }
+
+
+async def create_session_pool(
+    roles: Roles,
+    account: Account,
+    *,
+    port: int,
+    protocol: ProxyProtocol = ProxyProtocol.HTTP,
+    udp: Mapping[str, Any] | None = None,
+    project: Mapping[str, Any] | None = None,
+    **connector: Any,
+) -> Pool:
+    """Through the api: the session vendor's descriptor, then a project routing sticky, a credential of ``account`` and
+    a dynamic-sessions connector; returns once the gateway routes the connector's gateway row.
+
+    ``project`` and ``connector`` add fields to their bodies. ``udp`` (the vendor's SOCKS5 ``port`` and an optional
+    ``username_suffix``) goes into the session vendor's descriptor YAML and the connector's HTTP/3 switch is turned on
+    through the api; the gateway then also takes UDP through the connector before this returns.
+    """
+    api = roles.api
+    await created(api, "/api/v1/providers", {"spec": session_vendor_descriptor(port, protocol, udp)})
+    await until(
+        lambda: all(
+            process.node.registry is not None and process.node.registry.get(SESSION_VENDOR_ID) is not None
+            for process in roles.processes
+        ),
+        within=DESCRIPTOR_KNOWN_WITHIN_SECONDS,
+        what="every process knowing the session vendor",
+    )
+    suffix = uuid4().hex[:8]
+    username, password = f"e2e_{suffix}", f"client-{suffix}"
+    created_project = await created(
+        api,
+        "/api/v1/projects",
+        {
+            "name": f"E2E {suffix}",
+            "username": username,
+            "password": password,
+            "routing_strategy": "sticky",
+            **(project or {}),
+        },
+    )
+    base = f"/api/v1/projects/{created_project['id']}"
+    credential = await created(
+        api,
+        f"{base}/credentials",
+        {
+            "name": "Sessions",
+            "type": SESSION_VENDOR_ID,
+            "config": {"username": account.username, "password": account.password},
+        },
+    )
+    created_connector = await created(
+        api,
+        f"{base}/connectors",
+        {
+            "name": "Sessions",
+            "credential_id": credential["id"],
+            "config": {"session_mode": "dynamic"},
+            **({"udp_enabled": True} if udp else {}),
+            **connector,
+        },
+    )
+    pool = Pool(created_project["id"], username, password, created_connector["id"])
+
+    def routed() -> bool:
+        view = roles.gateway.gateway.router.snapshot.connector_view(pool.connector_id)
+        return gateway_row(roles.gateway, pool.connector_id) is not None and (
+            not udp or (view is not None and view.takes_udp)
+        )
+
+    await until(routed, within=ROUTED_WITHIN_SECONDS, what="the gateway routing the session connector")
+    row = gateway_row(roles.gateway, pool.connector_id)
+    assert row is not None
+    pool.proxy_id = row.id
+    return pool
+
+
 # --- What a client does --------------------------------------------------------------
+
+
+def gateway_row(gateway: Process, connector_id: str) -> Proxy | None:
+    """The connector's healthy dynamic-sessions gateway row in the feed the gateway applied; None while it has none."""
+    view = gateway.gateway.router.snapshot.connector_view(connector_id)
+    if view is None:
+        return None
+    return next(
+        (proxy for proxy in view.proxies if proxy.is_dynamic_gateway and proxy.status == ProxyStatus.HEALTHY), None
+    )
 
 
 def proxy_status(gateway: Process, proxy_id: str) -> ProxyStatus | None:
@@ -528,14 +670,14 @@ async def until_routed(gateway: Process, proxy_id: str) -> None:
 
 
 async def fetch(
-    gateway: Process, pool: Pool, url: str, *, password: str | None = None
+    gateway: Process, pool: Pool, url: str, *, password: str | None = None, via: tuple[str, int] | None = None
 ) -> httpx.Response:
     """GET ``url`` through the gateway's proxy port as the pool's project: plain HTTP, an absolute-form request.
 
-    ``password`` replaces the project's own.
+    ``password`` replaces the project's own; ``via`` is dialled instead of the proxy port, such as a front end before it.
     """
-    port = gateway.gateway.proxy_server.port
-    proxy = f"http://{pool.username}:{password or pool.password}@{LOOPBACK}:{port}"
+    host, port = via or (LOOPBACK, gateway.gateway.proxy_server.port)
+    proxy = f"http://{pool.username}:{password or pool.password}@{host}:{port}"
     async with httpx.AsyncClient(
         proxy=proxy, trust_env=False, timeout=CLIENT_TIMEOUT_SECONDS
     ) as client:
@@ -543,14 +685,15 @@ async def fetch(
 
 
 async def fetch_in_tunnel(
-    gateway: Process, pool: Pool, target: FakeTarget, path: str
+    gateway: Process, pool: Pool, target: FakeTarget, path: str, *, username: str | None = None
 ) -> tuple[bytes, bytes]:
     """CONNECT through the gateway to the site and GET ``path`` inside the tunnel, half-closing once it is sent.
 
-    Returns the gateway's status line for the CONNECT and the body of the last response read: the site's, when the
-    tunnel was opened.
+    ``username`` replaces the project's own, to carry routing parameters (:meth:`Pool.with_params`). Returns the
+    gateway's status line for the CONNECT and the body of the last response read: the site's, when the tunnel was
+    opened.
     """
-    token = base64.b64encode(f"{pool.username}:{pool.password}".encode()).decode()
+    token = base64.b64encode(f"{username or pool.username}:{pool.password}".encode()).decode()
     reader, writer = await asyncio.open_connection(LOOPBACK, gateway.gateway.proxy_server.port)
     try:
         writer.write(
@@ -568,6 +711,172 @@ async def fetch_in_tunnel(
             await writer.wait_closed()
     status_line, _, rest = received.partition(b"\r\n")
     return status_line, rest.rpartition(b"\r\n\r\n")[2]
+
+
+async def _close_connection(writer: asyncio.StreamWriter) -> None:
+    writer.close()
+    with contextlib.suppress(ConnectionError, OSError):
+        await writer.wait_closed()
+
+
+@dataclass
+class SocksConnection:
+    """A SOCKS5 client's connection to the gateway's proxy port: greeted, authenticated, and its one request answered."""
+
+    reader: asyncio.StreamReader
+    writer: asyncio.StreamWriter
+    reply: Socks5Reply
+
+    async def close(self) -> None:
+        """Close the connection; a UDP association through it ends with it."""
+        await _close_connection(self.writer)
+
+
+async def socks_request(
+    gateway: Process,
+    pool: Pool,
+    command: Command,
+    host: str = socks5.UNBOUND_HOST,
+    port: int = 0,
+    *,
+    username: str | None = None,
+    via: tuple[str, int] | None = None,
+) -> SocksConnection:
+    """Greet the gateway's proxy port as a SOCKS5 client offering username/password auth, authenticate as the pool's
+    project, and send one request; fails the test when the gateway refuses the method or the credentials.
+
+    ``username`` replaces the project's own, to carry routing parameters (:meth:`Pool.with_params`); ``via`` is dialled
+    instead of the proxy port, such as a front end before it.
+    """
+    reader, writer = await asyncio.open_connection(*(via or (LOOPBACK, gateway.gateway.proxy_server.port)))
+    try:
+        async with asyncio.timeout(CLIENT_TIMEOUT_SECONDS):
+            writer.write(socks5.greeting())
+            await writer.drain()
+            assert await socks5.read_method(reader) == Method.USERNAME_PASSWORD, "username/password auth refused"
+            writer.write(socks5.credentials(username or pool.username, pool.password))
+            await writer.drain()
+            assert await socks5.read_auth_status(reader) == socks5.AUTH_SUCCESS, "credentials refused"
+            writer.write(Socks5Request(command, host, port).to_bytes())
+            await writer.drain()
+            reply = await socks5.read_reply(reader)
+    except BaseException:
+        await _close_connection(writer)
+        raise
+    return SocksConnection(reader, writer, reply)
+
+
+async def socks_fetch_in_tunnel(
+    gateway: Process,
+    pool: Pool,
+    target: FakeTarget,
+    path: str,
+    *,
+    username: str | None = None,
+    via: tuple[str, int] | None = None,
+) -> tuple[int, bytes]:
+    """SOCKS5 CONNECT through the gateway to the site and GET ``path`` inside the tunnel, half-closing once it is sent.
+
+    Returns the gateway's reply code and the body of the response read: the site's, when the tunnel was opened.
+    """
+    connection = await socks_request(
+        gateway, pool, Command.CONNECT, LOOPBACK, target.port, username=username, via=via
+    )
+    try:
+        if connection.reply.rep != Rep.SUCCEEDED:
+            return connection.reply.rep, b""
+        connection.writer.write(
+            f"GET {path} HTTP/1.1\r\nHost: {target.authority}\r\nConnection: close\r\n\r\n".encode()
+        )
+        await connection.writer.drain()
+        connection.writer.write_eof()
+        async with asyncio.timeout(CLIENT_TIMEOUT_SECONDS):
+            received = await connection.reader.read()
+    finally:
+        await connection.close()
+    return connection.reply.rep, received.rpartition(b"\r\n\r\n")[2]
+
+
+async def refused_association(gateway: Process, pool: Pool, *, username: str | None = None) -> int:
+    """The reply code the gateway refused a UDP ASSOCIATE with; fails the test when it granted it."""
+    connection = await socks_request(gateway, pool, Command.UDP_ASSOCIATE, username=username)
+    await connection.close()
+    assert connection.reply.rep != Rep.SUCCEEDED, "the UDP ASSOCIATE was granted"
+    return connection.reply.rep
+
+
+class UdpClient(asyncio.DatagramProtocol):
+    """The client side of a UDP ASSOCIATE through the gateway: its control connection, and a loopback UDP socket that
+    sends datagrams with SOCKS5 UDP headers to the address the reply named and keeps those that come back."""
+
+    def __init__(self, control: SocksConnection) -> None:
+        self.control = control
+        self._transport: asyncio.DatagramTransport | None = None
+        self._received: asyncio.Queue[bytes] = asyncio.Queue()
+
+    @classmethod
+    async def associate(
+        cls, gateway: Process, pool: Pool, *, username: str | None = None, via: tuple[str, int] | None = None
+    ) -> UdpClient:
+        """An association through the gateway as the pool's project (``username`` replacing its own); fails the test
+        unless the gateway granted it. Its control connection may dial ``via``, a front end before the proxy port; its
+        datagrams still go straight to the address the reply names."""
+        control = await socks_request(gateway, pool, Command.UDP_ASSOCIATE, username=username, via=via)
+        if control.reply.rep != Rep.SUCCEEDED:
+            await control.close()
+            pytest.fail(f"UDP ASSOCIATE refused with reply {control.reply.rep:#04x}")
+        client = cls(control)
+        await asyncio.get_running_loop().create_datagram_endpoint(lambda: client, local_addr=(LOOPBACK, 0))
+        return client
+
+    @property
+    def relay(self) -> tuple[str, int]:
+        """Where the reply told the client to send its datagrams."""
+        return self.control.reply.host, self.control.reply.port
+
+    def send(self, destination: tuple[str, int], payload: bytes) -> None:
+        """Send ``payload`` for ``destination`` to the gateway's relay, under a SOCKS5 UDP header naming it."""
+        assert self._transport is not None
+        self._transport.sendto(socks5.udp_header(*destination) + payload, self.relay)
+
+    async def receive(self) -> tuple[UdpHeader, bytes]:
+        """The next datagram back through the gateway, its header and payload; fails the test after
+        ``CLIENT_TIMEOUT_SECONDS``."""
+        try:
+            async with asyncio.timeout(CLIENT_TIMEOUT_SECONDS):
+                data = await self._received.get()
+        except TimeoutError:
+            pytest.fail(f"no datagram back within {CLIENT_TIMEOUT_SECONDS:g} s")
+        header = socks5.parse_udp_header(data)
+        assert header is not None, f"a datagram back without a SOCKS5 UDP header: {data!r}"
+        return header, data[header.length :]
+
+    async def until_ended(self, *, within: float) -> float:
+        """Seconds until the gateway closed the control connection, ending the association; fails the test after
+        ``within``."""
+        started = time.monotonic()
+        try:
+            async with asyncio.timeout(within):
+                while await self.control.reader.read(4096):
+                    pass
+        except TimeoutError:
+            pytest.fail(f"the association ended by the gateway: not within {within:g} s")
+        except (ConnectionError, OSError):
+            pass
+        return time.monotonic() - started
+
+    async def close(self) -> None:
+        """Close the UDP socket and the control connection, which ends the association."""
+        if self._transport is not None:
+            self._transport.close()
+        await self.control.close()
+
+    def connection_made(self, transport: asyncio.BaseTransport) -> None:
+        self._transport = transport  # type: ignore[assignment]
+
+    def datagram_received(self, data: bytes, addr: tuple[str, int]) -> None:
+        self._received.put_nowait(data)
+
 
 
 # --- What Postgres holds (read with the test's own connections) ------------------------
@@ -589,6 +898,34 @@ async def project_totals(
     async with sessions() as session:
         totals = await MetricsRepository(session).get_totals(PROJECT_WINDOWS, [project_id])
     return totals.get(project_id)
+
+
+async def totals_after(
+    sessions: async_sessionmaker[AsyncSession], project_id: str, requests: int
+) -> MetricDelta:
+    """The project's totals once ``requests`` requests reached them; fails the test after ``FLUSHED_WITHIN_SECONDS``."""
+
+    async def flushed() -> MetricDelta | None:
+        totals = await project_totals(sessions, project_id)
+        return totals if totals is not None and totals.request_count >= requests else None
+
+    return await eventually(flushed, within=FLUSHED_WITHIN_SECONDS, what=f"{requests} requests in the project's totals")
+
+
+# --- What the Failures page lists (Redis, read through the api) --------------------------
+
+
+async def failure_examples(api: Process, project_id: str, kind: str, *, count: int = 1) -> list[dict[str, Any]]:
+    """The project's failure log examples of ``kind`` as the Failures page lists them, the ones seen last first, once
+    it lists ``count``; fails the test after ``FAILURE_LOGGED_WITHIN_SECONDS``."""
+
+    async def listed() -> list[dict[str, Any]] | None:
+        response = await api.http.get(f"/api/v1/projects/{project_id}/failures", params={"kind": kind})
+        assert response.status_code == 200, response.text
+        records: list[dict[str, Any]] = response.json()["records"]
+        return records if len(records) >= count else None
+
+    return await eventually(listed, within=FAILURE_LOGGED_WITHIN_SECONDS, what=f"{kind} on the Failures page")
 
 
 # --- What Redis holds ------------------------------------------------------------------

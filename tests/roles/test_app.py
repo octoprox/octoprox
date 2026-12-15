@@ -9,6 +9,7 @@ the web UI's file serving are checked on apps that need no node.
 
 from __future__ import annotations
 
+import asyncio
 import time
 from collections.abc import Callable, Iterable
 from pathlib import Path
@@ -28,6 +29,7 @@ from api.jobs.queue import JobQueue
 from api.main import create_app
 from api.routes import internal
 from tests.conftest import api_runtime, on_app_loop, queued_job_keys
+from tests.geo.test_echo import h3_request, http3_settings
 from tests.geo.test_readers import MAXMIND_RECORD, write_mmdb
 
 # Short enough that an ``all`` process compiles and publishes its first feed within a second.
@@ -115,6 +117,27 @@ class TestEveryRoleBoots:
             metrics = client.get("/metrics").text
             assert 'octoprox_ready{role="echo"} 1.0' in metrics
             assert client.get("/api/v1/projects").status_code == 404
+            # No HTTP/3 echo runs, and the answers say so.
+            assert client.get("/echo").headers["alt-svc"] == "clear"
+
+    def test_echo_also_answers_over_http3_and_advertises_it(
+        self, build_app: Callable[..., FastAPI], tmp_path: Path
+    ) -> None:
+        db = write_mmdb(tmp_path / "city.mmdb", "GeoLite2-City", {"127.0.0.0/8": MAXMIND_RECORD})
+        http3 = http3_settings(tmp_path)
+        port = http3["geo_echo_http3_port"]
+        app = build_app(
+            Role.ECHO, geo_databases=[{"path": str(db)}], geo_echo_http3_advertise="echo.example.com:443", **http3
+        )
+        with TestClient(app, client=("127.0.0.1", 50000)) as client:
+            assert client.get("/echo").headers["alt-svc"] == 'h3="echo.example.com:443"; ma=3600'
+
+            answer = asyncio.run(h3_request(port, "/echo?nonce=n1", trusting=tmp_path / "echo.crt"))
+
+            assert answer.status == 200
+            assert answer.headers["alt-svc"] == 'h3="echo.example.com:443"; ma=3600'
+            body = answer.json()
+            assert (body["ip"], body["country"], body["nonce"]) == ("127.0.0.1", "GB", "n1")
 
 
 class NotedQueue(JobQueue):

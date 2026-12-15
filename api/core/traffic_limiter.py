@@ -219,6 +219,18 @@ class TrafficMeter:
         self.received += n
         return self._after_add()
 
+    def add_for(self, target_host: str, sent: int, received: int) -> None:
+        """Count bytes both ways for one of several destinations the transfer carries (a UDP association's QUIC
+        connections) and report them at once under ``target_host``; the caller asks ``allowed`` after."""
+        self.sent += sent
+        self.received += received
+        self._reported_sent += sent
+        self._reported_received += received
+        if sent or received:
+            self._owner.progress(
+                self.proxy_id, self.project_id, self.connector_id, self.peer_id, sent, received, target_host
+            )
+
     def _after_add(self) -> bool:
         pending = (self.sent - self._reported_sent) + (self.received - self._reported_received)
         if pending >= PROGRESS_REPORT_BYTES or (

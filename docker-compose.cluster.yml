@@ -4,7 +4,10 @@
 #
 #   Clients hit nginx on port 8000 (API/UI), 8080 (proxy traffic),
 #   51820/udp (WireGuard) and 1194 (OpenVPN, UDP or TCP). nginx sends the
-#   API and UI to the api services and the rest to the gateways. Every
+#   API and UI to the api services and the rest to the gateways, opening
+#   each 8080 connection with a PROXY protocol header that names the
+#   client. HTTP/3 through the proxy (the UDP relay, off until set up in
+#   x-gateway) skips nginx: each gateway publishes its own UDP range. Every
 #   service runs the same image; OCTOPROX_ROLE picks its part:
 #
 #     api-1, api-2                REST API, web UI and /echo. Stateless:
@@ -24,7 +27,8 @@
 #
 #   All of them share Postgres and Redis. To add capacity, copy a service
 #   under a new name (a new api or gateway also needs a server line in
-#   nginx/nginx.conf).
+#   nginx/nginx.conf; a new gateway with the UDP relay on, its own range,
+#   such as 40100-40149 for gateway-3).
 #
 # Start:   docker compose -f docker-compose.cluster.yml up -d --build --remove-orphans
 # Stop:    docker compose -f docker-compose.cluster.yml down
@@ -32,7 +36,9 @@
 # --remove-orphans stops and removes the containers of services this file
 # no longer names. Upgrading a 5.x cluster: stop it with its own file first
 # (docker compose -f <that file> down), then start this one; the upgrade is
-# a short downtime (docs/migrating-to-6.md).
+# a short downtime (docs/migrating-to-6.md). Upgrading from 7.0: take this
+# file and nginx/nginx.conf together, and stop the old cluster with down
+# before starting this one (docs/deployment.md, Restarts and upgrades).
 #
 # Four compose flavours coexist in this repo:
 #   docker-compose.yml              single instance, builds from src
@@ -122,6 +128,15 @@ x-gateway: &gateway
     OCTOPROX_INTERNAL_API_URL: http://api:8000
     OCTOPROX_WIREGUARD_ENABLED: "true"
     OCTOPROX_OPENVPN_ENABLED: "true"
+    # nginx sends each client's address in a PROXY protocol header on 8080
+    # (nginx/nginx.conf). With this on, a gateway's 8080 takes only
+    # connections that open with one: nginx's.
+    OCTOPROX_PROXY_PROTOCOL_ENABLED: "true"
+    # HTTP/3 (SOCKS5 UDP ASSOCIATE): set this true, set the host's IPv4
+    # address below and uncomment each gateway's range. Off, as by default, an
+    # ASSOCIATE is refused at once and clients use TCP (HTTP/2).
+    OCTOPROX_UDP_RELAY_ENABLED: "false"
+    # OCTOPROX_UDP_RELAY_ADVERTISE_HOST: 203.0.113.10   # the IPv4 address clients reach this host at
   volumes:
     - ./config:/app/config:ro
     - ca_data:/app/data/ca
@@ -179,17 +194,23 @@ services:
     <<: *gateway
     container_name: octoprox-gateway-1
     hostname: gateway-1
+    # ports:
+    #   - "40000-40049:40000-40049/udp"   # this gateway's own UDP relay range, straight to it, not through nginx
     environment:
       <<: *gateway-env
       OCTOPROX_INSTANCE_ID: gateway-1
+      # OCTOPROX_UDP_RELAY_PORT_RANGE: 40000-40049
 
   gateway-2:
     <<: *gateway
     container_name: octoprox-gateway-2
     hostname: gateway-2
+    # ports:
+    #   - "40050-40099:40050-40099/udp"   # this gateway's own UDP relay range, straight to it, not through nginx
     environment:
       <<: *gateway-env
       OCTOPROX_INSTANCE_ID: gateway-2
+      # OCTOPROX_UDP_RELAY_PORT_RANGE: 40050-40099
 
   controller-1:
     <<: *controller

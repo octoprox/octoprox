@@ -50,8 +50,9 @@ async def peek(reader: asyncio.StreamReader, size: int, timeout: float) -> bytes
     buffer: bytearray = reader._buffer  # type: ignore[attr-defined]
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout
-    # at_eof() is false while bytes remain buffered; the flag says whether more can come.
-    while len(buffer) < size and not reader._eof:  # type: ignore[attr-defined]
+    # at_eof() is false while bytes remain buffered; the flag says whether more can come. A connection lost with an
+    # error sends none either, and nothing would wake the wait: the reader's error is for its next read to raise.
+    while len(buffer) < size and not reader._eof and reader.exception() is None:  # type: ignore[attr-defined]
         remaining = deadline - loop.time()
         if remaining <= 0:
             break

@@ -39,6 +39,16 @@ def _isolated(monkeypatch: pytest.MonkeyPatch) -> None:
         "RECONCILE_INTERVAL",
         "HEALTH_CHECK_CONCURRENCY",
         "DEFAULT_STRATEGY",
+        "GEO_ECHO_ENABLED",
+        "GEO_ECHO_HTTP3_PORT",
+        "GEO_ECHO_HTTP3_CERT_PATH",
+        "GEO_ECHO_HTTP3_KEY_PATH",
+        "GEO_ECHO_HTTP3_ADVERTISE",
+        "GEO_ECHO_HTTP3_MAX_AGE",
+        "UDP_RELAY_ENABLED",
+        "UDP_RELAY_ADVERTISE_HOST",
+        "UDP_RELAY_PORT_RANGE",
+        "UDP_RELAY_MAX_SOCKETS",
     ):
         monkeypatch.delenv(f"OCTOPROX_{name}", raising=False)
 
@@ -235,6 +245,156 @@ class TestMcp:
     def test_app_sign_in_is_on_unless_told_otherwise(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.delenv("OCTOPROX_MCP_OAUTH_ENABLED", raising=False)
         assert _settings().mcp_oauth_enabled is True
+
+
+class TestEchoHttp3:
+    def test_off_unless_a_port_a_certificate_and_a_key_are_set(self) -> None:
+        settings = _settings()
+        assert (settings.geo_echo_http3_port, settings.geo_echo_http3_max_age) == (0, 3600)
+        assert not settings.geo_echo_http3_on
+
+        files = {"geo_echo_http3_cert_path": "/tls/tls.crt", "geo_echo_http3_key_path": "/tls/tls.key"}
+        assert _settings(geo_echo_http3_port=8443, **files).geo_echo_http3_on
+        assert not _settings(**files).geo_echo_http3_on
+        assert not _settings(geo_echo_http3_port=8443, geo_echo_http3_cert_path="/tls/tls.crt").geo_echo_http3_on
+        # Nor while /echo itself is off.
+        assert not _settings(geo_echo_enabled=False, geo_echo_http3_port=8443, **files).geo_echo_http3_on
+
+    def test_is_read_from_the_yaml_echo_section(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+        _yaml(
+            monkeypatch,
+            tmp_path,
+            "geo:\n"
+            "  echo:\n"
+            "    trusted_proxies: [10.0.0.0/8]\n"
+            "    http3:\n"
+            "      port: 8443\n"
+            "      cert_path: /tls/tls.crt\n"
+            "      key_path: /tls/tls.key\n"
+            "      advertise: echo.example.com:443\n"
+            "      max_age_seconds: 300\n",
+        )
+        settings = _settings()
+
+        assert settings.geo_echo_trusted_proxies == ["10.0.0.0/8"]
+        assert (settings.geo_echo_http3_port, settings.geo_echo_http3_cert_path, settings.geo_echo_http3_key_path) == (
+            8443,
+            "/tls/tls.crt",
+            "/tls/tls.key",
+        )
+        assert settings.geo_echo_http3_alt_svc == 'h3="echo.example.com:443"; ma=300'
+
+    def test_is_read_from_the_environment(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        for name, value in {
+            "PORT": "8443",
+            "CERT_PATH": "/tls/tls.crt",
+            "KEY_PATH": "/tls/tls.key",
+            "ADVERTISE": ":443",
+            "MAX_AGE": "60",
+        }.items():
+            monkeypatch.setenv(f"OCTOPROX_GEO_ECHO_HTTP3_{name}", value)
+        settings = _settings()
+
+        assert settings.geo_echo_http3_on
+        assert settings.geo_echo_http3_alt_svc == 'h3=":443"; ma=60'
+
+    def test_advertises_its_own_port_on_the_same_host_by_default(self) -> None:
+        assert _settings(geo_echo_http3_port=8443).geo_echo_http3_alt_svc == 'h3=":8443"; ma=3600'
+
+    @pytest.mark.parametrize(
+        ("advertise", "kept"),
+        [(" :8443 ", ":8443"), ("echo.example.com:8443", "echo.example.com:8443"), ("[2001:db8::1]:443", "[2001:db8::1]:443")],
+    )
+    def test_an_authority_is_a_host_and_a_port(self, advertise: str, kept: str) -> None:
+        assert _settings(geo_echo_http3_advertise=advertise).geo_echo_http3_advertise == kept
+
+    @pytest.mark.parametrize(
+        "advertise",
+        [
+            "8443", "echo.example.com", ":0", ":70000", 'x":443', ":443; ma=1", "echo.example.com:443\r\nX: y",
+            ".echo.example.com:8443", "echo..example.com:8443", f"{'x' * 64}.example.com:8443",
+        ],
+    )
+    def test_anything_else_is_refused(self, advertise: str) -> None:
+        """It is written between quotes into every /echo answer's Alt-Svc header, and its host into the SOCKS5 header
+        of every check through a vendor's relay."""
+        with pytest.raises(ValidationError, match="geo_echo_http3_advertise"):
+            _settings(geo_echo_http3_advertise=advertise)
+
+    @pytest.mark.parametrize("overrides", [{"geo_echo_http3_port": 70000}, {"geo_echo_http3_max_age": 0}])
+    def test_a_port_out_of_range_or_a_max_age_of_nothing_is_refused(self, overrides: dict[str, int]) -> None:
+        with pytest.raises(ValidationError):
+            _settings(**overrides)
+
+
+class TestUdpRelay:
+    def test_is_off_by_default_and_once_on_uses_ports_the_kernel_picks_and_names_the_local_address(self) -> None:
+        """Off, so each deployment whose clients reach its gateways directly over UDP turns it on."""
+        settings = _settings()
+        assert settings.udp_relay_enabled is False
+        assert (settings.udp_relay_advertise_host, settings.udp_relay_port_range) == ("", "")
+        assert settings.udp_relay_ports is None
+        assert settings.udp_relay_max_sockets == 12_000
+
+    def test_is_read_from_the_yaml_proxy_section(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+        _yaml(
+            monkeypatch,
+            tmp_path,
+            "proxy:\n"
+            "  udp_relay:\n"
+            "    enabled: true\n"
+            "    advertise_host: 203.0.113.10\n"
+            "    port_range: 40000-40099\n"
+            "    max_sockets: 5000\n",
+        )
+        settings = _settings()
+
+        assert settings.udp_relay_enabled is True
+        assert settings.udp_relay_advertise_host == "203.0.113.10"
+        assert settings.udp_relay_ports == (40000, 40099)
+        assert settings.udp_relay_max_sockets == 5000
+
+    def test_is_read_from_the_environment(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("OCTOPROX_UDP_RELAY_ENABLED", "true")
+        monkeypatch.setenv("OCTOPROX_UDP_RELAY_ADVERTISE_HOST", " 203.0.113.10 ")
+        monkeypatch.setenv("OCTOPROX_UDP_RELAY_PORT_RANGE", "40000-40000")
+        monkeypatch.setenv("OCTOPROX_UDP_RELAY_MAX_SOCKETS", "20000")
+        settings = _settings()
+
+        assert settings.udp_relay_enabled is True
+        assert settings.udp_relay_advertise_host == "203.0.113.10"
+        assert settings.udp_relay_ports == (40000, 40000)
+        assert settings.udp_relay_max_sockets == 20_000
+
+    def test_a_socket_cap_below_two_is_refused_naming_the_setting(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """An association needs two sockets to start, so a cap of one would admit none."""
+        monkeypatch.setenv("OCTOPROX_UDP_RELAY_MAX_SOCKETS", "1")
+        with pytest.raises(ValidationError, match="udp_relay_max_sockets\n  Input should be greater than or equal to 2"):
+            _settings()
+
+    @pytest.mark.parametrize("advertise", ["relay.example.com", "2001:db8::1", "203.0.113.300"])
+    def test_an_advertise_host_other_than_an_ipv4_address_is_refused(self, advertise: str) -> None:
+        """The reply names it as an IPv4 address, the only kind every client takes."""
+        with pytest.raises(ValidationError, match="udp_relay_advertise_host"):
+            _settings(udp_relay_advertise_host=advertise)
+
+    @pytest.mark.parametrize("port_range", ["40000", "40099-40000", "0-10", "40000-70000", "40000:40099", "a-b"])
+    def test_a_port_range_other_than_first_last_in_order_is_refused(self, port_range: str) -> None:
+        with pytest.raises(ValidationError, match="udp_relay_port_range"):
+            _settings(udp_relay_port_range=port_range)
+
+
+class TestProxyProtocol:
+    def test_is_off_by_default(self) -> None:
+        assert _settings().proxy_protocol_enabled is False
+
+    def test_is_read_from_the_yaml_proxy_section(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+        _yaml(monkeypatch, tmp_path, "proxy:\n  proxy_protocol:\n    enabled: true\n")
+        assert _settings().proxy_protocol_enabled is True
+
+    def test_is_read_from_the_environment(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("OCTOPROX_PROXY_PROTOCOL_ENABLED", "true")
+        assert _settings().proxy_protocol_enabled is True
 
 
 class TestRetiredSettings:

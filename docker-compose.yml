@@ -15,6 +15,11 @@ services:
       # - "51820:51820/udp"   # WireGuard
       # - "1194:1194/udp"     # OpenVPN over UDP (the default transport)
       # - "1194:1194/tcp"     # OpenVPN over TCP, when the transport is set to TCP
+      # HTTP/3 through the proxy (SOCKS5 UDP ASSOCIATE): set OCTOPROX_UDP_RELAY_ENABLED
+      # to true below, uncomment the range, and set OCTOPROX_UDP_RELAY_PORT_RANGE and
+      # OCTOPROX_UDP_RELAY_ADVERTISE_HOST. The range's size caps the associations at
+      # once; keep it small.
+      # - "40000-40099:40000-40099/udp"
     # cap_add:
     #   - NET_ADMIN            # create the tunnel interfaces and nftables rules
     # devices:
@@ -35,6 +40,11 @@ services:
       - OCTOPROX_LOG_LEVEL=INFO
       # - OCTOPROX_WIREGUARD_ENABLED=true
       # - OCTOPROX_OPENVPN_ENABLED=true
+      # Off, as by default: UDP ASSOCIATE is refused at once and clients use TCP (HTTP/2).
+      # For HTTP/3 set it true with the range and the two settings below. See the ports above.
+      - OCTOPROX_UDP_RELAY_ENABLED=false
+      # - OCTOPROX_UDP_RELAY_PORT_RANGE=40000-40099
+      # - OCTOPROX_UDP_RELAY_ADVERTISE_HOST=203.0.113.10   # the IPv4 address clients reach this host at
     volumes:
       - ./config:/app/config:ro
       - ca_data:/app/data/ca

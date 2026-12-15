@@ -32,7 +32,13 @@ from api.geo.models import (
 from api.models.location import LocationTarget
 from api.models.proxy import Proxy, ProxyStatus, proxy_url
 from api.providers.base import _sort_proxies_healthy_first
-from api.providers.sdk.descriptor import ProviderDescriptor, ProxyTypeSpec, check_port_range
+from api.providers.sdk.descriptor import (
+    MAX_SOCKS_USERNAME_BYTES,
+    ProviderDescriptor,
+    ProxyTypeSpec,
+    UdpRelay,
+    check_port_range,
+)
 from api.providers.sdk.session_ids import SessionIdGenerator
 from api.providers.sdk.sources import IpDiscoverer, KnownIpsSource, ListedProxy, ListSource
 from api.providers.sdk.templating import (
@@ -128,6 +134,28 @@ class ProxyBuilder:
                 f"proxy type '{self._ptype.key}': port template '{spec}' rendered to '{text}', not a number"
             ) from exc
         return check_port_range(number)
+
+    def udp_relay(self, ctx: RenderContext) -> UdpRelay | None:
+        """The type's UDP relay with its port and suffix rendered for ``ctx``; None when the type declares none.
+
+        Raises:
+            ValueError: the port renders to no port from 1 to 65535, or the suffix to more than a SOCKS5 username holds.
+        """
+        udp = self._ptype.udp
+        if udp is None:
+            return None
+        port = udp.port if isinstance(udp.port, int) else self._renderer.render_string(udp.port, ctx).strip()
+        try:
+            number = check_port_range(int(port))
+        except ValueError:
+            raise ValueError(f"the UDP port renders to '{port}', not a port from 1 to 65535") from None
+        suffix = self._renderer.render_string(udp.username_suffix, ctx).strip() if udp.username_suffix else ""
+        if len(suffix.encode()) > MAX_SOCKS_USERNAME_BYTES:
+            raise ValueError(
+                f"the UDP username suffix renders to more than the {MAX_SOCKS_USERNAME_BYTES} bytes "
+                "a SOCKS5 username holds"
+            )
+        return UdpRelay(port=number, username_suffix=suffix or None)
 
     def stable_id(self, key: str) -> str:
         """The ID of the connector's row for ``key`` (what the row stands for), the same in every sync.

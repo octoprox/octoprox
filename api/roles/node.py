@@ -33,6 +33,7 @@ from api.db.migrations import run_migrations
 from api.db.redis import INSTANCE_HEARTBEAT_INTERVAL, RedisClient
 from api.db.session import get_async_session_factory
 from api.db.streams import ChangeKind, ChangeLog
+from api.geo.echo import ALT_SVC_CLEAR
 from api.geo.runtime import GeoStack
 from api.geo.store import DatabaseRetry, GeoDatabaseStore, HttpBlobSource, PostgresBlobSource
 from api.jobs.queue import JobQueue
@@ -53,6 +54,7 @@ if TYPE_CHECKING:
     from api.core.config import Settings
     from api.core.loops import Loop
     from api.gateway.latency import LatencyHistogram
+    from api.geo.echo_h3 import EchoH3Server
     from api.models.system import StreamState
     from api.providers.registry import ProviderRegistry
     from api.reputation.ingest import ExitReportCount
@@ -240,6 +242,8 @@ class Node:
         self.provider_store: ProviderStore | None = None
         self.geo: GeoStack | None = None
         self.echo_store: GeoDatabaseStore | None = None
+        # /echo over HTTP/3 in the roles that serve /echo, when the settings turn it on; None otherwise.
+        self.echo_h3: EchoH3Server | None = None
         self.api: ApiRuntime | None = None
         self.controller: ControllerRuntime | None = None
         self.worker: WorkerRuntime | None = None
@@ -252,6 +256,7 @@ class Node:
         self._own_refresher: DefinitionsRefresher | None = None
         if self.role == Role.ECHO:
             self.echo_store = GeoDatabaseStore.echo(settings)
+            self.echo_h3 = _http3_echo(settings, self.echo_store)
             return
         self._build(settings)
 
@@ -300,6 +305,8 @@ class Node:
             self._build_postgres_runtimes(settings, redis_client, session_factory, provider_store, geo)
         if role in (Role.GATEWAY, Role.ALL):
             self.gateway = GatewayRuntime(settings, redis_client=redis_client, provider_store=provider_store, geo=geo)
+        if role in (Role.API, Role.ALL):
+            self.echo_h3 = _http3_echo(settings, geo.database_store)
 
     def _build_postgres_runtimes(
         self,
@@ -381,9 +388,11 @@ class Node:
         logger.info("Octoprox started", version=__version__, role=self.role.value)
 
     async def _start_echo(self, store: GeoDatabaseStore) -> None:
-        """Open the configured IP database files: all an echo process serves from."""
+        """Open the configured IP database files, all an echo process serves from, then the HTTP/3 echo over them."""
         loaded = await store.sync_all()
         logger.info("Echo databases opened", databases=loaded)
+        if self.echo_h3 is not None:
+            await self.echo_h3.start()
 
     async def _start_role(self, redis_client: RedisClient) -> None:
         """Every role but echo, in the order :meth:`start` gives; the heartbeat last."""
@@ -403,6 +412,9 @@ class Node:
         for runtime in self._runtimes():
             self._starting.append(runtime)
             await runtime.start()
+        # Once the api runtime has opened the IP databases it answers from.
+        if self.echo_h3 is not None:
+            await self.echo_h3.start()
         for loop in self._loops:
             self.tasks.spawn(loop.name, loop.run())
         self._advertised = True
@@ -428,6 +440,9 @@ class Node:
             return
         self._phase = _Phase.STOPPING
         logger.info("Stopping Octoprox", role=self.role.value)
+        # First, as it started after the runtimes: no answer is read from the stores once they begin to close.
+        if self.echo_h3 is not None:
+            await quietly("HTTP/3 echo", self.echo_h3.stop())
         for runtime in reversed(self._starting):
             await quietly("runtime", runtime.stop())
         self._starting.clear()
@@ -457,6 +472,11 @@ class Node:
         logger.info("Octoprox stopped", role=self.role.value)
 
     # --- What the process reports ------------------------------------------------------------
+
+    @property
+    def echo_alt_svc(self) -> str:
+        """The ``Alt-Svc`` of every ``/echo`` answer: the HTTP/3 echo's while it runs, else ``clear``."""
+        return self.echo_h3.alt_svc if self.echo_h3 is not None else ALT_SVC_CLEAR
 
     def readiness(self) -> list[str]:
         """Why the process should not take traffic now, empty when ready: each store the last heartbeat missed, then each runtime's reason.
@@ -505,6 +525,7 @@ class Node:
             gateway=self.gateway.snapshot() if self.gateway is not None else None,
             controller=self.controller.snapshot() if self.controller is not None else None,
             worker=self.worker.snapshot() if self.worker is not None else None,
+            h3_echo=self.echo_h3.counts() if self.echo_h3 is not None and self.echo_h3.running else None,
         )
 
     def latencies(self) -> list[LatencyHistogram]:
@@ -551,3 +572,16 @@ class Node:
             streams.update(loop.streams())
         return streams
 
+
+def _http3_echo(settings: Settings, store: GeoDatabaseStore) -> EchoH3Server | None:
+    """The HTTP/3 echo over ``store`` when the settings turn it on, else None; only then are its aioquic modules loaded."""
+    if not settings.geo_echo_http3_on:
+        if settings.geo_echo_enabled and settings.geo_echo_http3_port:
+            logger.warning(
+                "HTTP/3 echo off: it needs a certificate and a key",
+                settings="OCTOPROX_GEO_ECHO_HTTP3_CERT_PATH, OCTOPROX_GEO_ECHO_HTTP3_KEY_PATH",
+            )
+        return None
+    from api.geo.echo_h3 import EchoH3Server
+
+    return EchoH3Server(settings, store)

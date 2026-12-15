@@ -300,6 +300,18 @@ class StickySessionStrategy(RoutingStrategy):
         binding = self.remember(session_id, proxy_id)
         self._refresh_redis(redis_client, project_id, session_id, binding)
 
+    def keep(
+        self,
+        session_id: str,
+        proxy_id: str,
+        *,
+        redis_client: "RedisClient | None" = None,
+        project_id: str | None = None,
+    ) -> None:
+        """:meth:`hold`, unless this instance has the session bound to another proxy now: a request that moved it wins."""
+        if self.bound_proxy_id(session_id) in (None, proxy_id):
+            self.hold(session_id, proxy_id, redis_client=redis_client, project_id=project_id)
+
     def allows_exit_reselection(self, session_id: str | None) -> bool:
         """A session under sticky routing was promised one exit; a misplaced exit fails it rather than moving it."""
         return session_id is None

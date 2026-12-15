@@ -458,6 +458,42 @@ class TestPreflight:
         assert PreflightVerdict.from_json('{"ok": true, "expected": "GB", "observed": "GB", "ip": "1.1.1.1", "reason": "match"}') is None
 
 
+class TestEchoTimeout:
+    """A UDP association hands the check the setup budget left: the echo may take that long in all, then fails."""
+
+    @staticmethod
+    def _slow(geo_service: GeoService, seconds: float) -> None:
+        async def answer(request: httpx.Request) -> httpx.Response:
+            await asyncio.sleep(seconds)
+            return httpx.Response(200, json={"ip": GB_IP, "country": "GB"})
+
+        geo_service.discoverer = lambda: IpDiscoverer(  # type: ignore[method-assign]
+            geo_service.echo_spec(),
+            client_factory=lambda url, timeout: httpx.AsyncClient(transport=httpx.MockTransport(answer), timeout=timeout),
+        )
+
+    async def test_an_echo_past_the_timeout_fails_as_a_silent_upstream(self, geo_service: GeoService) -> None:
+        checker = PreflightChecker(geo_service, None, sightings=Sightings(), exclusions=Retired())
+        self._slow(geo_service, 5.0)
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        # Worded with the echo's own bound, which the failure log keeps, not the proxy's connection timeout.
+        with pytest.raises(TimeoutError, match=r"^No answer from the echo through the upstream proxy within 0\.05 seconds$"):
+            await checker.check(
+                VERIFIED, _proxy(session_id="slot-1"), session_id=None, requested=LocationTarget(country="GB"),
+                timeout=0.05,
+            )
+        assert loop.time() - started < 1.0
+
+    async def test_an_echo_within_the_timeout_is_judged_as_ever(self, geo_service: GeoService) -> None:
+        checker = PreflightChecker(geo_service, None, sightings=Sightings(), exclusions=Retired())
+        self._slow(geo_service, 0.01)
+        verdict = await checker.check(
+            VERIFIED, _proxy(session_id="slot-1"), session_id=None, requested=LocationTarget(country="GB"), timeout=2.0
+        )
+        assert verdict.ok and verdict.ip == GB_IP
+
+
 class TestPreflightCache:
     async def test_a_verdict_is_written_without_holding_the_request(
         self, geo_service: GeoService, redis_client: RedisClient

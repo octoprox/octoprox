@@ -21,12 +21,20 @@ from api.core import utc_now
 from api.core.config import Settings
 from api.core.failure_log import FailureLog, RequestFailure
 from api.core.mitm import MitmHandler
+from api.core.proxy_protocol import ProxyProtocolServer
 from api.core.proxy_server import ProxyServer
 from api.core.rate_limiter import RateLimiter
 from api.core.roles import Role
 from api.core.signals import request_failed
 from api.core.tasks import quietly
 from api.core.tls_cert_manager import TLSCertManager
+from api.core.udp_relay import (
+    BaseUdpRelay,
+    UdpRelay,
+    UdpRelayOff,
+    raise_open_file_limit,
+    rcvbuf_errors,
+)
 from api.core.workers import WorkerName
 from api.feed.codec import FeedCodec
 from api.feed.follower import FeedFollower, FeedUpdate
@@ -138,7 +146,21 @@ class GatewayRuntime(RoleRuntime):
         self.tag_notes = TagNotes(redis_client)
         self.cert_manager = TLSCertManager(Path(settings.tls_mitm_ca_cert_path), Path(settings.tls_mitm_ca_key_path))
         self.mitm_handler = MitmHandler(self.cert_manager, redis_client=redis_client)
-        self.proxy_server = ProxyServer(
+        # The datagrams of the proxy listener's SOCKS5 UDP ASSOCIATEs: their associations live in its client tasks.
+        # Off unless the deployment turns it on: it binds nothing, and the listener answers every ASSOCIATE as not
+        # supported.
+        self.udp_relay: BaseUdpRelay = (
+            UdpRelay(
+                settings.udp_relay_advertise_host,
+                settings.udp_relay_ports,
+                max_sockets=settings.udp_relay_max_sockets,
+            )
+            if settings.udp_relay_enabled
+            else UdpRelayOff()
+        )
+        # Behind a front end that sends PROXY protocol, every connection opens with the client's address.
+        listener = ProxyProtocolServer if settings.proxy_protocol_enabled else ProxyServer
+        self.proxy_server = listener(
             self.router,
             self.metering,
             host=settings.host,
@@ -147,6 +169,7 @@ class GatewayRuntime(RoleRuntime):
             mitm_handler=self.mitm_handler,
             exit_verifier=self._exit_verifier,
             tag_notes=self.tag_notes,
+            udp_relay=self.udp_relay,
         )
         # The tunnels this gateway terminates: a data plane they share and an
         # endpoint per enabled protocol, each following the feed.
@@ -185,8 +208,12 @@ class GatewayRuntime(RoleRuntime):
         return self._loops
 
     async def start(self) -> None:
-        """Load the MITM CA, start the tunnels, listen to the request signals and start the loops, raising when the CA cannot be had."""
+        """Raise the open-file limit, load the MITM CA, start the tunnels, listen to the request signals and start the
+        loops and the UDP relay, raising when the CA cannot be had."""
         self._warn_on_default_api_url()
+        # Every relay socket and TCP connection is a file descriptor: as many as the hard limit allows, with the relay's
+        # cap within half of them.
+        self.udp_relay.fit_open_file_limit(raise_open_file_limit())
         await self.cert_manager.bootstrap(self._redis, self._settings.instance_id)
         if self.tunnel is not None:
             # Before the follower: the first feed applied brings the interfaces up on the plane.
@@ -202,15 +229,18 @@ class GatewayRuntime(RoleRuntime):
         self.metering.start(senders)
         for sender in senders:
             request_failed.connect(self._on_request_failed, sender=sender)
+        await self.udp_relay.start()
         await super().start()
 
     async def stop(self) -> None:
         """Close the listeners, stop the loops, each publisher sending what it holds as it stops, then take the tunnels down.
 
+        Closing the proxy listener ends every UDP association with its control connection; the relay stops after it.
         The writes still under way are awaited before the tunnels go; never raises.
         """
         self._stopping = True
         await quietly("proxy listener", self.proxy_server.stop())
+        await quietly("UDP relay", self.udp_relay.stop())
         if self.tunnel is not None and self.tunnel.transparent_server is not None:
             await quietly("tunnel listener", self.tunnel.transparent_server.stop())
         request_failed.disconnect(self._on_request_failed)
@@ -252,6 +282,7 @@ class GatewayRuntime(RoleRuntime):
         totals = self.metering.totals
         databases = self._geo.database_store
         recorder = self._geo.observation_recorder
+        relay = self.udp_relay
         return GatewaySnapshot(
             listener_port=self.proxy_server.port,
             listening=self.proxy_server.is_listening,
@@ -284,6 +315,18 @@ class GatewayRuntime(RoleRuntime):
             failure_log_dropped=self.failure_log.dropped,
             mitm_captures_dropped=self.mitm_handler.dropped_captures,
             tunnels=[endpoint.state() for endpoint in self.endpoints],
+            udp_associations=relay.associations,
+            udp_associate_setups=relay.setups,
+            udp_associate_seconds=relay.setup_seconds,
+            udp_associate_refused={str(reason): count for reason, count in relay.refused.items()},
+            udp_bytes={str(direction): count for direction, count in relay.bytes.items()},
+            udp_datagrams={str(direction): count for direction, count in relay.datagrams.items()},
+            udp_dropped={str(reason): count for reason, count in relay.dropped.items()},
+            udp_connections={str(source): count for source, count in relay.connections.items()},
+            udp_lookups={str(result): count for result, count in relay.lookups.items()},
+            udp_rcvbuf_errors=rcvbuf_errors(),
+            h3_echo=self._geo.geo_service.relay_echo_outcomes(),
+            connect_udp_refused=self.proxy_server.connect_udp_refused,
         )
 
     # --- Following the feed -------------------------------------------------------------

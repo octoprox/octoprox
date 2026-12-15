@@ -11,11 +11,12 @@ from __future__ import annotations
 import asyncio
 import socket
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING
 
 import structlog
 
+from api.core.client_answer import ClientAnswer
 from api.core.failure_log import RequestInfo, set_request_info
 from api.core.proxy_server import ProxyServer, close_quietly
 from api.core.signals import tunnel_encrypted_dns_blocked, tunnel_name_unresolved
@@ -26,6 +27,7 @@ from api.tunnel.peers import PeerLookup
 from api.tunnel.sniff import SniffResult, sniff, take_buffered
 
 if TYPE_CHECKING:
+    from api.core.failure_log import RequestFailure
     from api.core.mitm import MitmHandler
     from api.gateway.metering import RequestMetering
     from api.geo.verifier import ExitVerifier
@@ -71,6 +73,18 @@ def original_destination(writer: asyncio.StreamWriter) -> tuple[str, int] | None
     if int.from_bytes(raw[:2], sys.byteorder) != socket.AF_INET:
         return None
     return socket.inet_ntoa(raw[4:8]), int.from_bytes(raw[2:4], "big")
+
+
+class TunnelAnswer(ClientAnswer):
+    """A tunnel device's: it is not speaking HTTP to us, and an error page would corrupt whatever it is speaking.
+
+    The only honest answer is to close, which the caller does; the refusal is logged, and its events still fire.
+    """
+
+    async def refuse(
+        self, failure: RequestFailure, phrase: str, *, message: str | None = None, extra_headers: Sequence[str] = ()
+    ) -> None:
+        logger.debug("Transparent connection refused", status=failure.status, reason=message or failure.message or phrase)
 
 
 class TransparentProxyServer(ProxyServer):
@@ -158,19 +172,6 @@ class TransparentProxyServer(ProxyServer):
         for server in servers:
             await server.wait_closed()
 
-    async def _send_error(
-        self,
-        writer: asyncio.StreamWriter,
-        status: int,
-        message: str,
-        body: str = "",
-        extra_headers: list[str] | None = None,
-    ) -> None:
-        # The device is not speaking HTTP to us; an error page would corrupt
-        # whatever it is speaking. The only honest answer is to close, which
-        # the caller does. The rejection events still fire.
-        logger.debug("Transparent connection refused", status=status, reason=body or message)
-
     async def _handle_client(
         self,
         client_reader: asyncio.StreamReader,
@@ -255,21 +256,22 @@ class TransparentProxyServer(ProxyServer):
 
             # The connection's latency runs from here, as a proxy client's request does.
             timer = RequestTimer()
+            answer = TunnelAnswer(client_writer)
             proxy = await self._get_upstream_proxy(
                 project_id=project.id, session_id=session_id, target_host=target_host, location=location
             )
             if proxy is None:
-                await self._reject_no_proxy(client_writer, project.id, target_host, session_id, location)
+                await self._reject_no_proxy(answer, project.id, target_host, session_id, location)
                 return
             decision = await self._verify_exit(
-                project, proxy, session_id, location, target_host, client_writer, peer_id=peer.id, timer=timer
+                project, proxy, session_id, location, target_host, answer, peer_id=peer.id, timer=timer
             )
             if decision is None:
                 return
 
             use_mitm = sniffed.tls and mitm_possible
             await self._relay(
-                client_reader, client_writer, decision.proxy, project, target_host, dst_port,
+                client_reader, answer, decision.proxy, project, target_host, dst_port,
                 timer=timer,
                 established=None,
                 use_mitm=use_mitm,

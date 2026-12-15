@@ -52,6 +52,7 @@ from api.roles import Node
 from api.roles.node import Heartbeat
 from api.roles.runtime import RoleRuntime
 from tests.conftest import queued_job_keys
+from tests.geo.test_echo import http3_settings
 from tests.geo.test_readers import MAXMIND_RECORD, write_mmdb
 from tests.jobs.test_refresh import ACME
 from tests.waits import until
@@ -153,6 +154,24 @@ class TestComposition:
             assert (node.echo_store is not None) == (role == Role.ECHO), role
             # A change log where writes are committed: never on a gateway, which writes no definition.
             assert (node.changes is not None) == (role in POSTGRES_ROLES), role
+
+    async def test_the_roles_that_serve_echo_build_its_http3_listener_when_a_port_certificate_and_key_are_set(
+        self, nodes: Callable[..., Node]
+    ) -> None:
+        http3 = {
+            "geo_echo_http3_port": 8443,
+            "geo_echo_http3_cert_path": "/tls/tls.crt",
+            "geo_echo_http3_key_path": "/tls/tls.key",
+        }
+        for role in Role:
+            node = nodes(role, **http3)
+            assert (node.echo_h3 is not None) == (role in (Role.API, Role.ALL, Role.ECHO)), role
+            # Over the databases the process's TCP /echo answers from.
+            if node.echo_h3 is not None:
+                store = node.echo_store if role == Role.ECHO else node.geo.database_store if node.geo else None
+                assert node.echo_h3._store is store, role
+            assert nodes(role, geo_echo_http3_port=8443).echo_h3 is None, role
+            assert nodes(role, geo_echo_enabled=False, **http3).echo_h3 is None, role
 
     async def test_one_registry_store_attribution_stack_and_change_log_shared_by_every_runtime(
         self, nodes: Callable[..., Node]
@@ -409,6 +428,41 @@ class TestLifecycle:
         # The controller let its lease go, and the process never advertised itself.
         assert await redis_client.client.get(LEASE_KEY.format(name=LeaseName.CONTROLLER)) != node.instance_id
         assert not await redis_client.client.exists(INSTANCE_REGISTRY_KEY.format(instance_id=node.instance_id))
+
+    @pytest.mark.parametrize("role", [Role.ECHO, Role.API])
+    async def test_the_http3_echo_runs_while_the_node_serves(
+        self, nodes: Callable[..., Node], tmp_path: Path, role: Role
+    ) -> None:
+        node = nodes(role, **http3_settings(tmp_path))
+        assert node.echo_h3 is not None
+        assert node.echo_alt_svc == "clear"
+        assert node.snapshot().h3_echo is None
+
+        await node.start()
+
+        assert node.echo_h3.running
+        assert node.echo_alt_svc == f'h3=":{node.echo_h3.port}"; ma=3600'
+        # Every outcome reported from the start, for the metrics.
+        assert node.snapshot().h3_echo == {"served": 0, "handshake_failed": 0, "trusted_peer": 0, "busy": 0}
+
+        await node.stop()
+
+        assert not node.echo_h3.running
+        assert node.echo_alt_svc == "clear"
+        assert node.snapshot().h3_echo is None
+
+    async def test_an_http3_echo_that_cannot_start_stops_the_node(
+        self, nodes: Callable[..., Node], tmp_path: Path
+    ) -> None:
+        """A missing certificate is a configuration error, as a port in use is: the process does not serve half its echo."""
+        settings = http3_settings(tmp_path)
+        node = nodes(Role.ECHO, **{**settings, "geo_echo_http3_cert_path": str(tmp_path / "missing.crt")})
+
+        with pytest.raises(FileNotFoundError):
+            await node.start()
+
+        assert node.readiness() == ["stopped"]
+        assert node.echo_h3 is not None and not node.echo_h3.running
 
     async def test_a_node_starts_once(self, nodes: Callable[..., Node]) -> None:
         node = nodes(Role.ECHO)

@@ -31,9 +31,11 @@ docker compose -f docker-compose.ghcr.yml logs -f octoprox
 Once started:
 - **Web UI**: [http://localhost:8000](http://localhost:8000)
 - **API**: [http://localhost:8000/api/v1](http://localhost:8000/api/v1)
-- **Proxy Server**: [http://localhost:8080](http://localhost:8080)
+- **Proxy Server**: [http://localhost:8080](http://localhost:8080), HTTP and SOCKS5 on the same port (see [Connecting Clients]({{ site.baseurl }}/connecting))
 
 Default credentials: `admin` / `admin`
+
+The UDP relay is off by default, so SOCKS5 clients asking for HTTP/3 are told to use TCP. HTTP/3 through the proxy is for clients that reach the host directly over UDP with their own address, not through a balancer or NAT that hides it. For them, set `OCTOPROX_UDP_RELAY_ENABLED` to `true`, uncomment the relay range and set its two settings (see [HTTP/3 through the proxy]({{ site.baseurl }}/deployment#http3-through-the-proxy), and the cautions in [Connecting Clients]({{ site.baseurl }}/connecting#http3-over-socks5-udp)).
 
 > **Important**: For production, update the environment variables in `docker-compose.ghcr.yml`:
 > - Set a strong `OCTOPROX_AUTH_PASSWORD`
@@ -67,7 +69,7 @@ docker compose -f docker-compose.cluster.ghcr.yml logs -f
 
 Once started, the cluster exposes the same endpoints as the single instance, plus the tunnel ports:
 - **Web UI / API**: [http://localhost:8000](http://localhost:8000)
-- **Proxy Server**: [http://localhost:8080](http://localhost:8080)
+- **Proxy Server**: [http://localhost:8080](http://localhost:8080), HTTP and SOCKS5; HTTP/3 is off until you set it up, so SOCKS5 clients asking for it are told to use TCP (see [HTTP/3 through the proxy]({{ site.baseurl }}/deployment#http3-through-the-proxy))
 - **WireGuard**: `localhost:51820/udp` (see [WireGuard Devices]({{ site.baseurl }}/wireguard))
 - **OpenVPN**: `localhost:1194` over UDP or TCP (see [OpenVPN Devices]({{ site.baseurl }}/openvpn))
 

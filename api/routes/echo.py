@@ -5,22 +5,24 @@
 
 It answers from the IP databases the process has open, touching neither
 Postgres nor Redis per request, unless ``geo.echo.enabled`` turns it off; an
-install whose api is private serves it from a process of role ``echo``.
+install whose api is private serves it from a process of role ``echo``. Each
+answer's ``Alt-Svc`` advertises the process's HTTP/3 echo while it runs, and
+says ``clear`` while it does not.
 """
 
 from __future__ import annotations
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Request, Response
 
 from api.core.client_address import client_ip, forwarded_for_of, parse_trusted
 from api.geo.echo import EchoResponse, build_echo
-from api.routes.common import geo_database_store_of, settings_of
+from api.routes.common import geo_database_store_of, node_of, settings_of
 
 router = APIRouter()
 
 
 @router.get("/echo", response_model=EchoResponse, response_model_exclude_none=True)
-async def echo(request: Request, nonce: str | None = None) -> EchoResponse:
+async def echo(request: Request, response: Response, nonce: str | None = None) -> EchoResponse:
     """Report the caller's IP and, with a database loaded, where it is.
 
     Requested through a proxy this returns the proxy's exit. Set
@@ -34,4 +36,5 @@ async def echo(request: Request, nonce: str | None = None) -> EchoResponse:
     ip = client_ip(peer, forwarded_for_of(request.headers), parse_trusted(settings.geo_echo_trusted_proxies))
     if ip is None:
         raise HTTPException(status_code=400, detail="Could not determine the client address")
+    response.headers["Alt-Svc"] = node_of(request).echo_alt_svc
     return build_echo(ip, geo_database_store_of(request), nonce)

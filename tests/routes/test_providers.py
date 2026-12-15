@@ -302,6 +302,30 @@ class TestAuthoring:
         assert authenticated_client.delete("/api/v1/providers/acme").status_code == 204
         assert authenticated_client.get("/api/v1/providers/acme").status_code == 404
 
+    def test_a_type_without_udp_is_stored_and_answered_without_the_key(self, authenticated_client: TestClient) -> None:
+        """Nodes before 7.1.0 refuse a proxy type with a key they do not know, and the feed hands them the row."""
+        created = _create_acme(authenticated_client)
+        record = on_app_loop(
+            authenticated_client, _stored_record, api_runtime(authenticated_client).session_factory, "acme"
+        )
+
+        assert record is not None
+        assert [("udp" in t) for t in record.spec["proxy_types"]] == [False] * len(ACME_SPEC["proxy_types"])
+        assert [("udp" in t) for t in created["spec"]["proxy_types"]] == [False] * len(ACME_SPEC["proxy_types"])
+
+    def test_a_udp_port_template_is_listed_and_kept_as_given(self, authenticated_client: TestClient) -> None:
+        """The catalog shows the relay as the YAML gives it; each connector renders the port for itself."""
+        relay = {"port": "{connector.udp_port|or:1080}", "username_suffix": "-udp"}
+        res = {**ACME_SPEC["proxy_types"][0], "udp": relay}
+        created = _create_acme(authenticated_client, dict(ACME_SPEC, proxy_types=[res]))
+        listed = {p["id"]: p for p in authenticated_client.get("/api/v1/providers").json()["providers"]}["acme"]
+
+        assert listed["proxy_types"] == [{"key": "res", "label": "Residential", "mode": "session", "udp": relay}]
+        assert created["spec"]["proxy_types"][0]["udp"] == relay
+        bad = dict(ACME_SPEC, proxy_types=[{**res, "udp": {"port": "socks"}}])
+        refused = authenticated_client.put("/api/v1/providers/acme", json={"spec": bad})
+        assert refused.status_code == 422 and "must be a number or a template" in refused.text
+
     def test_a_dark_mode_logo_reaches_the_catalog(self, authenticated_client: TestClient) -> None:
         provider_id = f"acme_{uuid.uuid4().hex[:8]}"
         light, dark = "data:image/svg+xml;base64,PHN2Zy8+", "data:image/png;base64,iVBORw0KGgo="
@@ -917,6 +941,12 @@ class TestUsingACustomProvider:
             json={"name": "oxy-bad", "credential_id": credential.json()["id"], "config": {"num_proxies": 0}},
         )
         assert bad.status_code == 422
+
+
+async def _stored_record(session_factory: SessionFactory, provider_id: str) -> ProviderRecord | None:
+    """The descriptor row as Postgres holds it."""
+    async with session_factory() as session:
+        return await ProviderDescriptorRepository(session).get_by_id(provider_id)
 
 
 async def _store_record(session_factory: SessionFactory, record: ProviderRecord) -> None:

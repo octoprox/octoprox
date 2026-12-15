@@ -24,7 +24,7 @@ from api.core.logging import error_text
 from api.feed.sections import resolve_credentials
 from api.geo.models import LocationRules, eligible_under
 from api.models.connect import ConnectPlace, ConnectRoute
-from api.models.connector import DEFAULT_ROUTING_WEIGHT, DEFAULT_TRAFFIC_LIMIT_STATUS
+from api.models.connector import DEFAULT_ROUTING_WEIGHT, DEFAULT_TRAFFIC_LIMIT_STATUS, RoutingConfig
 from api.models.location import LocationTarget
 from api.models.project import Project
 from api.models.proxy import Proxy, ProxyStatus
@@ -117,6 +117,16 @@ class AvoidedSite(NamedTuple):
 
     site: str
     session_exit: str | None = None
+
+
+class UdpEndpoint(NamedTuple):
+    """Where a UDP association's vendor leg goes: the vendor's SOCKS5 port on the host of the selected row, with the
+    row's vendor session as the username the port takes."""
+
+    host: str
+    port: int
+    username: str
+    password: str
 
 
 class Router:
@@ -236,6 +246,8 @@ class Router:
         exclude: frozenset[str] | None = None,
         exclude_connectors: frozenset[str] | None = None,
         pinned_proxy_id: str | None = None,
+        *,
+        udp: bool = False,
     ) -> Proxy | None:
         """The proxy for one request of the project, credentials filled in; None when nothing serves it.
 
@@ -251,11 +263,19 @@ class Router:
             exclude_connectors: connectors whose proxies are all dropped the same way (preflight's retry after a vendor's 4xx).
             pinned_proxy_id: the client's ``-prxy-``: that proxy when it is eligible, else None, whatever the strategy
                 and the session's binding say.
+            udp: a UDP association: only connectors that take UDP serve it, and a session held to a connector that
+                does not gets None (:meth:`held_without_udp`) rather than a move its TCP would follow.
         """
         if pinned_proxy_id is None and await self._is_sticky_quarantine_blocked(project_id, session_id):
             return None
         target = location or None
         snapshot = self._snapshot
+        if (
+            udp
+            and pinned_proxy_id is None
+            and await self._held_without_udp(snapshot, project_id, session_id) is not None
+        ):
+            return None
         reputation = self._site_reputation(snapshot, project_id, target_host, target)
         if pinned_proxy_id is None and (
             await self._sticky_avoid_hold(snapshot, project_id, session_id, reputation) is not None
@@ -265,6 +285,7 @@ class Router:
         routable = self._eligible_proxies(
             snapshot, project_id, target_host, target,
             include_quarantined=False, pinned_proxy_id=pinned_proxy_id, avoided=reputation.avoided, left_out=avoided,
+            udp=udp,
         )
         if (
             not routable
@@ -272,14 +293,14 @@ class Router:
             and target is not None
             and target.country
             and not target.below_country
-            and await self._await_country_group(snapshot, project_id, target_host, target.country)
+            and await self._await_country_group(snapshot, project_id, target_host, target.country, udp=udp)
         ):
             snapshot = self._snapshot
             reputation = self._site_reputation(snapshot, project_id, target_host, target)
             avoided.clear()
             routable = self._eligible_proxies(
                 snapshot, project_id, target_host, target,
-                include_quarantined=False, avoided=reputation.avoided, left_out=avoided,
+                include_quarantined=False, avoided=reputation.avoided, left_out=avoided, udp=udp,
             )
         if exclude:
             routable = [proxy for proxy in routable if proxy.id not in exclude]
@@ -308,6 +329,8 @@ class Router:
         session_id: str | None = None,
         location: LocationTarget | None = None,
         pinned_proxy_id: str | None = None,
+        *,
+        udp: bool = False,
     ) -> bool:
         """Whether a request found nothing because of rate-limit quarantines (429), not because nothing serves it (502).
 
@@ -319,7 +342,8 @@ class Router:
         snapshot = self._snapshot
         target = location or None
         candidates = self._eligible_proxies(
-            snapshot, project_id, target_host, target, include_quarantined=True, pinned_proxy_id=pinned_proxy_id
+            snapshot, project_id, target_host, target,
+            include_quarantined=True, pinned_proxy_id=pinned_proxy_id, udp=udp,
         )
         return bool(candidates) and all(self._is_quarantined(snapshot, proxy.id) for proxy in candidates)
 
@@ -330,6 +354,8 @@ class Router:
         session_id: str | None = None,
         location: LocationTarget | None = None,
         pinned_proxy_id: str | None = None,
+        *,
+        udp: bool = False,
     ) -> AvoidedSite | None:
         """Why a request found nothing, when exit reputation is why (a 502): every row that would serve it is avoided
         for its site, or the session is held to its row avoided there, whose exit IP it names; None otherwise.
@@ -347,7 +373,8 @@ class Router:
             if held is not None:
                 return AvoidedSite(reputation.site, held.static_exit_ip)
         candidates = self._eligible_proxies(
-            snapshot, project_id, target_host, target, include_quarantined=False, pinned_proxy_id=pinned_proxy_id
+            snapshot, project_id, target_host, target,
+            include_quarantined=False, pinned_proxy_id=pinned_proxy_id, udp=udp,
         )
         if candidates and all(proxy.id in reputation.avoided for proxy in candidates):
             return AvoidedSite(reputation.site)
@@ -359,6 +386,8 @@ class Router:
         target_host: str | None = None,
         location: LocationTarget | None = None,
         pinned_proxy_id: str | None = None,
+        *,
+        udp: bool = False,
     ) -> int | None:
         """The status to answer with when only connectors over their traffic limit could serve the request.
 
@@ -368,12 +397,13 @@ class Router:
         snapshot = self._snapshot
         target = location or None
         if self._eligible_proxies(
-            snapshot, project_id, target_host, target, include_quarantined=True, pinned_proxy_id=pinned_proxy_id
+            snapshot, project_id, target_host, target,
+            include_quarantined=True, pinned_proxy_id=pinned_proxy_id, udp=udp,
         ):
             return None
         held_back = self._eligible_proxies(
             snapshot, project_id, target_host, target,
-            include_quarantined=True, include_traffic_blocked=True, pinned_proxy_id=pinned_proxy_id,
+            include_quarantined=True, include_traffic_blocked=True, pinned_proxy_id=pinned_proxy_id, udp=udp,
         )
         statuses: set[int] = set()
         for connector_id in {proxy.connector_id for proxy in held_back}:
@@ -383,6 +413,39 @@ class Router:
         if not statuses:
             return None
         return statuses.pop() if len(statuses) == 1 else DEFAULT_TRAFFIC_LIMIT_STATUS
+
+    async def held_without_udp(self, project_id: str, session_id: str | None) -> str | None:
+        """The name of the connector the session is held to when it takes no UDP, which refuses the session's UDP
+        request; None when the session is held nowhere, or where UDP goes."""
+        view = await self._held_without_udp(self._snapshot, project_id, session_id)
+        return view.connector.name if view is not None else None
+
+    def has_udp_connector(self, project_id: str, location: LocationTarget | None = None) -> bool:
+        """Whether a connector that may serve ``location`` takes UDP, taking requests now or not: one reserving its
+        country when any does, else any of the project's. Without one, UDP requests for it are refused by design rather
+        than for want of a proxy."""
+        snapshot = self._snapshot
+        country = location.country if location is not None else None
+        views = self._reserved_for(snapshot, project_id, None, country) or snapshot.connector_views(project_id)
+        return any(view.takes_udp for view in views)
+
+    def takes_udp(self, connector_id: str) -> bool:
+        """Whether the connector takes UDP in the snapshot in force, which a running association asks at each flush."""
+        view = self._snapshot.connector_view(connector_id)
+        return view is not None and view.takes_udp
+
+    def udp_domain_filter(self, connector_id: str) -> RoutingConfig | None:
+        """The connector's routing config in the snapshot in force when it lists domains to block, which a running
+        association checks its QUIC connections' site names against; None without a blacklist."""
+        view = self._snapshot.connector_view(connector_id)
+        routing = view.routing if view is not None else None
+        return routing if routing is not None and routing.domain_blacklist else None
+
+    def hold_session(self, project_id: str, session_id: str, proxy_id: str) -> None:
+        """Keep the session's binding to ``proxy_id`` fresh, as a request through it would: a live association's, so a
+        session that moved to HTTP/3 keeps its proxy for its next TCP request. A binding a TCP request moved to another
+        proxy meanwhile is left as it is."""
+        self.strategy_for_project(project_id).keep(session_id, proxy_id, redis_client=self._redis, project_id=project_id)
 
     # --- Previews ---------------------------------------------------------------------------
 
@@ -523,6 +586,11 @@ class Router:
     # A state or city below the country is served only by dynamic-sessions
     # gateways whose descriptor renders it and by fixed exits whose known
     # region and city match; nothing is provisioned for it.
+    # A UDP association is served only by connectors that take UDP
+    # (``ConnectorView.takes_udp``). A reservation holds for it as for TCP:
+    # a country reserved only by connectors that take no UDP takes no
+    # association, so a session's UDP never leaves from another exit than
+    # its TCP.
 
     def _enabled_connectors(
         self,
@@ -532,9 +600,10 @@ class Router:
         country: str | None = None,
         *,
         include_traffic_blocked: bool = False,
+        udp: bool = False,
     ) -> list[ConnectorView]:
-        """The project's connectors that take requests and let ``target_host`` through; only those holding ``country``
-        for the host when any do.
+        """The project's connectors that take requests and let ``target_host`` through, and UDP for ``udp``; only those
+        holding ``country`` for the request when any do.
 
         A connector held back by its traffic limit is left out unless
         ``include_traffic_blocked`` asks for it, to tell "over the limit" from
@@ -544,7 +613,7 @@ class Router:
         return [
             view
             for view in views
-            if self._takes(snapshot, view, target_host, include_traffic_blocked=include_traffic_blocked)
+            if self._takes(snapshot, view, target_host, include_traffic_blocked=include_traffic_blocked, udp=udp)
         ]
 
     @staticmethod
@@ -562,12 +631,19 @@ class Router:
 
     @staticmethod
     def _takes(
-        snapshot: RoutingSnapshot, view: ConnectorView, target_host: str | None, *, include_traffic_blocked: bool
+        snapshot: RoutingSnapshot,
+        view: ConnectorView,
+        target_host: str | None,
+        *,
+        include_traffic_blocked: bool,
+        udp: bool = False,
     ) -> bool:
-        """Whether the connector takes requests and lets ``target_host`` through, as ``_enabled_connectors`` keeps it."""
+        """Whether the connector takes requests, lets ``target_host`` through and, for ``udp``, takes UDP, as
+        ``_enabled_connectors`` keeps it."""
         return (
             view.takes_requests
             and (not target_host or view.allows_host(target_host))
+            and (not udp or view.takes_udp)
             and (include_traffic_blocked or not snapshot.is_traffic_blocked(view.connector.id))
         )
 
@@ -583,8 +659,10 @@ class Router:
         pinned_proxy_id: str | None = None,
         avoided: frozenset[str] = frozenset(),
         left_out: Counter[str] | None = None,
+        udp: bool = False,
     ) -> list[Proxy]:
-        """Healthy proxies a request for ``target`` may use, after domain and location filtering and the project's rules.
+        """Healthy proxies a request for ``target`` may use, after domain, UDP and location filtering and the project's
+        rules.
 
         A state or city keeps the dynamic gateways that render it and the fixed exits known to be there. A pinned
         request keeps its one proxy, if that one passes. ``avoided`` rows, those exit reputation keeps away from the
@@ -597,12 +675,12 @@ class Router:
             return self._pinned(
                 snapshot, project_id, target_host, target, rules, pinned_proxy_id,
                 include_quarantined=include_quarantined, include_traffic_blocked=include_traffic_blocked,
-                avoided=avoided,
+                avoided=avoided, udp=udp,
             )
         excluded = self._excluded(snapshot, include_quarantined=include_quarantined)
         eligible: list[Proxy] = []
         for view in self._enabled_connectors(
-            snapshot, project_id, target_host, wanted, include_traffic_blocked=include_traffic_blocked
+            snapshot, project_id, target_host, wanted, include_traffic_blocked=include_traffic_blocked, udp=udp
         ):
             for proxy in view.candidates(wanted or None, rules):
                 if proxy.id in excluded:
@@ -628,6 +706,7 @@ class Router:
         include_quarantined: bool,
         include_traffic_blocked: bool,
         avoided: frozenset[str],
+        udp: bool,
     ) -> list[Proxy]:
         """The pinned proxy alone, looked up by id, when it passes every check ``_eligible_proxies`` makes; else nothing.
 
@@ -637,7 +716,7 @@ class Router:
         view = snapshot.connector_view(proxy.connector_id) if proxy is not None else None
         if proxy is None or view is None or view.connector.project_id != project_id:
             return []
-        if not self._takes(snapshot, view, target_host, include_traffic_blocked=include_traffic_blocked):
+        if not self._takes(snapshot, view, target_host, include_traffic_blocked=include_traffic_blocked, udp=udp):
             return []
         country = target.country if target is not None else None
         reserved = self._reserved_for(snapshot, project_id, target_host, country)
@@ -747,24 +826,27 @@ class Router:
     # --- On-demand country groups -----------------------------------------------------------
 
     def _on_demand_pools(
-        self, snapshot: RoutingSnapshot, project_id: str, target_host: str | None, country: str
+        self, snapshot: RoutingSnapshot, project_id: str, target_host: str | None, country: str, *, udp: bool = False
     ) -> list[ConnectorView]:
-        """The "All countries" pools holding no row of a ``country`` slot group: the misses the feed may fill."""
+        """The "All countries" pools holding no row of a ``country`` slot group, and taking UDP for ``udp``: the misses
+        the feed may fill."""
         return [
             view
-            for view in self._enabled_connectors(snapshot, project_id, target_host, country)
+            for view in self._enabled_connectors(snapshot, project_id, target_host, country, udp=udp)
             if view.accepts_request_country and view.names_country(country) and not view.has_geo_group(country)
         ]
 
     async def _await_country_group(
-        self, snapshot: RoutingSnapshot, project_id: str, target_host: str | None, country: str
+        self, snapshot: RoutingSnapshot, project_id: str, target_host: str | None, country: str, *, udp: bool
     ) -> bool:
         """Ask for the missing slot groups of ``country`` and wait for one to arrive; whether one did.
 
         Requests that miss a group while an ask for it stands share the ask and its outcome, and one that failed refuses
-        them all at once.
+        them all at once. A UDP request asks only for groups of pools that take UDP.
         """
-        pools = [view.connector.id for view in self._on_demand_pools(snapshot, project_id, target_host, country)]
+        pools = [
+            view.connector.id for view in self._on_demand_pools(snapshot, project_id, target_host, country, udp=udp)
+        ]
         if not pools:
             return False
         try:
@@ -861,6 +943,36 @@ class Router:
             return None
         strategy.hold(session_id, bound, redis_client=self._redis, project_id=project_id)
         return proxy
+
+    async def _held_without_udp(
+        self, snapshot: RoutingSnapshot, project_id: str, session_id: str | None
+    ) -> ConnectorView | None:
+        """The connector of the row the project's strategy holds the session to, when that connector takes no UDP.
+
+        A UDP request then fails, and the binding stays as it is: moving the session to a connector that takes UDP would
+        move its TCP exit too. As for the other holds, a row that is unhealthy or retired holds none.
+        """
+        if session_id is None:
+            return None
+        strategy = self.strategy_for_project(project_id)
+        bound = await strategy.held_proxy(session_id, redis_client=self._redis, project_id=project_id)
+        proxy = snapshot.proxy(bound) if bound else None
+        if proxy is None or proxy.status != ProxyStatus.HEALTHY or self._exclusions.is_retired(proxy.id):
+            return None
+        view = snapshot.connector_view(proxy.connector_id)
+        return view if view is not None and not view.takes_udp else None
+
+    def udp_endpoint(self, proxy: Proxy) -> UdpEndpoint:
+        """Where the UDP association through ``proxy``, as selected (rendered on a dynamic gateway), goes to the vendor.
+
+        Raises:
+            ValueError: the connector takes no UDP now, or the vendor username would pass the 255 bytes SOCKS5 takes.
+        """
+        view = self._snapshot.connector_view(proxy.connector_id)
+        udp = view.udp if view is not None and view.takes_udp else None
+        if udp is None:
+            raise ValueError(f"The connector of proxy {proxy.id} takes no UDP")
+        return UdpEndpoint(proxy.host, udp.port, udp.vendor_username(proxy.username or ""), proxy.password or "")
 
     def render_session(
         self, proxy: Proxy, project_id: str, session_id: str, location: LocationTarget | None, generation: int

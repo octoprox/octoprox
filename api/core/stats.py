@@ -14,6 +14,10 @@ from api.core.timing import Step
 # ``Settings.host_metrics_max_hosts``). Not a valid hostname, so it cannot
 # collide with a real destination.
 HOST_OVERFLOW = "(other)"
+# The row a UDP association's QUIC connections (HTTP/3) count under while
+# their site name is unknown: neither their SOCKS5 header nor their ClientHello
+# named one. Not a valid hostname either.
+HOST_HTTP3 = "(http/3)"
 
 # Longest host the history table stores; anything longer is not a hostname
 # and is folded into the overflow row rather than truncated into a lookalike.

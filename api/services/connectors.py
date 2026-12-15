@@ -65,6 +65,7 @@ if TYPE_CHECKING:
     from api.jobs.queue import JobQueue
     from api.models.credential import Credential
     from api.providers.registry import ProviderRegistry
+    from api.providers.sdk.descriptor import UdpRelay
 
 logger = structlog.get_logger()
 
@@ -121,9 +122,11 @@ class ConnectorService:
                 rate_limit_config=_given(validate_rate_limit_config, data.rate_limit_config),
                 traffic_config=_given(validate_traffic_config, data.traffic_config),
                 health_check_config=_given(validate_health_check_config, data.health_check_config),
+                udp_enabled=data.udp_enabled,
                 enabled=data.enabled,
             )
             self._check_countries(connector, credential)
+            self._check_udp(connector, credential)
             try:
                 await ConnectorRepository(session).create(connector)
                 masked = self._registry.audit_masked("connector", connector.credential_type)
@@ -162,6 +165,8 @@ class ConnectorService:
                 changes["traffic_config"] = validated(validate_traffic_config, data.traffic_config)
             if data.health_check_config is not None:
                 changes["health_check_config"] = validated(validate_health_check_config, data.health_check_config)
+            if data.udp_enabled is not None:
+                changes["udp_enabled"] = data.udp_enabled
             if data.enabled is not None:
                 changes["enabled"] = data.enabled
             return await self._apply(session, current, credential, changes, actor)
@@ -179,13 +184,15 @@ class ConnectorService:
         rate_limit: dict[str, Any] | Literal["off"] | None = None,
         health_check_interval: int | Literal["default"] | None = None,
         traffic: dict[str, Any] | None = None,
+        udp_enabled: bool | None = None,
     ) -> ConnectorAdjustment:
         """Set the settings given on a connector of the project, as an edit does; those left None stay as they are.
 
         ``max_proxies`` and ``countries`` go to the provider config keys the connector's type keeps them under. A
         ``rate_limit`` and ``traffic`` are merged into the ones it has, ``"off"`` removing the rate limit; a
-        ``health_check_interval`` of ``"default"`` leaves the interval to the install. Nothing is written, recorded or
-        asked for when none would change; a connector being deleted takes none.
+        ``health_check_interval`` of ``"default"`` leaves the interval to the install; ``udp_enabled`` turns HTTP/3
+        (UDP) on or off. Nothing is written, recorded or asked for when none would change; a
+        connector being deleted takes none.
         """
         async with self._session_factory() as session:
             current, credential = await self._editable(session, project_id, connector_id)
@@ -204,11 +211,17 @@ class ConnectorService:
                 "traffic_config": current.traffic_config
                 if traffic is None
                 else validated(validate_traffic_config, {**current.traffic_config, **traffic}),
+                "udp_enabled": current.udp_enabled if udp_enabled is None else udp_enabled,
             }
             changes = {key: value for key, value in settings.items() if value != getattr(current, key)}
             after = await self._apply(session, current, credential, changes, actor) if changes else current
         return ConnectorAdjustment(
-            current, after, self._registry.is_cloud(current.credential_type), size_key, country_key
+            current,
+            after,
+            self._registry.is_cloud(current.credential_type),
+            size_key,
+            country_key,
+            self._udp_relay(after, credential),
         )
 
     async def set_country(
@@ -379,6 +392,10 @@ class ConnectorService:
         if changes.keys() & {"config", "routing_config", "credential_id"}:
             # Only an edit of what the check reads, so a connector stored unreadable can still be disabled or renamed.
             self._check_countries(edited, credential)
+        if changes.get("udp_enabled") and not current.udp_enabled:
+            # Only an edit turning HTTP/3 on: a switch left on (given again or not) without a relay carries no UDP, so
+            # other edits pass.
+            self._check_udp(edited, credential)
         # Proxies quarantined under the old rate limit are released (read now, lifted after the commit).
         lifted = (
             [proxy.id for proxy in await ProxyRepository(session).get_by_connector(connector_id)]
@@ -457,6 +474,56 @@ class ConnectorService:
                 routing.check_countries(self._declared(connector, credential))
         except ValueError as exc:
             raise InvalidConfigError(str(exc)) from None
+
+    def _check_udp(self, connector: Connector, credential: Credential | None) -> None:
+        """Refuse HTTP/3 (UDP) on a connector that cannot relay UDP: only a proxy type whose provider YAML declares a
+        UDP relay can, with a port that renders to one from the connector's settings."""
+        if not connector.udp_enabled:
+            return
+        reason = self._without_udp(connector, credential)
+        if reason is not None:
+            raise InvalidConfigError(
+                f"{connector.name} cannot take HTTP/3 (UDP): {reason}. "
+                "Only vendor connectors with sessions whose provider YAML declares a UDP relay (udp) can."
+            )
+        try:
+            provider = self._registry.descriptor_provider(connector, credential)
+            if provider is not None:
+                provider.udp_relay()
+        except ValueError as exc:
+            raise InvalidConfigError(f"{connector.name} cannot take HTTP/3 (UDP): {error_text(exc)}.") from None
+
+    def _udp_relay(self, connector: Connector, credential: Credential | None) -> UdpRelay | None:
+        """The UDP relay the connector's proxy type of sessions declares, rendered for it; None when it declares none or
+        it does not render."""
+        if self._without_udp(connector, credential) is not None:
+            return None
+        try:
+            provider = self._registry.descriptor_provider(connector, credential)
+            return provider.udp_relay() if provider is not None else None
+        except ValueError:
+            return None
+
+    def _without_udp(self, connector: Connector, credential: Credential | None) -> str | None:
+        """Why the connector cannot relay UDP; None for a proxy type of sessions whose provider YAML declares a relay."""
+        ptype = self._registry.get(connector.credential_type)
+        if ptype is None:
+            return "its provider type is not installed"
+        if ptype.cloud:
+            return "its cloud instances run Squid, which relays no UDP"
+        if ptype.descriptor is None:
+            return "it is a static connector"
+        try:
+            spec = ptype.descriptor.resolve_proxy_type(credential.config if credential else {}, connector.config)
+        except ValueError as exc:
+            return f"its proxy type could not be read ({error_text(exc)})"
+        if spec.mode == "port":
+            return "each port of its proxy type is its own exit, so one UDP port would reach another"
+        if spec.mode == "list":
+            return "its proxies come from the vendor's list, each its own endpoint"
+        if spec.udp is None:
+            return "its provider's YAML declares no UDP relay for its proxy type"
+        return None
 
     def _declared(self, connector: Connector, credential: Credential | None) -> list[str]:
         """The countries the connector lists, as routing reads them."""

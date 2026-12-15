@@ -20,6 +20,8 @@ from api.core.roles import JobKind, Role
 from api.core.stats import FailureKind
 from api.core.telemetry import Telemetry
 from api.core.timing import Step
+from api.core.udp_relay import AssociateRefusal, NameSource
+from api.core.udp_relay import DropReason as UdpDropReason
 from api.db.streams import FullRead
 from api.gateway.latency import RequestLatencies
 from api.models.exit_reports import DropReason, ExitVerdict
@@ -240,6 +242,22 @@ class TestApi:
 
         assert not {name for name in names(samples) if name.startswith("octoprox_api_")}
 
+    def test_the_http3_echo_by_outcome(self) -> None:
+        samples, types = scrape(
+            snapshot_of(Role.ECHO, h3_echo={"served": 4, "handshake_failed": 1, "trusted_peer": 0})
+        )
+
+        assert {
+            outcome: value(samples, "octoprox_api_h3_echo_total", outcome=outcome)
+            for outcome in ("served", "handshake_failed", "trusted_peer")
+        } == {"served": 4, "handshake_failed": 1, "trusted_peer": 0}
+        assert types["octoprox_api_h3_echo"] == "counter"
+
+    def test_no_http3_echo_family_without_the_http3_echo(self) -> None:
+        samples, _ = scrape(snapshot_of(Role.ECHO))
+
+        assert "octoprox_api_h3_echo_total" not in names(samples)
+
 
 class TestGateway:
     def test_traffic_feed_preflight_exclusions_buffers_and_databases(self) -> None:
@@ -309,6 +327,92 @@ class TestGateway:
         samples, _ = scrape(snapshot_of(Role.GATEWAY, gateway=gateway_section()))
 
         assert not {name for name in names(samples) if name.startswith("octoprox_gateway_tunnel")}
+
+    def test_the_udp_relay(self) -> None:
+        section = gateway_section(
+            udp_associations=2,
+            udp_associate_setups=5,
+            udp_associate_seconds=1.5,
+            udp_associate_refused={"no_udp_connector": 3},
+            udp_bytes={"sent": 1200, "received": 9000},
+            udp_datagrams={"sent": 4, "received": 7},
+            udp_dropped={"source": 1, "domain": 4},
+            udp_connections={"header": 7, "handshake": 2},
+            udp_lookups={"pinned": 5},
+            udp_rcvbuf_errors=6,
+            h3_echo={"ok": 9, "error_status": 0, "handshake_failed": 2, "failed": 0, "timeout": 1},
+            connect_udp_refused=3,
+        )
+
+        samples, types = scrape(snapshot_of(Role.GATEWAY, gateway=section))
+
+        assert value(samples, "octoprox_gateway_udp_associations") == 2
+        assert value(samples, "octoprox_gateway_udp_associate_seconds_count") == 5
+        assert value(samples, "octoprox_gateway_udp_associate_seconds_sum") == 1.5
+        assert value(samples, "octoprox_gateway_udp_associate_refused_total", reason="no_udp_connector") == 3
+        assert value(samples, "octoprox_gateway_udp_bytes_total", direction="sent") == 1200
+        assert value(samples, "octoprox_gateway_udp_bytes_total", direction="received") == 9000
+        assert value(samples, "octoprox_gateway_udp_datagrams_total", direction="sent") == 4
+        assert value(samples, "octoprox_gateway_udp_datagrams_total", direction="received") == 7
+        assert value(samples, "octoprox_gateway_udp_dropped_total", reason="source") == 1
+        assert value(samples, "octoprox_gateway_udp_dropped_total", reason="domain") == 4
+        # Labelled by where each QUIC connection's site name came from; the label is called name.
+        connections = {
+            dict(labels)["name"]: count
+            for (metric, labels), count in samples.items()
+            if metric == "octoprox_gateway_udp_connections_total"
+        }
+        assert connections == {"header": 7, "handshake": 2, "unknown": 0}
+        assert value(samples, "octoprox_gateway_udp_lookups_total", result="pinned") == 5
+        assert value(samples, "octoprox_gateway_udp_lookups_total", result="fallback") == 0
+        assert value(samples, "octoprox_gateway_udp_rcvbuf_errors_total") == 6
+        assert value(samples, "octoprox_gateway_connect_udp_refused_total") == 3
+        assert {
+            outcome: value(samples, "octoprox_gateway_h3_echo_total", outcome=outcome)
+            for outcome in ("ok", "error_status", "handshake_failed", "failed", "timeout")
+        } == {"ok": 9, "error_status": 0, "handshake_failed": 2, "failed": 0, "timeout": 1}
+        assert types["octoprox_gateway_udp_associate_seconds"] == "summary"
+        assert types["octoprox_gateway_udp_associations"] == "gauge"
+        assert types["octoprox_gateway_h3_echo"] == "counter"
+        assert types["octoprox_gateway_connect_udp_refused"] == "counter"
+
+    def test_every_udp_series_exists_from_the_first_scrape(self) -> None:
+        """A gateway that relayed nothing yet; the kernel's receive-buffer drops are left out where it does not say."""
+        samples, _ = scrape(snapshot_of(Role.GATEWAY, gateway=gateway_section()))
+
+        def labelled(name: str, label: str) -> dict[str, float]:
+            return {dict(labels)[label]: count for (each, labels), count in samples.items() if each == name}
+
+        assert labelled("octoprox_gateway_udp_associate_refused_total", "reason") == dict.fromkeys(
+            [reason.value for reason in AssociateRefusal], 0
+        )
+        assert labelled("octoprox_gateway_udp_dropped_total", "reason") == dict.fromkeys(
+            [reason.value for reason in UdpDropReason], 0
+        )
+        assert labelled("octoprox_gateway_udp_connections_total", "name") == dict.fromkeys(
+            [source.value for source in NameSource], 0
+        )
+        assert labelled("octoprox_gateway_udp_lookups_total", "result") == {"pinned": 0, "fallback": 0}
+        for name in ("octoprox_gateway_udp_bytes_total", "octoprox_gateway_udp_datagrams_total"):
+            assert labelled(name, "direction") == {"sent": 0, "received": 0}
+        assert value(samples, "octoprox_gateway_udp_associations") == 0
+        assert value(samples, "octoprox_gateway_udp_associate_seconds_count") == 0
+        assert value(samples, "octoprox_gateway_connect_udp_refused_total") == 0
+        assert "octoprox_gateway_udp_rcvbuf_errors_total" not in names(samples)
+        # No association was checked over HTTP/3 yet.
+        assert "octoprox_gateway_h3_echo_total" not in names(samples)
+
+    def test_a_gateway_whose_relay_is_off_counts_its_refusals_alone(self) -> None:
+        samples, _ = scrape(snapshot_of(Role.GATEWAY, gateway=gateway_section(udp_associate_refused={"relay_off": 4})))
+
+        refused = {
+            dict(labels)["reason"]: count
+            for (metric, labels), count in samples.items()
+            if metric == "octoprox_gateway_udp_associate_refused_total"
+        }
+        assert refused == {**dict.fromkeys([reason.value for reason in AssociateRefusal], 0), "relay_off": 4}
+        assert value(samples, "octoprox_gateway_udp_associations") == 0
+        assert value(samples, "octoprox_gateway_udp_bytes_total", direction="sent") == 0
 
     def test_latency_and_its_steps_as_histograms_by_connector_and_outcome(self) -> None:
         latencies = RequestLatencies()
@@ -544,6 +648,7 @@ def test_the_families_render_a_section_at_a_time_in_order() -> None:
         tasks=[WorkerTask(name="feed_builder", state="running")],
         streams={"changes": StreamState(position=COMPILED_THROUGH, lag_seconds=0.0, entries=1)},
         api=ApiSnapshot(pool_size=5),
+        h3_echo={"served": 1},
         gateway=gateway_section(),
         controller=controller_section(leading=True),
         worker=WorkerSnapshot(jobs={JobKind.HEALTH: JobKindStats(runs=1)}),

@@ -3,7 +3,9 @@
 
 """Configuration management for Octoprox."""
 
+import ipaddress
 import os
+import re
 import socket
 import uuid
 from functools import lru_cache
@@ -77,6 +79,14 @@ def _load_yaml_config(config_path: Path) -> dict[str, Any]:
             flat_config["health_check_concurrency"] = proxy_cfg["health_check"].get("concurrency")
         if "connection" in proxy_cfg:
             flat_config["connection_timeout"] = proxy_cfg["connection"].get("timeout_seconds")
+        if "proxy_protocol" in proxy_cfg:
+            flat_config["proxy_protocol_enabled"] = (proxy_cfg["proxy_protocol"] or {}).get("enabled")
+        if "udp_relay" in proxy_cfg:
+            udp_cfg = proxy_cfg["udp_relay"] or {}
+            flat_config["udp_relay_enabled"] = udp_cfg.get("enabled")
+            flat_config["udp_relay_advertise_host"] = udp_cfg.get("advertise_host")
+            flat_config["udp_relay_port_range"] = udp_cfg.get("port_range")
+            flat_config["udp_relay_max_sockets"] = udp_cfg.get("max_sockets")
         if "ip_refresh_interval" in proxy_cfg:
             flat_config["ip_refresh_interval"] = proxy_cfg["ip_refresh_interval"]
         if "geo_lookup" in proxy_cfg:
@@ -95,6 +105,12 @@ def _load_yaml_config(config_path: Path) -> dict[str, Any]:
             echo_cfg = geo_cfg["echo"] or {}
             flat_config["geo_echo_enabled"] = echo_cfg.get("enabled")
             flat_config["geo_echo_trusted_proxies"] = echo_cfg.get("trusted_proxies")
+            http3_cfg = echo_cfg.get("http3") or {}
+            flat_config["geo_echo_http3_port"] = http3_cfg.get("port")
+            flat_config["geo_echo_http3_cert_path"] = http3_cfg.get("cert_path")
+            flat_config["geo_echo_http3_key_path"] = http3_cfg.get("key_path")
+            flat_config["geo_echo_http3_advertise"] = http3_cfg.get("advertise")
+            flat_config["geo_echo_http3_max_age"] = http3_cfg.get("max_age_seconds")
         if "observations" in geo_cfg:
             obs_cfg = geo_cfg["observations"] or {}
             flat_config["geo_observation_publish_interval"] = obs_cfg.get("publish_interval_seconds")
@@ -450,6 +466,37 @@ class Settings(BaseSettings):
             )
         return v
 
+    @field_validator("geo_echo_http3_advertise")
+    @classmethod
+    def _check_geo_echo_http3_advertise(cls, v: str) -> str:
+        # Written between quotes into every /echo answer's Alt-Svc header, so nothing but a host and a port; the host
+        # (empty for the echo's own) in labels of 1 to 63 characters, as a SOCKS5 header can name it.
+        v = v.strip()
+        match = re.fullmatch(r"(?:(?:[A-Za-z0-9-]{1,63}\.)*[A-Za-z0-9-]{1,63}|\[[0-9A-Fa-f:.]+\])?:([0-9]{1,5})", v)
+        if v and (match is None or not 1 <= int(match.group(1)) <= 65535):
+            raise ValueError("geo_echo_http3_advertise is an optional host and a port, such as :8443 or echo.example.com:8443")
+        return v
+
+    @field_validator("udp_relay_advertise_host")
+    @classmethod
+    def _check_udp_relay_advertise_host(cls, v: str) -> str:
+        # The reply names it as an IPv4 address (ATYP 1), the only kind every client takes.
+        v = v.strip()
+        if v:
+            try:
+                ipaddress.IPv4Address(v)
+            except ValueError:
+                raise ValueError("udp_relay_advertise_host is an IPv4 address, such as 203.0.113.10") from None
+        return v
+
+    @field_validator("udp_relay_port_range")
+    @classmethod
+    def _check_udp_relay_port_range(cls, v: str) -> str:
+        v = v.strip()
+        if v and _port_range(v) is None:
+            raise ValueError("udp_relay_port_range is first-last, ports 1 to 65535 in order, such as 40000-40099")
+        return v
+
     @field_validator("worker_jobs", mode="before")
     @classmethod
     def _split_worker_jobs(cls, v: Any) -> Any:
@@ -500,6 +547,27 @@ class Settings(BaseSettings):
             parts = urlsplit(self.proxy_public_url)
             return "https" if parts.scheme == "https" else "http", parts.hostname, parts.port
         return "http", None, self.proxy_port
+
+    @property
+    def udp_relay_ports(self) -> tuple[int, int] | None:
+        """The first and last port of ``udp_relay_port_range``; None for ports the kernel picks."""
+        return _port_range(self.udp_relay_port_range)
+
+    @property
+    def geo_echo_http3_on(self) -> bool:
+        """Whether /echo also answers HTTP/3: echo on, with an HTTP/3 port, a certificate and a key set."""
+        return bool(
+            self.geo_echo_enabled
+            and self.geo_echo_http3_port
+            and self.geo_echo_http3_cert_path
+            and self.geo_echo_http3_key_path
+        )
+
+    @property
+    def geo_echo_http3_alt_svc(self) -> str:
+        """The ``Alt-Svc`` value that advertises the HTTP/3 echo: ``h3`` at the advertised authority for ``ma`` seconds."""
+        authority = self.geo_echo_http3_advertise or f":{self.geo_echo_http3_port}"
+        return f'h3="{authority}"; ma={self.geo_echo_http3_max_age}'
 
     @property
     def mcp_origins(self) -> frozenset[str] | None:
@@ -575,7 +643,54 @@ class Settings(BaseSettings):
         default=50, ge=1, description="How many health checks one worker runs at once"
     )
     connection_timeout: int = Field(default=30)
+    # Behind an L4 front end that replaces the client's address (the bundled cluster's nginx), the front end writes it
+    # in a PROXY protocol header at the start of each connection to the proxy port.
+    proxy_protocol_enabled: bool = Field(
+        default=False,
+        description=(
+            "Require a PROXY protocol version 1 header at the start of every connection to the proxy port and serve "
+            "the client it names; for a front end that sends one on every connection, as the bundled cluster's nginx does"
+        ),
+    )
     ip_refresh_interval: int = Field(default=3600, description="IP refresh interval in seconds for port-based proxies")
+    # The gateway's UDP relay for SOCKS5 UDP ASSOCIATE (HTTP/3): whether it runs, and where its replies tell clients to
+    # send their datagrams. Off unless a deployment turns it on, since only clients that reach the gateway over UDP
+    # with their own address can use it. By default replies name the address the client's control connection reached,
+    # which on Kubernetes is the pod's own IP, and a port the kernel picks; Docker installs name the host's address and
+    # a published range instead.
+    udp_relay_enabled: bool = Field(
+        default=False,
+        description=(
+            "Run this gateway's UDP relay for SOCKS5 UDP ASSOCIATE (HTTP/3), for clients that reach the gateway over "
+            "UDP with their own address; off, an ASSOCIATE is answered as not supported at once, so clients use TCP"
+        ),
+    )
+    udp_relay_advertise_host: str = Field(
+        default="",
+        description=(
+            "The IPv4 address clients reach this gateway's UDP relay at, named in its UDP ASSOCIATE replies; "
+            "empty means the address the client's control connection reached (the pod IP on Kubernetes)"
+        ),
+    )
+    udp_relay_port_range: str = Field(
+        default="",
+        description=(
+            "The UDP ports this gateway's relay binds, first-last such as 40000-40099, one per association, so "
+            "its size caps the associations one gateway holds; empty means ports the kernel picks"
+        ),
+    )
+    # A safety bound, not a throughput limit: an association takes 2-3 sockets (at most 17, plus up to 8 short-lived
+    # ones while site names are looked up), so the default allows some 4,000 associations, past what one gateway
+    # relays, while leaving more than half of Linux's default ephemeral range (32768-60999, 28,232 ports) to the
+    # gateway's DNS lookups and its HTTP/3 echo checks.
+    udp_relay_max_sockets: int = Field(
+        default=12_000,
+        ge=2,
+        description=(
+            "The UDP sockets this gateway's relay may hold at once, client-facing, upstream and lookups' together; at "
+            "the cap a new UDP ASSOCIATE is refused and a datagram that needs a new upstream socket is dropped"
+        ),
+    )
 
     # Exit-location lookup for manually added (static) proxies: a request is
     # made through the proxy to a JSON endpoint reporting the caller's IP and country.
@@ -614,6 +729,33 @@ class Settings(BaseSettings):
     geo_echo_trusted_proxies: list[str] = Field(
         default_factory=list,
         description="CIDRs of load balancers whose X-Forwarded-For the /echo endpoint trusts for the client IP",
+    )
+    # /echo over HTTP/3 (api.geo.echo_h3), on a UDP port of its own with a
+    # certificate for the echo's host, so a gateway can check an exit through
+    # a vendor's UDP relay. While it runs every TCP /echo answer advertises it
+    # in Alt-Svc; while it does not they say "Alt-Svc: clear".
+    geo_echo_http3_port: int = Field(
+        default=0,
+        ge=0,
+        le=65535,
+        description="UDP port /echo also answers HTTP/3 on, with the certificate and key below; 0 turns HTTP/3 off",
+    )
+    geo_echo_http3_cert_path: str = Field(
+        default="",
+        description="PEM certificate (and its chain) the HTTP/3 echo presents; read again within a minute of a change",
+    )
+    geo_echo_http3_key_path: str = Field(
+        default="", description="PEM private key of the HTTP/3 echo's certificate; read again with it"
+    )
+    geo_echo_http3_advertise: str = Field(
+        default="",
+        description=(
+            "Where /echo answers tell clients to reach HTTP/3 (the Alt-Svc authority), such as :8443 or "
+            "echo.example.com:8443; empty means the HTTP/3 port on the same host"
+        ),
+    )
+    geo_echo_http3_max_age: int = Field(
+        default=3600, ge=1, description="Seconds a client may remember that /echo speaks HTTP/3 (the Alt-Svc ma)"
     )
     geo_observation_publish_interval: float = Field(
         default=5.0, description="How often buffered IP observations are appended to the observations stream, in seconds"
@@ -782,6 +924,15 @@ class Settings(BaseSettings):
             dotenv_settings,
             YamlConfigSettingsSource(settings_cls),
         )
+
+
+def _port_range(text: str) -> tuple[int, int] | None:
+    """``first-last`` as its two ports, both from 1 to 65535 and in order; None for anything else, empty included."""
+    match = re.fullmatch(r"([0-9]{1,5})-([0-9]{1,5})", text.strip())
+    if match is None:
+        return None
+    first, last = int(match.group(1)), int(match.group(2))
+    return (first, last) if 1 <= first <= last <= 65535 else None
 
 
 @lru_cache

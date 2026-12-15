@@ -36,6 +36,7 @@ from api.models.credential import Credential, CredentialCreate
 from api.models.project import Project
 from api.models.proxy import Proxy, ProxyStatus
 from api.providers.registry import ProviderRegistry
+from api.providers.sdk.descriptor import UdpRelay
 from api.services.connectors import ConnectorService
 from api.services.credentials import CredentialService
 from api.services.errors import (
@@ -45,13 +46,16 @@ from api.services.errors import (
     WriteRejectedError,
 )
 from tests.conftest import queued_job_keys
+from tests.providers.udp import with_udp
 from tests.services.conftest import (
     ACTOR_NAME,
     AWS,
+    OXYLABS_DYNAMIC,
     OXYLABS_POOL,
     STATIC,
     Connect,
     Executed,
+    Provider,
     Witness,
     announced,
     audit_entries,
@@ -450,6 +454,209 @@ class TestAdjust:
             await connector_service.adjust(project.id, cloud.id, actor, enabled=True)
         with pytest.raises(NotFoundError, match="Connector not found"):
             await connector_service.adjust(other_project.id, static_connector.id, actor, enabled=False)
+
+
+class TestUdp:
+    """HTTP/3 (UDP) on a connector: only a proxy type of sessions whose provider's YAML declares a relay takes it."""
+
+    async def test_an_adjustment_turns_it_on_and_off_with_history_and_shows_the_relay(
+        self,
+        connector_service: ConnectorService,
+        connect: Connect,
+        project: Project,
+        registry: ProviderRegistry,
+        sessions: async_sessionmaker[AsyncSession],
+        redis_client: RedisClient,
+        actor: Actor,
+    ) -> None:
+        with_udp(registry, port=12000, username_suffix="-requireUdp-true")
+        gateway = await connect(project, "Gateway", OXYLABS_DYNAMIC)
+
+        added = await connector_service.adjust(project.id, gateway.id, actor, udp_enabled=True)
+        await redis_client.client.flushdb()
+        same = await connector_service.adjust(project.id, gateway.id, actor, udp_enabled=True)
+        announced_by_same = await announced(redis_client)
+        off = await connector_service.adjust(project.id, gateway.id, actor, udp_enabled=False)
+
+        assert (added.changed, added.before.udp_enabled, added.after.udp_enabled) == (True, False, True)
+        assert added.udp == UdpRelay(port=12000, username_suffix="-requireUdp-true")
+        assert (same.changed, announced_by_same) == (False, [])
+        assert (off.changed, off.after.udp_enabled) == (True, False)
+        assert await stored(sessions, gateway.id) == off.after
+        _created, *edited = await audit_entries(sessions, gateway.id)
+        assert [e.changes for e in edited] == [{"udp_enabled": [False, True]}, {"udp_enabled": [True, False]}]
+
+    async def test_a_pool_takes_it_on_create_and_a_cloud_or_static_connector_is_refused(
+        self,
+        connector_service: ConnectorService,
+        connect: Connect,
+        project: Project,
+        registry: ProviderRegistry,
+        static_connector: Connector,
+        cloud: Connector,
+        sessions: async_sessionmaker[AsyncSession],
+        actor: Actor,
+    ) -> None:
+        with_udp(registry)
+        pool = await connect(project, "Pool", OXYLABS_POOL, udp_enabled=True)
+
+        with pytest.raises(InvalidConfigError, match="AWS cannot take HTTP/3 \\(UDP\\): its cloud instances run Squid"):
+            await connector_service.adjust(project.id, cloud.id, actor, udp_enabled=True)
+        with pytest.raises(InvalidConfigError, match="ISP cannot take HTTP/3 \\(UDP\\): it is a static connector"):
+            await connector_service.update(project.id, static_connector.id, ConnectorUpdate(udp_enabled=True), actor)
+
+        assert pool.udp_enabled
+        assert (await stored(sessions, cloud.id), await stored(sessions, static_connector.id)) == (cloud, static_connector)
+        # Off needs no relay, so any connector takes it.
+        assert (await connector_service.adjust(project.id, cloud.id, actor, udp_enabled=False)).changed is False
+
+    async def test_a_provider_whose_yaml_declares_no_relay_is_refused(
+        self, connector_service: ConnectorService, connect: Connect, project: Project, actor: Actor
+    ) -> None:
+        pool = await connect(project, "Pool", OXYLABS_POOL)
+
+        with pytest.raises(InvalidConfigError) as refused:
+            await connector_service.adjust(project.id, pool.id, actor, udp_enabled=True)
+
+        assert str(refused.value) == (
+            "Pool cannot take HTTP/3 (UDP): its provider's YAML declares no UDP relay for its proxy type. "
+            "Only vendor connectors with sessions whose provider YAML declares a UDP relay (udp) can."
+        )
+        # Its adjustment shows no relay either.
+        assert (await connector_service.adjust(project.id, pool.id, actor, weight=2)).udp is None
+
+    async def test_only_an_edit_turning_it_on_is_checked(
+        self,
+        connector_service: ConnectorService,
+        project: Project,
+        static_connector: Connector,
+        sessions: async_sessionmaker[AsyncSession],
+        actor: Actor,
+    ) -> None:
+        """A connector stored with HTTP/3 on that its kind cannot use (written by hand) takes any other edit, on given
+        again included, and can be turned off; turning it on again is checked."""
+        async with sessions() as session:
+            await ConnectorRepository(session).update(static_connector.model_copy(update={"udp_enabled": True}))
+            await session.commit()
+
+        paused = await connector_service.adjust(project.id, static_connector.id, actor, enabled=False, weight=2)
+        listed = await connector_service.adjust(project.id, static_connector.id, actor, countries=["DE"])
+        renamed = await connector_service.update(
+            project.id, static_connector.id, ConnectorUpdate(name="Renamed", udp_enabled=True), actor
+        )
+        cleared = await connector_service.adjust(project.id, static_connector.id, actor, udp_enabled=False)
+        with pytest.raises(InvalidConfigError, match="it is a static connector"):
+            await connector_service.update(project.id, static_connector.id, ConnectorUpdate(udp_enabled=True), actor)
+
+        assert (paused.after.enabled, paused.after.weight, paused.after.udp_enabled) == (False, 2, True)
+        assert (listed.after.config["countries"], listed.after.udp_enabled) == (["DE"], True)
+        assert (renamed.name, renamed.udp_enabled) == ("Renamed", True)
+        assert (cleared.changed, cleared.after.udp_enabled) == (True, False)
+
+    async def test_a_switch_left_on_after_the_yaml_drops_its_relay_takes_other_edits(
+        self,
+        connector_service: ConnectorService,
+        connect: Connect,
+        project: Project,
+        registry: ProviderRegistry,
+        actor: Actor,
+    ) -> None:
+        """The routing snapshot sends no UDP through a switch without a relay, so only turning it on is refused."""
+        ptype = registry.get("oxylabs")
+        assert ptype is not None and ptype.descriptor is not None
+        with_udp(registry)
+        pool = await connect(project, "Pool", OXYLABS_POOL, udp_enabled=True)
+        registry.register_descriptor(ptype.descriptor, ptype.source, ptype.origin)
+
+        resized = await connector_service.adjust(project.id, pool.id, actor, max_proxies=3)
+        edited = await connector_service.update(
+            project.id,
+            pool.id,
+            ConnectorUpdate(config={**OXYLABS_POOL.connector, "num_proxies": 4}, udp_enabled=True),
+            actor,
+        )
+        await connector_service.adjust(project.id, pool.id, actor, udp_enabled=False)
+        with pytest.raises(InvalidConfigError, match="declares no UDP relay for its proxy type"):
+            await connector_service.update(project.id, pool.id, ConnectorUpdate(udp_enabled=True), actor)
+
+        assert (resized.after.config["num_proxies"], resized.after.udp_enabled, resized.udp) == (3, True, None)
+        assert (edited.config["num_proxies"], edited.udp_enabled) == (4, True)
+
+
+    async def test_the_port_rendered_for_the_connector_shows_and_one_that_is_no_port_is_refused_on_turning_on(
+        self,
+        connector_service: ConnectorService,
+        connect: Connect,
+        project: Project,
+        registry: ProviderRegistry,
+        sessions: async_sessionmaker[AsyncSession],
+        actor: Actor,
+    ) -> None:
+        """The YAML gives the port as a connector field with a default; a value that is no port takes no UDP."""
+        with_udp(registry, port="{connector.udp_port|or:1080}", connector_fields=[UDP_PORT_FIELD])
+        default = await connect(project, "Default", OXYLABS_DYNAMIC)
+        own = await connect(project, "Own", _with_udp_port(10800))
+        wrong = await connect(project, "Wrong", _with_udp_port(70000))
+
+        shown = [await connector_service.adjust(project.id, c.id, actor, udp_enabled=True) for c in (default, own)]
+        with pytest.raises(InvalidConfigError) as refused:
+            await connector_service.adjust(project.id, wrong.id, actor, udp_enabled=True)
+        created = ConnectorCreate(name="New", credential_id=wrong.credential_id, config=wrong.config, udp_enabled=True)
+        with pytest.raises(InvalidConfigError, match="the UDP port renders to '70000'"):
+            await connector_service.create(project.id, created, actor)
+
+        assert [(a.after.udp_enabled, a.udp) for a in shown] == [
+            (True, UdpRelay(port=1080)), (True, UdpRelay(port=10800))
+        ]
+        assert str(refused.value) == (
+            "Wrong cannot take HTTP/3 (UDP): the UDP port renders to '70000', not a port from 1 to 65535."
+        )
+        assert await stored(sessions, wrong.id) == wrong
+
+    async def test_a_switch_left_on_with_a_port_that_is_no_port_takes_other_edits(
+        self,
+        connector_service: ConnectorService,
+        connect: Connect,
+        project: Project,
+        registry: ProviderRegistry,
+        sessions: async_sessionmaker[AsyncSession],
+        actor: Actor,
+    ) -> None:
+        """Only turning it on is checked: a connector whose port went wrong later (a YAML edit, say) takes edits, with
+        on given again as the web form sends it."""
+        with_udp(registry, port="{connector.udp_port|or:1080}", connector_fields=[UDP_PORT_FIELD])
+        pool = await connect(project, "Pool", _with_udp_port(70000, OXYLABS_POOL))
+        async with sessions() as session:
+            await ConnectorRepository(session).update(pool.model_copy(update={"udp_enabled": True}))
+            await session.commit()
+
+        resized = await connector_service.adjust(project.id, pool.id, actor, max_proxies=3, weight=2)
+        edited = await connector_service.update(
+            project.id, pool.id, ConnectorUpdate(config={**pool.config, "num_proxies": 4}), actor
+        )
+        renamed = await connector_service.update(
+            project.id, pool.id, ConnectorUpdate(name="Renamed", udp_enabled=True), actor
+        )
+        await connector_service.adjust(project.id, pool.id, actor, udp_enabled=False)
+        with pytest.raises(InvalidConfigError, match="the UDP port renders to '70000'"):
+            await connector_service.update(project.id, pool.id, ConnectorUpdate(udp_enabled=True), actor)
+        fixed = await connector_service.update(
+            project.id, pool.id, ConnectorUpdate(config={**edited.config, "udp_port": 2080}, udp_enabled=True), actor
+        )
+
+        assert (resized.after.config["num_proxies"], resized.after.udp_enabled, resized.udp) == (3, True, None)
+        assert (edited.config["num_proxies"], edited.udp_enabled) == (4, True)
+        assert (renamed.name, renamed.udp_enabled) == ("Renamed", True)
+        assert (fixed.config["udp_port"], fixed.udp_enabled) == (2080, True)
+
+
+# A connector field holding the vendor's UDP port, with no range of its own, so a value past 65535 is stored.
+UDP_PORT_FIELD: dict[str, Any] = {"key": "udp_port", "label": "UDP port", "type": "number"}
+
+
+def _with_udp_port(port: int, provider: Provider = OXYLABS_DYNAMIC) -> Provider:
+    """``provider`` with the connector's UDP port set to ``port``."""
+    return Provider(provider.type, provider.credential, {**provider.connector, "udp_port": port})
 
 
 class TestCountries:

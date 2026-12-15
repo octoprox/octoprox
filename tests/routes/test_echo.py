@@ -5,16 +5,22 @@
 
 The echo role serves the same endpoint on its own (tests/roles/test_app.py);
 on the api it answers from the databases the api keeps open, config files
-and stored ones alike, and ``geo.echo.enabled`` can turn it off.
+and stored ones alike, and ``geo.echo.enabled`` can turn it off. With an
+HTTP/3 port, certificate and key the api also answers it over HTTP/3, and
+every answer's ``Alt-Svc`` says so.
 """
 
+import asyncio
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
+import pytest
 from fastapi import FastAPI
 from starlette.testclient import TestClient
 
 from api.core.roles import Role
+from tests.geo.test_echo import h3_request, http3_settings
 from tests.geo.test_readers import MAXMIND_RECORD, write_mmdb
 
 
@@ -56,3 +62,37 @@ class TestEcho:
     def test_can_be_turned_off(self, build_app: Callable[..., FastAPI]) -> None:
         with TestClient(build_app(Role.API, geo_echo_enabled=False), client=("127.0.0.1", 50000)) as client:
             assert client.get("/echo").status_code == 404
+
+
+class TestHttp3:
+    def test_answers_advertise_the_http3_echo_which_answers_from_the_same_databases(
+        self, build_app: Callable[..., FastAPI], tmp_path: Path
+    ) -> None:
+        db = write_mmdb(tmp_path / "city.mmdb", "GeoLite2-City", {"127.0.0.0/8": MAXMIND_RECORD})
+        http3 = http3_settings(tmp_path)
+        port = http3["geo_echo_http3_port"]
+        app = build_app(Role.API, geo_databases=[{"path": str(db)}], **http3)
+        with TestClient(app, client=("127.0.0.1", 50000)) as client:
+            tcp = client.get("/echo", params={"nonce": "n1"})
+            assert tcp.status_code == 200
+            assert tcp.headers["alt-svc"] == f'h3=":{port}"; ma=3600'
+
+            answer = asyncio.run(h3_request(port, "/echo?nonce=n1", trusting=tmp_path / "echo.crt"))
+
+            assert answer.status == 200
+            assert answer.headers["alt-svc"] == tcp.headers["alt-svc"]
+            # The same answer but for the moment it was made.
+            assert {**answer.json(), "timestamp": None} == {**tcp.json(), "timestamp": None}
+            assert answer.json()["country"] == "GB"
+
+    @pytest.mark.parametrize(
+        "overrides", [{}, {"geo_echo_http3_port": 8443}], ids=["off", "port without certificate"]
+    )
+    def test_answers_say_clear_while_no_http3_echo_runs(
+        self, build_app: Callable[..., FastAPI], overrides: dict[str, Any]
+    ) -> None:
+        """So gateways forget an HTTP/3 echo that was turned off at their next TCP echo."""
+        with TestClient(build_app(Role.API, **overrides), client=("127.0.0.1", 50000)) as client:
+            answer = client.get("/echo")
+            assert answer.status_code == 200
+            assert answer.headers["alt-svc"] == "clear"

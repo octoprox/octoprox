@@ -4,7 +4,8 @@
 """Data sources the provisioning strategies pull from.
 
 * :class:`IpDiscoverer` learns a slot's exit IP by calling a discovery URL
-  *through* the proxy (no credentials are sent to the discovery host).
+  *through* the proxy (no credentials are sent to the discovery host), or over
+  HTTP/3 through a vendor's UDP relay.
 * :class:`KnownIpsSource` asks the vendor API which exit IPs the account owns.
 * :class:`ListSource` asks the vendor API for concrete proxy endpoints.
 """
@@ -12,10 +13,11 @@
 from __future__ import annotations
 
 import ssl
-from collections.abc import Callable
+import time
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from functools import cache
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpcore
 import httpx
@@ -30,6 +32,11 @@ from api.providers.sdk.descriptor import IpDiscoverySpec, KnownIpsSpec, ListSour
 from api.providers.sdk.extract import ValueExtractor
 from api.providers.sdk.http import HttpCallError, HttpCallExecutor
 from api.providers.sdk.templating import RenderContext
+
+if TYPE_CHECKING:
+    from api.core.vendor_udp import VendorAssociation
+    from api.geo.alt_svc import AltSvcMemory
+    from api.geo.relay_echo import RelayEchoClient
 
 logger = structlog.get_logger()
 
@@ -138,17 +145,28 @@ def _first_ip(value: str) -> str:
 
 
 class IpDiscoverer:
-    """Discovers the exit IP behind a proxy URL."""
+    """Discovers the exit IP behind a proxy URL, or behind a vendor's UDP relay.
+
+    Args:
+        alt_svc: learns what every echo answer advertises in ``Alt-Svc``; None keeps nothing.
+        relay_echo: hands the HTTP/3 client for echoes through a vendor's relay, called on the first one; None for a
+            discoverer that only ever echoes through a proxy URL.
+    """
 
     def __init__(
         self,
         spec: IpDiscoverySpec,
         extractor: ValueExtractor | None = None,
         client_factory: ProxiedClientFactory | None = None,
+        *,
+        alt_svc: AltSvcMemory | None = None,
+        relay_echo: Callable[[], RelayEchoClient] | None = None,
     ) -> None:
         self._spec = spec
         self._extractor = extractor or ValueExtractor()
         self._client_factory = client_factory or echo_client_factory
+        self._alt_svc = alt_svc
+        self._relay_echo = relay_echo
 
     async def discover_with_place(
         self, proxy_url: str, *, log_context: dict[str, Any] | None = None, raise_upstream: bool = False
@@ -162,14 +180,47 @@ class IpDiscoverer:
             raise_upstream: raise the upstream proxy failing the echo (:data:`UPSTREAM_ERRORS`) instead of returning
                 no IP, for preflight, whose request through it would fail the same way.
         """
-        context = log_context or {}
+        return await self._discover(self._fetch(proxy_url), log_context or {}, raise_upstream)
+
+    async def discover_through_relay(
+        self,
+        vendor: VendorAssociation,
+        authority: tuple[str, int],
+        *,
+        timeout: float | None = None,
+        log_context: dict[str, Any] | None = None,
+        raise_upstream: bool = False,
+    ) -> tuple[str | None, LocationTarget | None]:
+        """``(ip, place)`` of the exit behind ``vendor``'s UDP relay, the echo asked over HTTP/3, read and logged as
+        :meth:`discover_with_place` reads and logs it.
+
+        Args:
+            authority: the host and UDP port the echo's origin speaks HTTP/3 at (its ``Alt-Svc``); the vendor resolves the host.
+            timeout: seconds the echo may take in all; the spec's own when None.
+            raise_upstream: raise the relay staying silent (TimeoutError) or our socket failing instead of returning no
+                IP; a failed handshake or a bad answer is the echo's, and no IP.
+        """
+        # Only a discoverer made with an HTTP/3 client is asked to echo through a relay.
+        assert self._relay_echo is not None
+        answer = self._relay_echo().get(
+            vendor, self._spec.url, authority, self._spec.timeout_seconds if timeout is None else timeout
+        )
+        return await self._discover(answer, log_context or {}, raise_upstream)
+
+    async def _fetch(self, proxy_url: str) -> httpx.Response:
+        async with self._client_factory(proxy_url, self._spec.timeout_seconds) as client:
+            return await client.get(self._spec.url)
+
+    async def _discover(
+        self, answer: Awaitable[httpx.Response], context: dict[str, Any], raise_upstream: bool
+    ) -> tuple[str | None, LocationTarget | None]:
+        """The ``(ip, place)`` of the echo ``answer`` brings, which teaches the Alt-Svc memory; failures logged."""
         # A failed preflight echo is its request's failure or refusal, which
         # the Failures page counts; at one echo per request a warning each
         # would flood the log.
         log_failure = logger.debug if context.get("preflight") else logger.warning
         try:
-            async with self._client_factory(proxy_url, self._spec.timeout_seconds) as client:
-                response = await client.get(self._spec.url)
+            response = await answer
         except (httpx.HTTPError, *UPSTREAM_ERRORS) as exc:
             if raise_upstream and isinstance(exc, UPSTREAM_ERRORS) and not isinstance(exc, ssl.SSLError):
                 raise
@@ -178,6 +229,8 @@ class IpDiscoverer:
             else:
                 log_failure("IP discovery request failed", error=str(exc), **context)
             return None, None
+        if self._alt_svc is not None:
+            self._alt_svc.learn(self._spec.url, response.headers.get("alt-svc"), time.monotonic())
         if response.status_code != 200:
             log_failure("IP discovery returned an error", status_code=response.status_code, **context)
             return None, None

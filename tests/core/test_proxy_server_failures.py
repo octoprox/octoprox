@@ -21,6 +21,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from python_socks import ProxyTimeoutError
 
+from api.core.client_answer import HttpAnswer
 from api.core.failure_log import RequestFailure
 from api.core.http_tunnel import TunnelRefusedError
 from api.core.mitm.base import UpstreamRefusedError
@@ -333,6 +334,35 @@ class TestRefused:
         assert _failures(publish) == []
 
 
+# asyncio's default stream limit, which the listener keeps: a line with no line end within it cannot be read.
+STREAM_LIMIT = 2**16
+
+
+class TestUnreadableRequests:
+    """A request head the listener cannot read is answered 400 at once, as a malformed request line is: no project's
+    failure, and no error in the log."""
+
+    @pytest.mark.parametrize(
+        "head",
+        [
+            # One byte past the limit with no line end: every byte is read before the 400, so the close is clean.
+            "GET http://example.com/" + "a" * (STREAM_LIMIT + 1 - len("GET http://example.com/")),
+            "GET http://example.com/ HTTP/1.1\r\nX-Long: " + "a" * (STREAM_LIMIT + 1 - len("X-Long: ")),
+        ],
+        ids=["request_line", "header_line"],
+    )
+    async def test_a_line_past_the_streams_limit(self, listen: Any, publish: _Published, head: str) -> None:
+        """Until 7.1 an error with a traceback, and the client was told nothing."""
+        server = await listen(_upstream(_closed_port()))
+        with patch("api.core.proxy_server.logger") as logger:
+            response = await _exchange(server, head)
+
+        assert response == b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n"
+        assert "Request line or header line too long" in [call.args[0] for call in logger.debug.call_args_list]
+        logger.error.assert_not_called()
+        assert _failures(publish) == [] and _completions(publish) == []
+
+
 def _verifier(decision: ExitDecision, *, takes: float = 0.0, applies: bool = True) -> MagicMock:
     """An exit verifier that decides every request the same way, after ``takes`` seconds of checking.
 
@@ -573,8 +603,8 @@ class TestLatencySteps:
 
         with patch.object(server, "_connect_via_proxy", stopped), pytest.raises(asyncio.CancelledError):
             await server._relay(
-                MagicMock(spec=asyncio.StreamReader), client_writer, _upstream(8080), PROJECT, "example.com", 443,
-                timer=RequestTimer(), established=None, use_mitm=False,
+                MagicMock(spec=asyncio.StreamReader), HttpAnswer(client_writer), _upstream(8080), PROJECT,
+                "example.com", 443, timer=RequestTimer(), established=None, use_mitm=False,
             )
 
         (completed,) = _completions(publish)
@@ -833,8 +863,8 @@ class TestUpstreamFailures:
             patch.object(server, "_tunnel", tunnel),
         ):
             await server._relay(
-                MagicMock(spec=asyncio.StreamReader), client_writer, _upstream(8080), PROJECT, "example.com", 443,
-                timer=RequestTimer(), established=None, use_mitm=False,
+                MagicMock(spec=asyncio.StreamReader), HttpAnswer(client_writer), _upstream(8080), PROJECT,
+                "example.com", 443, timer=RequestTimer(), established=None, use_mitm=False,
             )
 
         assert _completions(publish) == [] and _failures(publish) == []
@@ -863,7 +893,7 @@ class TestUpstreamFailures:
         ):
             await asyncio.wait_for(
                 server._relay(
-                    device, client_writer, _upstream(8080), PROJECT, "example.com", 443,
+                    device, HttpAnswer(client_writer), _upstream(8080), PROJECT, "example.com", 443,
                     timer=RequestTimer(), established=None, use_mitm=False,
                 ),
                 5,

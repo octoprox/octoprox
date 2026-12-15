@@ -20,7 +20,7 @@ This guide describes the layout and what each piece needs, with manifests to ada
 | `octoprox-gateway-tunnel` | `gateway` | 1 or more, optional | 51820/udp, 1194, 8080, 8000 | Only if you run [WireGuard]({{ site.baseurl }}/wireguard) or [OpenVPN]({{ site.baseurl }}/openvpn) devices |
 | `octoprox-controller` | `controller` | 2, small | 8000 probes and metrics | One leads, one stands by: the routing feed and the timers that publish the periodic jobs |
 | `octoprox-worker` | `worker` | 2 or more, autoscaled | 8000 probes and metrics | Every job kind, and the sighting, observation and exit report ingest |
-| `octoprox-echo` | `echo` | 2, optional | 8000 | A public `/echo` apart from the admin API |
+| `octoprox-echo` | `echo` | 2, optional | 8000, and a UDP port for the [HTTP/3 echo](#the-http3-echo) | A public `/echo` apart from the admin API |
 
 Postgres and Redis are yours: a managed service or your own. The names above are suggestions; what matters when you come from 5.x is that they are new names, so the switch deletes the 5.x Deployment and creates these, rather than rolling a 5.x pod into a role (see [Migrating to 6.0]({{ site.baseurl }}/migrating-to-6)).
 
@@ -49,6 +49,7 @@ flowchart TD
 - **Proxy.** A LoadBalancer Service (an L4 balancer: AWS NLB, GCP passthrough, Azure LB) on the gateways' port 8080. Point the balancer's target health check at port 8000, path `/ready`: a gateway answers 503 until it has a routing feed, and a gateway is the only role that needs to be checked for proxy traffic. A balancer that terminates TLS in front of 8080 makes it an HTTPS proxy; set `OCTOPROX_PROXY_PUBLIC_URL` on the api to the URL clients use (see [Connecting Clients]({{ site.baseurl }}/connecting#endpoint)).
 - **Tunnels.** A LoadBalancer Service for UDP 51820 and UDP or TCP 1194 on the tunnel gateways, with `externalTrafficPolicy: Local` so a device's source address reaches the gateway, and `sessionAffinity: ClientIP` so a device stays on one gateway.
 - **Echo.** Health checks and preflight request the echo URL *through* the proxies, from the vendors' exits, so it must be reachable from the internet. Either expose `/echo` on the api's public address, or run the echo role behind a public Service and point `echo_url` (**Administration → IP attribution**) at it. List the balancer's addresses in `geo.echo.trusted_proxies` so the client address is read from `X-Forwarded-For`. An L4 LoadBalancer Service adds no such header, and passes the client's own address to the pod only with `externalTrafficPolicy: Local`: with the default, `Cluster`, a pod sees a node's address. The same holds for the Web UI and API Service, where Octoprox Enterprise records the address of each sign-in (see [Audit Log]({{ site.baseurl }}/audit-log#client-addresses)) and the per-address limits of [AI assistants]({{ site.baseurl }}/mcp#safety) count by it. Let workers reach the echo URL directly too: a failed health check against an echo that does not answer is not counted (see [Echo endpoint]({{ site.baseurl }}/deployment#echo-endpoint)).
+- **HTTP/3.** The gateways' UDP relay, off by default, has no Service: each reply names the gateway pod's own IP. The HTTP/3 echo has a UDP Service of its own. See [HTTP/3 through the proxy](#http3-through-the-proxy).
 - **Names to avoid.** A Service named `octoprox-api`, `octoprox-proxy` or `octoprox-db` stops every role at start. Kubernetes gives each pod in the namespace variables named after every Service (for `octoprox-api`, `OCTOPROX_API_PORT=tcp://10.0.0.12:8000`), and Octoprox reads one as its own setting when the name matches (`api_port`, `proxy_port`, `db_port`).
 
 ## Probes
@@ -86,6 +87,8 @@ Give each role only what it reads. Gateways in particular face the internet and 
 | `OCTOPROX_JWT_SECRET`, `OCTOPROX_AUTH_*`, `OCTOPROX_PUBLIC_URL`, `OCTOPROX_MCP_*` | yes | | | | |
 | `OCTOPROX_PROXY_PUBLIC_URL` | yes | | | | |
 | `OCTOPROX_INTERNAL_API_URL` | | yes | | | |
+| `OCTOPROX_UDP_RELAY_ENABLED`, `OCTOPROX_UDP_RELAY_PORT_RANGE`, `OCTOPROX_UDP_RELAY_ADVERTISE_HOST`, `OCTOPROX_UDP_RELAY_MAX_SOCKETS` (all optional) | | yes | | | |
+| `OCTOPROX_GEO_ECHO_HTTP3_*` and the echo's certificate Secret | yes, when the api serves `/echo` | | | | yes |
 | MITM CA at `/app/data/ca` | certificate | certificate and key | | | |
 | Tunnel flags (`OCTOPROX_WIREGUARD_ENABLED`, `OCTOPROX_OPENVPN_ENABLED`), `NET_ADMIN`, `/dev/net/tun` | | tunnel gateways | | | |
 | `wireguard.defaults`, `openvpn.defaults` (seed a fresh install) | yes | | | | |
@@ -213,6 +216,55 @@ Only gateways that terminate WireGuard or OpenVPN need privileges, so run them a
 
 Every tunnel gateway accepts every device: the key pair, the CA and the device list reach them all through the feed. A device that moves to another gateway reconnects and is admitted there.
 
+## HTTP/3 through the proxy
+
+### The UDP relay
+
+A SOCKS5 client gets [HTTP/3 through Octoprox]({{ site.baseurl }}/connecting#http3-over-socks5-udp) by sending its QUIC datagrams to the address and port in the gateway's reply to UDP ASSOCIATE. It is for clients that reach a gateway directly over UDP with their own address. The relay is off by default: set `OCTOPROX_UDP_RELAY_ENABLED=true` on the gateways whose clients reach the pods directly. Clients outside the cluster's network cannot reach pod IPs, so those that reach the proxy only through an internet-facing balancer cannot use it, nor can clients behind a TLS-terminating balancer or a NAT that hides their address; with the relay off they get `0x07` and use TCP at once. Read the two cautions for clients in [Connecting Clients]({{ site.baseurl }}/connecting#http3-over-socks5-udp) before turning it on.
+
+On Kubernetes the reply names the gateway pod's own IP, the address the client's TCP connection reached, and a port the kernel picks. No Service sits in front of it, so:
+
+- **Clients must reach gateway pod IPs over UDP**: clients in the cluster, or in a network where pod IPs are routable (the AWS VPC CNI, GKE VPC-native, Azure CNI). Allow UDP from them to the gateway pods in NetworkPolicies and security groups; set `OCTOPROX_UDP_RELAY_PORT_RANGE` (for example `40000-40999`) to keep that rule to a range. The range caps the associations one gateway holds at once (see [Configuration]({{ site.baseurl }}/configuration#proxy-configuration)).
+- **The gateway must see the client's own address** on its TCP connection, since it takes datagrams only from that address. A client in the cluster that connects through a ClusterIP Service keeps it. From outside the cluster, the proxy Service's internal balancer must preserve it: `externalTrafficPolicy: Local`, or an AWS NLB with IP targets and client IP preservation. A balancer that replaces the address leaves every datagram dropped as `source` in `octoprox_gateway_udp_dropped_total`; where no client keeps its address, leave the relay off. Kubernetes needs no PROXY protocol: `OCTOPROX_PROXY_PROTOCOL_ENABLED` (off by default, for the bundled Docker cluster's nginx) makes a gateway require a PROXY protocol header on every connection to its port 8080, so leave it off. An AWS NLB sends only version 2, which this release does not read.
+- **A gateway that stops ends its associations**, on every rolling update as on a crash. The `preStop` sleep keeps them only until the process stops; clients associate again through another gateway.
+- **Socket buffers.** Each association's sockets ask for a receive buffer up to the node's `net.core.rmem_max`. `octoprox_gateway_udp_rcvbuf_errors_total` counts datagrams the kernel dropped for a full buffer in the pod's network namespace; raise `net.core.rmem_max` on the nodes when it climbs.
+- **Sockets.** `OCTOPROX_UDP_RELAY_MAX_SOCKETS` (12000 by default) caps the UDP sockets one gateway's relay holds, the ones clients send to and the ones toward vendors together, site-name lookups' included. An association takes one, and one more for each QUIC connection it carries: two or three for most clients, up to 17, plus up to 8 more for a second or two while site names are looked up. Each socket is a file descriptor, and the ones toward vendors (all of them without a port range) take ports from the pod's ephemeral range (`net.ipv4.ip_local_port_range`, 28,232 ports by default), which the gateway's DNS lookups need too; keep the cap well inside the open-file limit and that range, and add gateways rather than raise it past them. A new association is refused with `0x01` unless two sockets are left under the cap, counted as `at_capacity` in `octoprox_gateway_udp_associate_refused_total`, and at the cap a new QUIC connection is dropped as `at_capacity` in `octoprox_gateway_udp_dropped_total`.
+
+### The HTTP/3 echo
+
+The [HTTP/3 echo]({{ site.baseurl }}/ip-attribution#http3-echo) checks associations through the vendors' UDP relays. Run it on the echo Deployment (or the api) with a UDP port of 1024 or above, since the process runs unprivileged, a certificate from a public CA for the echo URL's host, and a UDP Service that keeps the exit's address:
+
+```yaml
+env:
+  - {name: OCTOPROX_GEO_ECHO_HTTP3_PORT, value: "8443"}
+  - {name: OCTOPROX_GEO_ECHO_HTTP3_CERT_PATH, value: /etc/octoprox/echo/tls.crt}
+  - {name: OCTOPROX_GEO_ECHO_HTTP3_KEY_PATH, value: /etc/octoprox/echo/tls.key}
+  - {name: OCTOPROX_GEO_ECHO_HTTP3_ADVERTISE, value: ":443"}   # the Service's port, which clients reach
+  - {name: OCTOPROX_GEO_ECHO_HTTP3_MAX_AGE, value: "300"}
+ports:
+  - {name: h3, containerPort: 8443, protocol: UDP}
+volumeMounts:
+  - {name: echo-tls, mountPath: /etc/octoprox/echo, readOnly: true}
+```
+
+```yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: octoprox-echo-h3
+spec:
+  type: LoadBalancer
+  externalTrafficPolicy: Local
+  selector: {app.kubernetes.io/name: octoprox, app.kubernetes.io/component: echo}
+  ports:
+    - {name: h3, port: 443, targetPort: h3, protocol: UDP}
+```
+
+- **Mount the Secret as a directory**, as above, not with `subPath`: a `subPath` mount never sees a renewed certificate, and the echo loads changed files once a minute without a restart.
+- **`externalTrafficPolicy: Local`** passes the exit's address to the pod. QUIC carries no `X-Forwarded-For`, so with `Cluster` the echo would see a node's address; a peer inside `geo.echo.trusted_proxies` is refused with a 400.
+- **`advertise`** names the port clients reach, the Service's, when it differs from the container's, and the host when the Service has another name than the echo URL's.
+- Check it before the echo URL names it: the port starts the HTTP/3 echo and its advertising together, so bring the echo up on a host the echo URL does not use yet, fetch `/echo` over HTTP/3 from a vendor exit, and only then point the echo URL at it. Watch `octoprox_api_h3_echo_total` and `octoprox_gateway_h3_echo_total` (see [Metrics]({{ site.baseurl }}/metrics#the-udp-relay)).
+
 ## Redis
 
 Redis is a trusted component of the install: every role but echo reads and writes it, and whoever can write to it can disturb routing. It holds:
@@ -309,3 +361,5 @@ An upgrade from 6.7 or earlier changes the routing feed's layout for [exit reput
 The same release makes `-tag-` a reserved delimiter: change any project username or session ID that contains it first (see [Restarts and upgrades]({{ site.baseurl }}/deployment#restarts-and-upgrades)).
 
 The upgrade to 7.0 rolls as usual. Leave `--atomic` off this release: once it has migrated the database, 6.9 does not start on it, so a failed release is rolled back by hand, downgrading the database with the 7.0 image first (see [Restarts and upgrades]({{ site.baseurl }}/deployment#restarts-and-upgrades)).
+
+The upgrade to 7.1 rolls as usual. Leave `--atomic` off this release too: once it has migrated the database, 7.0 does not start on it, so a failed release is rolled back by hand, setting the schema version back to `067` before the 7.0 pods start (see [Restarts and upgrades]({{ site.baseurl }}/deployment#restarts-and-upgrades)). Once every pod runs 7.1, turn on the gateways' relay where clients reach the pods directly, add `udp` to the provider YAMLs, then turn on the connectors' HTTP/3 switches and the HTTP/3 echo.

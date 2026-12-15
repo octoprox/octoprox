@@ -44,6 +44,7 @@ from api.models.credential import Credential
 from api.models.location import LocationTarget
 from api.models.project import Project
 from api.models.proxy import Proxy, ProxyStatus
+from api.providers.sdk.descriptor import UdpRelay
 from api.providers.sdk.provider import DescriptorProvider
 
 if TYPE_CHECKING:
@@ -83,6 +84,11 @@ class ConnectorView:
     accepts_request_country: bool
     # The countries of the slot groups the connector holds (META_GEO_COUNTRY of its rows).
     geo_countries: frozenset[str]
+    # Where its vendor relays UDP for HTTP/3: its proxy type's ``udp`` rendered for it while the connector's switch is
+    # on, else None.
+    udp: UdpRelay | None
+    # Whether UDP associations may go through it (see ``_takes_udp``).
+    takes_udp: bool
     # (country asked or None, the project's location rules) -> the rows that can
     # serve it, filled as requests ask (see ``candidates``). The rows never
     # change, so neither does an entry; the view goes with its section.
@@ -108,6 +114,7 @@ class ConnectorView:
                 error=error_text(exc),
             )
             provider = None
+        udp = cls._udp(connector, provider)
         return cls(
             section=section,
             routing=routing,
@@ -122,6 +129,8 @@ class ConnectorView:
             provider=provider,
             accepts_request_country=not declared and provider is not None and provider.accepts_request_country(),
             geo_countries=cls._geo_countries(section.proxies),
+            udp=udp,
+            takes_udp=cls._takes_udp(udp, routing, provider),
         )
 
     @staticmethod
@@ -149,6 +158,38 @@ class ConnectorView:
                 errors=exc.error_count(),
             )
             return None
+
+    @staticmethod
+    def _udp(connector: Connector, provider: DescriptorProvider | None) -> UdpRelay | None:
+        """The vendor relay its proxy type declares, rendered for the connector, while its switch is on; None otherwise.
+
+        The proxy type is read here as well as when the switch is saved, since a credential or provider edit can change
+        it; one that declares no relay, or whose port renders to no port for the connector (logged), leaves it without
+        UDP.
+        """
+        if not connector.udp_enabled or provider is None:
+            return None
+        try:
+            return provider.udp_relay()
+        except ValueError as exc:
+            logger.warning(
+                "Connector UDP relay does not render; it takes no UDP", connector_id=connector.id, error=error_text(exc)
+            )
+            return None
+
+    @staticmethod
+    def _takes_udp(udp: UdpRelay | None, routing: RoutingConfig | None, provider: DescriptorProvider | None) -> bool:
+        """Whether UDP may go through: a relay its proxy type of sessions declares, and no domain whitelist, since the
+        connector is picked before any datagram names a site; an unreadable routing config may hold one. A blacklist
+        applies to each QUIC connection by name in the relay.
+        """
+        return (
+            udp is not None
+            and provider is not None
+            and provider.proxy_type.mode == "session"
+            and routing is not None
+            and not routing.domain_whitelist
+        )
 
     @staticmethod
     def _geo_countries(proxies: Sequence[Proxy]) -> frozenset[str]:

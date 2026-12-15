@@ -45,8 +45,9 @@ def routing_credential(credential: Credential, provider: DescriptorProvider) -> 
 
     ``provider`` is the connector's descriptor provider, built from
     ``credential``; a secret field stays only when a template of its proxy type
-    (username, password, host, port) reads it, in its text or a part's
-    condition, and ``credential`` itself comes back when nothing is left out.
+    (username, password, host, port, UDP port and suffix) reads it, in its text
+    or a part's condition, and ``credential`` itself comes back when nothing is
+    left out.
     """
     secrets = {field.key for field in provider.descriptor.credential_fields if field.secret}
     read = _keys_read(provider.proxy_type)
@@ -64,6 +65,9 @@ def _keys_read(ptype: ProxyTypeSpec) -> set[str]:
     (the connector's first).
     """
     paths: set[str] = set()
+    if ptype.udp is not None:
+        paths |= TemplateRenderer.referenced_paths(ptype.udp.port_template)
+        paths |= TemplateRenderer.referenced_paths(ptype.udp.username_suffix)
     for template in (ptype.username, ptype.password, ptype.host, ptype.port_template):
         paths |= TemplateRenderer.referenced_paths(template)
         if isinstance(template, TemplateSpec):

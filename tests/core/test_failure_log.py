@@ -30,7 +30,9 @@ from api.core.failure_log import (
     build_failure,
     classify_upstream_error,
     set_request_info,
+    socks_reply,
 )
+from api.core.http_tunnel import TunnelRefusedError, UpstreamRefusalError
 from api.core.job_stats import job_stats
 from api.core.stats import FailureKind
 from api.core.timing import RequestTimer, Step
@@ -245,6 +247,35 @@ class TestClassifyUpstreamError:
 
     def test_anything_else(self) -> None:
         assert classify_upstream_error(ValueError("bad"), _proxy()) == (FailureKind.UPSTREAM_ERROR, None)
+
+    def test_a_refusal_of_octoproxs_own_says_what_its_code_is_whatever_the_rows_protocol(self) -> None:
+        """An HTTP row's vendor can refuse in SOCKS5 (its UDP port): the code is then a reply code, not a status."""
+        http_refusal = TunnelRefusedError(403, "Forbidden", "zone closed")
+        socks_refusal = _SocksRefusedError("Connection refused by destination host", 5)
+        for proxy in (_proxy(), _proxy(ProxyProtocol.SOCKS5)):
+            assert classify_upstream_error(http_refusal, proxy) == (FailureKind.UPSTREAM_REJECTED, 403)
+            assert classify_upstream_error(socks_refusal, proxy) == (FailureKind.UPSTREAM_REJECTED, None)
+            assert (socks_reply(http_refusal, proxy), socks_reply(socks_refusal, proxy)) == (None, 5)
+
+
+class _SocksRefusedError(UpstreamRefusalError):
+    """A vendor refusing in SOCKS5, as Octoprox's own SOCKS5 client words it."""
+
+    @property
+    def socks_reply(self) -> int | None:
+        return self.error_code
+
+
+class TestSocksReply:
+    def test_a_socks5_vendors_reply_code(self) -> None:
+        exc = ProxyError("Connection refused by destination host", error_code=5)
+        assert socks_reply(exc, _proxy(ProxyProtocol.SOCKS5)) == 5
+
+    def test_nothing_else_has_one(self) -> None:
+        assert socks_reply(ProxyError("407 Proxy Authentication Required", error_code=407), _proxy()) is None
+        assert socks_reply(ProxyError("91", error_code=91), _proxy(ProxyProtocol.SOCKS4)) is None
+        assert socks_reply(ProxyError("Username and password authentication failure"), _proxy(ProxyProtocol.SOCKS5)) is None
+        assert socks_reply(TimeoutError(), _proxy(ProxyProtocol.SOCKS5)) is None
 
 
 class TestWindow:

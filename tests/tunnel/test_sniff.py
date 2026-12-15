@@ -68,6 +68,17 @@ async def test_peek_waits_for_late_bytes_then_gives_up() -> None:
 
 
 @pytest.mark.asyncio
+async def test_peek_does_not_wait_on_a_connection_lost_with_an_error() -> None:
+    """Reset before the peek: no bytes can come, and the reader's next read raises the error."""
+    reader = _reader(b"ab", eof=False)
+    reader.set_exception(ConnectionResetError("reset by peer"))
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    assert await peek(reader, 5, 5.0) == b"ab"
+    assert loop.time() - started < 0.5
+
+
+@pytest.mark.asyncio
 async def test_tls_sni() -> None:
     hello = client_hello("Shop.Example.COM")
     reader = _reader(hello)

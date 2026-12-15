@@ -32,6 +32,7 @@ from api.core.signals import (
     tunnel_name_unresolved,
 )
 from api.core.stats import (
+    HOST_HTTP3,
     MetricDelta,
     RequestCount,
     StepMetricDelta,
@@ -161,21 +162,22 @@ class RequestMetering(BatchPublisher):
         target_host: str | None = None,
         steps: Mapping[Step, float] | None = None,
         location: LocationTarget | None = None,
+        demand: bool = True,
         **_: object,
     ) -> None:
         """``request_completed`` from a listener."""
         try:
             self.record_completed(
                 proxy_id, project_id, success, latency_ms, bytes_sent, bytes_received, peer_id, target_host, steps,
-                location=location,
+                location=location, demand=demand,
             )
         except Exception:
             logger.error("Counting a request failed", proxy_id=proxy_id, project_id=project_id, exc_info=True)
 
-    async def _on_request_rejected(self, sender: object, project_id: str, **_: object) -> None:
+    async def _on_request_rejected(self, sender: object, project_id: str, demand: bool = True, **_: object) -> None:
         """``request_rejected`` from a listener."""
         try:
-            self.record_rejection(project_id)
+            self.record_rejection(project_id, demand=demand)
         except Exception:
             logger.error("Counting a rejected request failed", project_id=project_id, exc_info=True)
 
@@ -208,22 +210,26 @@ class RequestMetering(BatchPublisher):
         steps: Mapping[Step, float] | None = None,
         *,
         location: LocationTarget | None = None,
+        demand: bool = True,
     ) -> None:
         """Count one finished request, its bytes being what its meter had not reported yet; never blocks.
 
         ``steps`` is its latency by step (``RequestTimer.steps``). A request through a connector with a rate limit is
         also counted in the proxy's shared window, in a held task. One through a dynamic connector of a project whose
         exit reputation records also counts for its site and requested place (``location``), what the connector's
-        block rate there is measured against.
+        block rate there is measured against. Without ``demand`` (a UDP association) it is no demand on the pool and
+        no outcome the ``health_based`` strategy scores its proxy by.
         """
         view = self._router.snapshot.view_of(proxy_id)
         for delta in self._deltas(proxy_id, project_id, view, peer_id, target_host):
             delta.add_request(success, latency_ms, bytes_sent, bytes_received, steps)
         self.totals.add_request(success, latency_ms, bytes_sent, bytes_received)
-        self._demand[(project_id, demand_minute(self._clock()), DEMAND_REQUESTS_FIELD)] += 1
+        if demand:
+            self._demand[(project_id, demand_minute(self._clock()), DEMAND_REQUESTS_FIELD)] += 1
         if view is None:
             return
-        self._outcomes.record(proxy_id, success, latency_ms)
+        if demand:
+            self._outcomes.record(proxy_id, success, latency_ms)
         self.latencies.record(view.connector.id, view.connector.name, success, latency_ms, steps or {})
         # A tunnel device's connection is never reported on: exit reports are for proxy clients.
         if peer_id is None and view.dynamic:
@@ -239,11 +245,46 @@ class RequestMetering(BatchPublisher):
                 proxy_id=proxy_id,
             )
 
-    def record_rejection(self, project_id: str) -> None:
+    def record_host_request(
+        self,
+        proxy_id: str,
+        project_id: str,
+        host: str,
+        success: bool,
+        latency_ms: float,
+        *,
+        location: LocationTarget | None = None,
+    ) -> None:
+        """Count one QUIC connection of a UDP association as a request on its host row alone: the association stays the
+        one request on its project, connector and proxy, their latency and demand.
+
+        Through a dynamic connector of a project whose exit reputation records, one to a named site (not ``HOST_HTTP3``)
+        also counts for the site and the requested place, as a request to it does. Runs inside a datagram callback, so
+        it never raises.
+        """
+        try:
+            view = self._router.snapshot.view_of(proxy_id)
+            if view is None:
+                return
+            connector_id = view.connector.id
+            key = normalize_host(host) if self._host_metrics else None
+            if key is not None:
+                self._windows.hosts.setdefault((project_id, connector_id, key), MetricDelta()).add_request(
+                    success, latency_ms
+                )
+            if view.dynamic and host != HOST_HTTP3:
+                self._count_site_request(project_id, connector_id, host, location)
+        except Exception:
+            logger.error("Counting a QUIC connection failed", proxy_id=proxy_id, project_id=project_id, exc_info=True)
+
+    def record_rejection(self, project_id: str, *, demand: bool = True) -> None:
         """Count a request of the project rejected before any proxy served it, as demand the pool did not meet.
 
-        At most one per project every ``REJECTION_COUNT_INTERVAL_SECONDS``.
+        At most one per project every ``REJECTION_COUNT_INTERVAL_SECONDS``; none without ``demand`` (a UDP association's
+        refusal, which no pool scales for).
         """
+        if not demand:
+            return
         now = time.monotonic()
         last = self._last_rejection.get(project_id)
         if last is not None and now - last < REJECTION_COUNT_INTERVAL_SECONDS:

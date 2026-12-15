@@ -29,6 +29,8 @@ export function ProxyTypeEditor({ spec, onChange }: { spec: Spec; onChange: (pat
   ]
   const setTypes = (next: Spec[]) => onChange({ proxy_types: next })
   const update = (i: number, patch: Spec) => { const n = [...types]; n[i] = { ...types[i], ...patch }; setTypes(n) }
+  // The UDP block goes only once both its port and suffix are empty; a suffix without a port stays, shown incomplete.
+  const updateUdp = (i: number, patch: Spec) => { const udp = { ...(types[i].udp ?? {}), ...patch }; update(i, { udp: udp.port == null && !udp.username_suffix ? undefined : udp }) }
   const sessionId: Spec = spec.session_id ?? {}
 
   return (
@@ -62,7 +64,7 @@ export function ProxyTypeEditor({ spec, onChange }: { spec: Spec; onChange: (pat
           <div className="grid grid-cols-2 gap-3">
             <TextField label="Label" value={t.label} onChange={(v) => update(i, { label: v, key: t.key || slugify(v) })} placeholder="Residential" required />
             <TextField label="Key" value={t.key} onChange={(v) => update(i, { key: slugify(v) })} mono placeholder="residential" required help="Must equal one option value of the selector field." />
-            <SelectField label="Mode" value={t.mode ?? 'session'} onChange={(v) => update(i, { mode: v || 'session', ...(v === 'list' ? { host: undefined, port: undefined, discovery: undefined, known_ips: undefined } : { list: undefined }) })} options={MODES} className="col-span-2" />
+            <SelectField label="Mode" value={t.mode ?? 'session'} onChange={(v) => update(i, { mode: v || 'session', ...(v === 'list' ? { host: undefined, port: undefined, discovery: undefined, known_ips: undefined } : { list: undefined }), ...((v || 'session') !== 'session' ? { udp: undefined } : {}) })} options={MODES} className="col-span-2" />
           </div>
 
           {t.mode !== 'list' && (
@@ -81,6 +83,13 @@ export function ProxyTypeEditor({ spec, onChange }: { spec: Spec; onChange: (pat
             <div className="grid grid-cols-[1fr_140px] gap-3">
               <TextField label="Session length field" value={t.session_length_field ?? ''} onChange={(v) => update(i, { session_length_field: v || null })} mono placeholder="connector.session_duration_minutes" help="Dynamic sessions: the connector field holding how long the vendor keeps a session's exit. Preflight trusts a session's result no longer than that. Leave empty to use the preflight cache time alone." />
               <SelectField label="Unit" value={t.session_length_unit ?? 'minutes'} onChange={(v) => update(i, { session_length_unit: v || 'minutes' })} options={['minutes', 'seconds', 'hours'].map((u) => ({ value: u, label: u }))} help="For values without an s, m or h suffix." />
+            </div>
+          )}
+
+          {(t.mode ?? 'session') === 'session' && (
+            <div className="grid grid-cols-[140px_1fr] gap-3">
+              <TextField label="HTTP/3 (UDP) port" value={t.udp?.port == null ? '' : String(t.udp.port)} onChange={(v) => updateUdp(i, { port: v.trim() === '' ? undefined : /^\d+$/.test(v.trim()) ? Number(v.trim()) : v })} mono placeholder="1080" help={t.udp && t.udp.port == null ? <span className="text-warning">Needed with a UDP username suffix. Clear both for no HTTP/3.</span> : <span className="wrap-anywhere">The vendor's SOCKS5 port for UDP ASSOCIATE, on the gateway host: a number or a template, e.g. {'{connector.udp_port|or:1080}'}. Empty: the type takes no HTTP/3.</span>} />
+              {t.udp && <TextField label="UDP username suffix" value={t.udp.username_suffix ?? ''} onChange={(v) => updateUdp(i, { username_suffix: v || undefined })} mono placeholder="-requireUdp-true" help={<span className="wrap-anywhere">Added to the vendor session username for UDP only, where the vendor asks for one. May be a template, e.g. {'{connector.udp_flag}'}.</span>} />}
             </div>
           )}
 

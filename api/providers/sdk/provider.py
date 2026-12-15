@@ -21,6 +21,7 @@ from api.providers.sdk.descriptor import (
     SESSION_MODE_DYNAMIC,
     ProviderDescriptor,
     ProxyTypeSpec,
+    UdpRelay,
 )
 from api.providers.sdk.egress import EgressGuard, EgressPolicy
 from api.providers.sdk.extract import ValueExtractor
@@ -154,6 +155,15 @@ class DescriptorProvider(ProxyProvider):
     @property
     def proxy_type(self) -> ProxyTypeSpec:
         return self._ptype
+
+    def udp_relay(self) -> UdpRelay | None:
+        """Where the vendor relays the connector's UDP for HTTP/3: its proxy type's ``udp`` rendered from the connector
+        and credential, as the gateway port is; None when the type declares none.
+
+        Raises:
+            ValueError: the port renders to no port from 1 to 65535, or the suffix to more than a SOCKS5 username holds.
+        """
+        return self._builder.udp_relay(self._ctx)
 
     @property
     def geo_targeted(self) -> bool:

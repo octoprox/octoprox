@@ -6,6 +6,7 @@
 from datetime import datetime, timedelta
 from pathlib import Path
 
+import httpx
 import pytest
 
 from api.core.config import Settings
@@ -223,6 +224,36 @@ class TestEchoSpec:
         geo_service.settings_store._settings = geo_service.settings.model_copy(update={"echo_url": "https://other.example/ip"})
         assert geo_service.discoverer()._spec.url == "https://other.example/ip"
         assert not geo_service.is_echo_url("https://httpbin.org/ip")
+
+    async def test_echo_answers_teach_the_service_where_the_echo_speaks_http3(
+        self, geo_service: GeoService, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The gateway asks the service which path an association's check takes; every echo its discoverers read teaches it."""
+        answer = httpx.Response(200, json={"ip": GB_IP}, headers={"Alt-Svc": 'h3=":8443"; ma=600'})
+        monkeypatch.setattr(
+            "api.providers.sdk.sources.echo_client_factory",
+            lambda proxy_url, timeout: httpx.AsyncClient(transport=httpx.MockTransport(lambda request: answer)),
+        )
+        assert geo_service.h3_authority() is None
+
+        await geo_service.discoverer().discover_with_place("http://u:p@proxy:8080")
+
+        assert geo_service.h3_authority() == ("httpbin.org", 8443)
+        # Another echo URL is another origin, and the memory outlives the discoverer the spec change replaced.
+        geo_service.settings_store._settings = geo_service.settings.model_copy(update={"echo_url": "https://other.example/ip"})
+        assert geo_service.h3_authority() is None
+        geo_service.settings_store._settings = geo_service.settings.model_copy(update={"echo_url": "https://httpbin.org/ip"})
+        assert geo_service.h3_authority() == ("httpbin.org", 8443)
+
+    async def test_one_http3_client_serves_every_discoverer_and_counts_from_its_first_echo(
+        self, geo_service: GeoService
+    ) -> None:
+        assert geo_service.relay_echo_outcomes() is None
+        client = geo_service.relay_echo()
+        assert geo_service.discoverer()._relay_echo is not None and geo_service.discoverer()._relay_echo() is client
+        assert geo_service.relay_echo_outcomes() == {
+            "ok": 0, "error_status": 0, "handshake_failed": 0, "failed": 0, "timeout": 0,
+        }
 
     async def test_attribute_rejects_garbage(self, geo_service: GeoService) -> None:
         assert geo_service.attribute("not an ip") == []

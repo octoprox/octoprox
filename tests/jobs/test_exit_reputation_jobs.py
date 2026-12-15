@@ -21,7 +21,7 @@ from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from api.core import utc_now
-from api.core.stats import RequestCount
+from api.core.stats import HOST_HTTP3, HOST_OVERFLOW, RequestCount
 from api.db.models import ConnectorFactorMoveModel, ExitIpAvoidMoveModel
 from api.db.redis import RUNTIME_STREAM_KEY, MetricWindows, RedisClient
 from api.db.repository import ProjectRepository, ProxyRepository
@@ -213,8 +213,9 @@ class TestFlush:
                 site_requests={(static.project_id, static.id, "google.com", ""): RequestCount(blocked=2)},
                 hosts={
                     (static.project_id, static.id, "google.com"): requests(40),
-                    # The hosts past the busiest, folded together: no site.
-                    (static.project_id, static.id, "(other)"): requests(500),
+                    # The hosts past the busiest, folded together, and the UDP associations: no site.
+                    (static.project_id, static.id, HOST_OVERFLOW): requests(500),
+                    (static.project_id, static.id, HOST_HTTP3): requests(30),
                 },
             ),
         )
@@ -223,6 +224,8 @@ class TestFlush:
 
         stored = await connector_record(sessions, key(static))
         assert stored is not None and (stored.requests, stored.blocked_reports, stored.factor) == (40, 2, 0.95)
+        for pseudo in (HOST_OVERFLOW, HOST_HTTP3):
+            assert await connector_record(sessions, key(static, site=pseudo)) is None
         assert await runtime(redis_client) == []
 
     async def test_a_dynamic_connector_takes_nothing_from_the_host_windows_in_a_minute_without_site_requests(

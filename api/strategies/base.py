@@ -135,6 +135,17 @@ class RoutingStrategy(ABC):
         """Keep ``session_id`` held to ``proxy_id`` as a request through it would, while the router refuses the session
         there instead of moving it; nothing by default."""
 
+    def keep(  # noqa: B027
+        self,
+        session_id: str,
+        proxy_id: str,
+        *,
+        redis_client: "RedisClient | None" = None,
+        project_id: str | None = None,
+    ) -> None:
+        """:meth:`hold`, unless ``session_id`` is held to another proxy now, which a request moved it to; nothing by
+        default."""
+
     def allows_exit_reselection(self, session_id: str | None) -> bool:
         """Whether a request may move to another proxy after its selection was found misplaced.
 

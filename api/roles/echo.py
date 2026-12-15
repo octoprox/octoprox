@@ -5,7 +5,8 @@
 
 An install that keeps Octoprox on a private network runs it on a public host
 and points ``echo_url`` at it; it reads the settings the api's ``/echo`` reads
-and needs no Postgres, no Redis and no secret.
+and needs no Postgres, no Redis and no secret. Like the api's, each answer's
+``Alt-Svc`` advertises the node's HTTP/3 echo while it runs, else ``clear``.
 """
 
 from __future__ import annotations
@@ -14,7 +15,7 @@ from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager
 from typing import TYPE_CHECKING
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Request, Response
 
 from api import __version__
 from api.core.client_address import client_ip, forwarded_for_of, parse_trusted
@@ -35,7 +36,7 @@ def create_echo_app(settings: Settings, *, lifespan: Lifespan) -> FastAPI:
     app = FastAPI(title="Octoprox Echo", version=__version__, lifespan=lifespan)
 
     @app.get("/echo", response_model=EchoResponse, response_model_exclude_none=True, tags=["Echo"])
-    async def echo(request: Request, nonce: str | None = None) -> EchoResponse:
+    async def echo(request: Request, response: Response, nonce: str | None = None) -> EchoResponse:
         """Report the caller's IP and, with a database loaded, where it is.
 
         Requested through a proxy this returns the proxy's exit; behind a load
@@ -46,14 +47,15 @@ def create_echo_app(settings: Settings, *, lifespan: Lifespan) -> FastAPI:
         ip = client_ip(peer, forwarded_for_of(request.headers), trusted)
         if ip is None:
             raise HTTPException(status_code=400, detail="Could not determine the client address")
-        return build_echo(ip, _store_of(request), nonce)
+        node: Node = request.app.state.node
+        response.headers["Alt-Svc"] = node.echo_alt_svc
+        return build_echo(ip, _store_of(node), nonce)
 
     return app
 
 
-def _store_of(request: Request) -> GeoDatabaseStore:
+def _store_of(node: Node) -> GeoDatabaseStore:
     """The echo node's database store, which its lifespan built and synced before serving."""
-    node: Node = request.app.state.node
     store = node.echo_store
     if store is None:
         raise RuntimeError("the echo app runs on a node of role echo")

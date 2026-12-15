@@ -134,6 +134,17 @@ Open a proxy on the Proxies page to see its id under Details, with a button that
 - An id belongs to one proxy row. A static proxy keeps its id until it is deleted. A cloud proxy's row goes with its instance, so a replaced instance comes back under a new id.
 - An id that contains one of the other delimiters, such as a cloud instance whose name holds `-st-`, cannot be pinned: the username would be read as two parameters.
 
+## HTTP/3 associations
+
+An [HTTP/3 association]({{ site.baseurl }}/connecting#http3-over-socks5-udp) is routed like a request, with its username's parameters, to the connectors that [take UDP]({{ site.baseurl }}/providers#http3-udp) alone: the others drop out and the rest split it by their weights. Its connector is chosen before any site is known, so [exit reputation]({{ site.baseurl }}/exit-reputation#http3) does not steer it, and a [domain filter]({{ site.baseurl }}/domain-filtering#http3-udp) applies to each QUIC connection rather than to the choice (a connector with a whitelist takes no associations).
+
+- **A session keeps one exit.** Under `sticky`, a session already held to a proxy whose connector takes UDP associates through that proxy. One held to a connector that takes no UDP is refused (`0x02`, not logged) and keeps its binding, so its TCP exit never moves for HTTP/3. A session with no proxy yet is placed on a connector that takes UDP, and its later TCP requests follow it there.
+- **A live association keeps its session in use**, as its requests would, so the session keeps its proxy for as long as the association lasts. If a TCP request moves the session to another proxy meanwhile (its proxy rate limited, say), the association leaves the new binding as it is; a pinned association (`-prxy-`) never touches the session's binding, as a pinned request does not.
+- **`-prxy-`** names the proxy as for a request; a pinned proxy whose connector takes no UDP fails the association (`0x02`, logged as `no_proxy_available`).
+- **`least_used`** counts an association as one open transfer for its whole life. **`health_based`** scores no association: its success says nothing about the proxy's TCP requests.
+- **Reserved countries** hold for associations as for requests: an association naming a reserved country goes only to the reserving connectors that take UDP. When none of them takes UDP, it is refused by design (`0x02`, not logged, counted as `no_udp_connector`), so the session's HTTP/3 falls back to TCP through the reserving connector rather than leaving from another exit.
+- "All countries" pools create no country group on demand for an association.
+
 ## Country Routing
 
 A single project can hold connectors that exit from different countries. Instead of maintaining one project per location, clients choose the country per request by embedding a country code in the proxy authentication username, the same way session IDs work.

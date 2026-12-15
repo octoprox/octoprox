@@ -211,7 +211,7 @@ if response.status_code in (403, 429) or "captcha" in response.text.lower():
 
 ## Routing
 
-With the mode `avoid`, a request's site changes where it goes. Octoprox reads the site from the host the request goes to: the `CONNECT` target, or a plain request's URL.
+With the mode `avoid`, a request's site changes where it goes. Octoprox reads the site from the host the request goes to: the `CONNECT` target, a SOCKS5 `CONNECT`'s destination as the client sent it (an IP, when the client looked the name up itself), or a plain request's URL.
 
 1. **Rows whose IP is avoided for the site are dropped** before anything else, by the IP their last [check]({{ site.baseurl }}/ip-attribution#health-checks) saw, so rows that share an IP share its avoids. Requests to every other site keep using them. A request that names an avoided row with [`-prxy-`]({{ site.baseurl }}/routing-strategies#pinning-a-proxy) fails with `502 Bad Gateway (Proxy <id> is avoided for <site>)`.
 2. **Each connector's weight is multiplied by its reputation for the site**: a dynamic connector's factor at the finest level of the request's place with enough evidence, compared with the best dynamic connector's there at the project's [Strength](#strength-and-lowest-factor) and never under its Lowest factor, and a connector with IPs' share of usable IPs. The [routing strategy]({{ site.baseurl }}/routing-strategies) then picks by these effective weights as it always does by weight; `sticky` places only new sessions by them, and a session already bound keeps its row while the row is eligible. `round_robin` draws a request whose weights reputation lowered at random by them, rather than in its fixed order, which the project's other requests keep ([why]({{ site.baseurl }}/routing-strategies#exit-reputation-and-effective-weights)).
@@ -255,6 +255,14 @@ Points that are easy to miss:
 * **Routing acts on at most 100 sites per exit IP**, and across the whole install on at most 100,000 IP and site avoids, the ones that end last, and 20,000 dynamic connector factors, the coarsest places first: an IP that served a wide crawl can be reported on thousands of sites, and every gateway carries what routing acts on. The records keep everything, and the [views](#views) show it.
 
 **How long records are kept.** A record is deleted the project's **Keep data for** days after the day it was last seen, by a report or a request counted, 30 by default (see [Settings](#settings)), never while an IP's avoid is still ahead; 0 keeps records forever. A record that goes takes its evidence with it, and the next report on that IP or connector for the site starts it afresh. At the default Remember for, 30 days leave an exit IP's evidence worth about a billionth of a fresh report, and a dynamic connector's no more, since Remember for is the longest its evidence takes to count half. Set **Keep data for** to ten times Remember for or more (10 days or more for Remember for of 24 hours): a record deleted sooner forgets evidence that still weighs, so later reports on the IP, or the connector's next requests to the site, are decided without it.
+
+### HTTP/3
+
+An [HTTP/3 association]({{ site.baseurl }}/connecting#http3-over-socks5-udp) carries QUIC connections to many sites, and its connector is chosen when it is set up, before any of them is known. So `avoid` does not steer it: its connector is picked by configured weight, and no row is dropped for a site. Its QUIC connections still count as evidence:
+
+* **Each QUIC connection with a known site counts as one request to it**, as a TCP connection does: through a dynamic connector at the place the association's username asked for, and through a connector with IPs in its per-host counts. A connection whose site stays unknown counts for none, so send [site names]({{ site.baseurl }}/connecting#what-a-client-sends) in the UDP header. Nor does one the connector's [domain blacklist]({{ site.baseurl }}/domain-filtering#http3-udp) kept from the exit.
+* **Name the exit with a tag.** A SOCKS5 client gets no exit headers, so give the association's username a `-tag-`. Its note is written when the association is set up and kept 2 minutes, so report within 2 minutes of the setup, whatever the association carries later; a client that reports later associates again with a new tag.
+* **A block on HTTP/3 is reported like any other**, with the site the QUIC connection went to.
 
 ## Views
 

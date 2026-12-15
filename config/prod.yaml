@@ -83,6 +83,35 @@ proxy:
 
   connection:
     timeout_seconds: 30
+  # The UDP relay for HTTP/3 (SOCKS5 UDP ASSOCIATE), for clients that reach the
+  # gateway over UDP with their own address. Off by default, which refuses UDP
+  # ASSOCIATE so clients use TCP. Empty, replies name the address the client
+  # reached and a port the kernel picks; Docker installs name the host's IPv4
+  # address and a published range instead. max_sockets caps the relay's UDP
+  # sockets on one gateway (12000 by default).
+  # udp_relay:
+  #   enabled: true
+  #   advertise_host: 203.0.113.10
+  #   port_range: 40000-40099
+  #   max_sockets: 12000
+  # Behind an L4 front end that sends PROXY protocol version 1 on the proxy
+  # port (the bundled cluster's nginx): every connection must then open with
+  # a header, and its address stands for the client's. Off by default.
+  # proxy_protocol:
+  #   enabled: true
+
+# IP attribution (see docs/ip-attribution.md). The live policy is edited in the
+# admin panel. /echo can also answer HTTP/3 on a UDP port of its own, so
+# gateways can check an exit through a vendor's UDP relay. Off until port,
+# cert and key are set; while it runs, TCP /echo answers advertise it in Alt-Svc.
+# geo:
+#   echo:
+#     http3:
+#       port: 8443
+#       cert_path: /etc/octoprox/echo/tls.crt
+#       key_path: /etc/octoprox/echo/tls.key
+#       advertise: ":8443"       # the Alt-Svc authority; empty means the port on the same host
+#       max_age_seconds: 3600
 
 # Proxy provider SDK (see docs/providers.md)
 providers:

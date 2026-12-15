@@ -34,6 +34,7 @@ from api.core.signals import (
     tunnel_name_unresolved,
 )
 from api.core.stats import (
+    HOST_HTTP3,
     HOST_OVERFLOW,
     MetricDelta,
     RequestCount,
@@ -829,6 +830,100 @@ class TestStop:
 
         assert harness.metering.pending == 0
         assert (await window(redis_client, PROXY_WINDOWS, proxy.id) or MetricDelta()).request_count == 2
+
+
+class TestAssociations:
+    """A UDP association is one request on its proxy, connector and project, no demand on the pool and no outcome
+    health_based scores (Open decision 21). Its QUIC connections count on the host rows of their site names, or on the
+    "(http/3)" row without one, and a named one counts for exit reputation as a request to the site does."""
+
+    async def test_its_connections_count_on_their_host_rows_and_the_association_once_elsewhere(
+        self, harness: Harness, redis_client: RedisClient
+    ) -> None:
+        harness.project(ExitReputationMode.RECORD)
+        gateway = harness.add(make_connector("dynamic"), proxy_id="gateway", metadata={"dynamic_sessions": "true"})
+        sydney = LocationTarget(country="AU", state="NSW", city="sydney")
+        meter = harness.metering.meter(gateway, PROJECT)
+        # A flush: each connection's bytes under its name, through the association's one meter.
+        meter.add_for("www.google.com.au", 1000, 5000)
+        meter.add_for(HOST_HTTP3, 10, 20)
+        # Each connection once: one answered, one not.
+        harness.metering.record_host_request(gateway.id, PROJECT, "www.google.com.au", True, 30.0, location=sydney)
+        harness.metering.record_host_request(gateway.id, PROJECT, HOST_HTTP3, False, 9.0, location=sydney)
+        sent, received = meter.finish()
+        harness.metering.start([LISTENER])
+        await request_completed.send_async(
+            LISTENER, proxy_id=gateway.id, project_id=PROJECT, success=True, latency_ms=40.0, bytes_sent=sent,
+            bytes_received=received, location=sydney, demand=False,
+        )
+
+        await harness.metering.stop()
+        windows = await live_windows(redis_client)
+        # Everything was reported at its flush, so the completion carries no bytes again.
+        assert (sent, received) == (0, 0)
+        association = MetricDelta(
+            request_count=1, success_count=1, latency_sum_ms=40.0, bytes_sent=1010, bytes_received=5020
+        )
+        assert windows.proxies == {gateway.id: association}
+        assert MetricDelta.summed(windows.projects[PROJECT]) == association
+        assert windows.hosts == {
+            (PROJECT, "dynamic", "www.google.com.au"): MetricDelta(
+                request_count=1, success_count=1, latency_sum_ms=30.0, bytes_sent=1000, bytes_received=5000
+            ),
+            (PROJECT, "dynamic", HOST_HTTP3): MetricDelta(
+                request_count=1, failure_count=1, bytes_sent=10, bytes_received=20
+            ),
+        }
+        # The named connection is one request to its site from the place asked; the unnamed one is none.
+        assert windows.site_requests == {(PROJECT, "dynamic", "www.google.com.au", "AU/NSW/sydney"): RequestCount(1)}
+        assert await read_hash(redis_client, DEMAND_KEY.format(project_id=PROJECT, minute=MINUTE)) == {}
+        assert harness.outcomes.of_proxy(gateway.id) == (0, 0, 0.0)
+        assert harness.metering.totals.request_count == 1
+        # Only the association's latency is in the connector's histograms.
+        assert [sum(h.buckets) for h in harness.metering.latencies.snapshot() if h.step is None] == [1]
+
+    async def test_a_connection_counts_for_exit_reputation_only_where_a_request_would(
+        self, harness: Harness, redis_client: RedisClient
+    ) -> None:
+        """Not through a connector with IPs, whose host rows are its evidence, nor for a project that does not record."""
+        harness.project(ExitReputationMode.OFF)
+        gateway = harness.add(make_connector("dynamic"), proxy_id="gateway", metadata={"dynamic_sessions": "true"})
+        pooled = harness.add(proxy_id="pooled")
+        harness.metering.record_host_request(gateway.id, PROJECT, "google.com", True, 5.0)
+        harness.project(ExitReputationMode.RECORD)
+        harness.metering.record_host_request(pooled.id, PROJECT, "google.com", True, 5.0)
+        harness.metering.record_host_request("gone", PROJECT, "google.com", True, 5.0)
+
+        await harness.metering.flush()
+
+        windows = await live_windows(redis_client)
+        assert windows.site_requests == {}
+        assert {key: delta.request_count for key, delta in windows.hosts.items()} == {
+            (PROJECT, "dynamic", "google.com"): 1,
+            (PROJECT, pooled.connector_id, "google.com"): 1,
+        }
+
+    async def test_host_metrics_switched_off_count_no_connection(self, redis_client: RedisClient) -> None:
+        harness = Harness(redis_client, host_metrics_enabled=False)
+        try:
+            proxy = harness.add()
+            harness.metering.record_host_request(proxy.id, PROJECT, "google.com", True, 5.0)
+            await harness.metering.flush()
+            assert (await live_windows(redis_client)).hosts == {}
+        finally:
+            await harness.close()
+
+    async def test_a_refused_association_is_no_demand_and_holds_back_no_other_rejection(
+        self, harness: Harness, redis_client: RedisClient
+    ) -> None:
+        harness.metering.start([LISTENER])
+        await request_rejected.send_async(LISTENER, project_id=PROJECT, reason="no_proxy_available", demand=False)
+        await request_rejected.send_async(LISTENER, project_id=PROJECT, reason="no_proxy_available")
+
+        await harness.metering.stop()
+        assert await read_hash(redis_client, DEMAND_KEY.format(project_id=PROJECT, minute=MINUTE)) == {
+            DEMAND_REJECTIONS_FIELD: "1",
+        }
 
 
 class TestOutcomes:

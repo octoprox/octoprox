@@ -13,7 +13,13 @@ from pydantic import BaseModel, Field
 from api.core import utc_now
 from api.models.audit import Audited, AuditEntityType
 from api.models.cloud_options import CountryOption
-from api.providers.sdk.descriptor import FieldSpec, OptionSpec, ProviderDescriptor
+from api.providers.sdk.descriptor import (
+    FieldSpec,
+    OptionSpec,
+    ProviderDescriptor,
+    ProxyMode,
+    UdpSpec,
+)
 
 
 class ProviderRecord(Audited):
@@ -38,6 +44,15 @@ class ProviderRecord(Audited):
 # --- API schemas ---------------------------------------------------------------------
 
 
+class ProxyTypeSummary(BaseModel):
+    """One proxy type as the UI picks it, with the UDP relay it declares for HTTP/3 (None for none)."""
+
+    key: str
+    label: str
+    mode: ProxyMode
+    udp: UdpSpec | None = None
+
+
 class ProviderSummary(BaseModel):
     """Catalog entry the UI uses to render pickers and forms."""
 
@@ -56,7 +71,7 @@ class ProviderSummary(BaseModel):
     credential_fields: list[FieldSpec]
     connector_fields: list[FieldSpec]
     proxy_type_field: str | None = None
-    proxy_types: list[dict[str, str]] = Field(default_factory=list)
+    proxy_types: list[ProxyTypeSummary] = Field(default_factory=list)
     egress_hosts: list[str] = Field(default_factory=list)
     gateway_hosts: list[str] = Field(default_factory=list)
     has_validation: bool = False

@@ -7,7 +7,7 @@ import math
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from enum import StrEnum
-from typing import Any, ClassVar, Literal
+from typing import TYPE_CHECKING, Any, ClassVar, Literal
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
@@ -37,6 +37,10 @@ from api.models.cloud_options import (
 )
 from api.models.credential import Credential, CredentialType
 from api.models.location import normalize_country_list
+
+if TYPE_CHECKING:
+    # Under TYPE_CHECKING only: the provider package imports this module.
+    from api.providers.sdk.descriptor import UdpRelay
 
 # Ceiling of a cloud connector's backoff after cloud errors, in minutes: 2^errors minutes up to this.
 MAX_ERROR_BACKOFF_MINUTES = 30
@@ -541,6 +545,8 @@ class Connector(Audited):
     rate_limit_config: dict[str, Any] = Field(default_factory=dict)
     traffic_config: dict[str, Any] = Field(default_factory=dict)
     health_check_config: dict[str, Any] = Field(default_factory=dict)
+    # HTTP/3 (UDP) through the vendor relay its provider's proxy type declares (``udp`` in the descriptor).
+    udp_enabled: bool = False
     # Usage in the current period counts from here when set inside it (manual reset).
     traffic_reset_at: datetime | None = None
     enabled: bool = True
@@ -671,6 +677,7 @@ class ConnectorCreate(BaseModel):
     rate_limit_config: dict[str, Any] = Field(default_factory=dict)
     traffic_config: dict[str, Any] = Field(default_factory=dict)
     health_check_config: dict[str, Any] = Field(default_factory=dict)
+    udp_enabled: bool = False
     enabled: bool = True
     # Note: config validation happens in the route after fetching credential type
 
@@ -684,6 +691,7 @@ class ConnectorUpdate(BaseModel):
     rate_limit_config: dict[str, Any] | None = None
     traffic_config: dict[str, Any] | None = None
     health_check_config: dict[str, Any] | None = None
+    udp_enabled: bool | None = None
     enabled: bool | None = None
 
 
@@ -710,6 +718,7 @@ ADJUSTABLE = (
     "rate_limit_config",
     "health_check_config",
     "traffic_config",
+    "udp_enabled",
 )
 
 
@@ -718,7 +727,8 @@ class ConnectorAdjustment:
     """A connector before and after an adjustment of its settings, the same connector twice when nothing would change.
 
     ``cloud`` marks one whose instances a pause drains and terminates; ``size_key`` and ``country_key`` are the provider
-    config keys its type keeps Maximum proxies and countries under, None when it has none.
+    config keys its type keeps Maximum proxies and countries under, None when it has none; ``udp`` is the UDP relay its
+    proxy type declares, rendered for ``after``, None when it declares none or it does not render.
     """
 
     before: Connector
@@ -726,6 +736,7 @@ class ConnectorAdjustment:
     cloud: bool
     size_key: str | None = None
     country_key: str | None = None
+    udp: 'UdpRelay | None' = None
 
     @property
     def changed(self) -> bool:
@@ -783,6 +794,8 @@ class ConnectorResponse(BaseModel):
     health_check_interval: int
     # The install's default (health_check_interval of its settings), which a connector without its own uses.
     default_health_check_interval: int
+    # HTTP/3 (UDP) on: it goes through the vendor relay its provider's proxy type declares.
+    udp_enabled: bool = False
     traffic_reset_at: datetime | None = None
     # Traffic in the current period against the limit and price; None only
     # when the serving instance has no usage yet for the connector.
@@ -816,6 +829,7 @@ class ConnectorResponse(BaseModel):
             health_check_config=connector.health_check_config,
             health_check_interval=connector.health_check_interval(default_health_check_interval),
             default_health_check_interval=default_health_check_interval,
+            udp_enabled=connector.udp_enabled,
             traffic_reset_at=connector.traffic_reset_at,
             traffic_usage=view.traffic_usage,
             enabled=connector.enabled,

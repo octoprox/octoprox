@@ -5,6 +5,7 @@
 when it fails the echo."""
 
 import ssl
+import time
 from collections.abc import Callable
 from typing import Any
 from unittest.mock import patch
@@ -14,6 +15,7 @@ import pytest
 from python_socks import ProxyConnectionError, ProxyError, ProxyTimeoutError
 
 from api.core.http_tunnel import TunnelRefusedError
+from api.geo.alt_svc import AltSvcMemory
 from api.providers.sdk.descriptor import IpDiscoverySpec
 from api.providers.sdk.sources import (
     IpDiscoverer,
@@ -173,3 +175,118 @@ class TestEchoClient:
 
         assert ip is None
         assert heard[0].startswith(b"GET http://echo.example/ip HTTP/1.1\r\n")
+
+
+ECHO = "https://echo.example/ip"
+
+
+def _answering(response: httpx.Response) -> Callable[[str, float], httpx.AsyncClient]:
+    def factory(proxy_url: str, timeout: float) -> httpx.AsyncClient:
+        return httpx.AsyncClient(transport=httpx.MockTransport(lambda request: response), timeout=timeout)
+
+    return factory
+
+
+class TestAltSvc:
+    """Every echo answer the discoverer reads says whether the echo speaks HTTP/3, for the gateway's next UDP check."""
+
+    async def test_a_tcp_answer_teaches_where_the_echo_speaks_http3(self) -> None:
+        memory = AltSvcMemory()
+        answer = httpx.Response(200, json={"ip": "203.0.113.7"}, headers={"Alt-Svc": 'h3=":8443"; ma=60'})
+        discoverer = IpDiscoverer(IpDiscoverySpec(url=ECHO, ip_path="ip"), client_factory=_answering(answer), alt_svc=memory)
+
+        assert await discoverer.discover_with_place("http://u:p@proxy:8080") == ("203.0.113.7", None)
+
+        assert memory.h3_authority(ECHO, time.monotonic()) == ("echo.example", 8443)
+        assert memory.h3_authority(ECHO, time.monotonic() + 61) is None
+
+    async def test_clear_forgets_it_and_an_answer_without_the_header_changes_nothing(self) -> None:
+        memory = AltSvcMemory()
+        memory.learn(ECHO, 'h3=":8443"', time.monotonic())
+        silent = IpDiscoverer(
+            IpDiscoverySpec(url=ECHO), client_factory=_answering(httpx.Response(200, json={"ip": "203.0.113.7"})),
+            alt_svc=memory,
+        )
+        await silent.discover_with_place("http://u:p@proxy:8080")
+        assert memory.h3_authority(ECHO, time.monotonic()) == ("echo.example", 8443)
+
+        # An error answer is still the echo's own word about its alternatives.
+        clearing = IpDiscoverer(
+            IpDiscoverySpec(url=ECHO), client_factory=_answering(httpx.Response(503, headers={"Alt-Svc": "clear"})),
+            alt_svc=memory,
+        )
+        assert await clearing.discover_with_place("http://u:p@proxy:8080") == (None, None)
+        assert memory.h3_authority(ECHO, time.monotonic()) is None
+
+
+class _RelayClient:
+    """The HTTP/3 client as the discoverer uses it: answers ``response``, or raises ``error``."""
+
+    def __init__(self, response: httpx.Response | None = None, error: Exception | None = None) -> None:
+        self.response = response
+        self.error = error
+        self.calls: list[tuple[Any, str, tuple[str, int], float]] = []
+
+    async def get(self, vendor: Any, url: str, authority: tuple[str, int], timeout: float) -> httpx.Response:
+        self.calls.append((vendor, url, authority, timeout))
+        if self.error is not None:
+            raise self.error
+        assert self.response is not None
+        return self.response
+
+
+def _through_relay(client: _RelayClient, memory: AltSvcMemory | None = None) -> IpDiscoverer:
+    spec = IpDiscoverySpec(url=ECHO, ip_path="ip", country_path="country", timeout_seconds=7.0)
+    return IpDiscoverer(spec, alt_svc=memory, relay_echo=lambda: client)  # type: ignore[arg-type, return-value]
+
+
+class TestDiscoverThroughRelay:
+    VENDOR = object()
+    AUTHORITY = ("echo.example", 8443)
+
+    async def test_the_answer_is_read_as_a_tcp_ones_and_teaches_the_memory(self) -> None:
+        memory = AltSvcMemory()
+        client = _RelayClient(
+            httpx.Response(200, json={"ip": "203.0.113.7", "country": "AU"}, headers={"Alt-Svc": 'h3=":8443"; ma=5'})
+        )
+
+        ip, place = await _through_relay(client, memory).discover_through_relay(
+            self.VENDOR, self.AUTHORITY  # type: ignore[arg-type]
+        )
+
+        assert ip == "203.0.113.7" and place is not None and place.country == "AU"
+        # The spec's timeout when none is given.
+        assert client.calls == [(self.VENDOR, ECHO, self.AUTHORITY, 7.0)]
+        assert memory.h3_authority(ECHO, time.monotonic()) == ("echo.example", 8443)
+
+    @pytest.mark.parametrize("status", [404, 400, 503])
+    async def test_an_error_or_no_ip_is_no_ip(self, status: int) -> None:
+        for response in (httpx.Response(status), httpx.Response(200, json={"origin": "?"})):
+            ip, _place = await _through_relay(_RelayClient(response)).discover_through_relay(
+                self.VENDOR, self.AUTHORITY, raise_upstream=True  # type: ignore[arg-type]
+            )
+            assert ip is None
+
+    @pytest.mark.parametrize("error", [TimeoutError("silent relay"), OSError(24, "Too many open files")], ids=["silent", "socket"])
+    async def test_a_silent_relay_or_a_failed_socket_is_raised_for_preflight(self, error: Exception) -> None:
+        client = _RelayClient(error=error)
+        with pytest.raises(type(error)) as raised:
+            await _through_relay(client).discover_through_relay(
+                self.VENDOR, self.AUTHORITY, timeout=4.0, raise_upstream=True  # type: ignore[arg-type]
+            )
+        assert raised.value is error and client.calls[0][3] == 4.0
+        # Without raise_upstream it is no IP, as for a TCP echo.
+        assert await _through_relay(client).discover_through_relay(self.VENDOR, self.AUTHORITY) == (None, None)  # type: ignore[arg-type]
+
+    @pytest.mark.parametrize(
+        "error",
+        [httpx.ConnectError("The HTTP/3 handshake with the echo failed"), httpx.RemoteProtocolError("closed")],
+        ids=["handshake", "closed"],
+    )
+    async def test_the_echo_failing_past_the_relay_is_no_ip(self, error: Exception) -> None:
+        with patch("api.providers.sdk.sources.logger") as logger:
+            ip, place = await _through_relay(_RelayClient(error=error)).discover_through_relay(
+                self.VENDOR, self.AUTHORITY, raise_upstream=True, log_context={"preflight": True}  # type: ignore[arg-type]
+            )
+        assert (ip, place) == (None, None)
+        logger.debug.assert_called_once_with("IP discovery request failed", error=str(error), preflight=True)

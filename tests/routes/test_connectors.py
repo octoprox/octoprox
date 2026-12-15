@@ -18,8 +18,9 @@ from starlette.testclient import TestClient
 from api.core.roles import JobKind
 from api.db.models import ConnectorModel
 from api.db.redis import JOB_STREAM_KEY, QUARANTINE_KEY
-from api.db.repository import ProxyRepository
+from api.db.repository import CredentialRepository, ProxyRepository
 from api.db.session import SessionFactory
+from api.models.credential import Credential
 from api.models.proxy import Proxy, ProxyProtocol, ProxyStatus
 from tests.conftest import api_runtime, on_app_loop, queued_jobs
 
@@ -680,6 +681,211 @@ class TestConnectorHealthCheckInterval:
         url = f"/api/v1/projects/{created_project['id']}/connectors/{created_connector['id']}"
         for config in ({"interval_seconds": 5}, {"interval_seconds": 86401}, {"every": 60}):
             assert authenticated_client.patch(url, json={"health_check_config": config}).status_code == 422, config
+
+
+# A vendor whose residential type declares a UDP relay in its YAML and whose mobile type declares none.
+UDP_VENDOR_SPEC: dict[str, Any] = {
+    "id": "udpvendor",
+    "name": "UDP Vendor",
+    "credential_fields": [
+        {
+            "key": "proxy_type",
+            "label": "Proxy type",
+            "type": "select",
+            "default": "res",
+            "options": [{"value": "res", "label": "Residential"}, {"value": "mob", "label": "Mobile"}],
+        },
+        {"key": "username", "label": "Username", "required": True},
+        {"key": "password", "label": "Password", "type": "password", "secret": True, "required": True},
+    ],
+    "connector_fields": [{"key": "num_proxies", "label": "Proxies", "type": "number", "default": 1, "min": 1}],
+    "proxy_type_field": "credential.proxy_type",
+    "proxy_types": [
+        {
+            "key": key,
+            "label": label,
+            "mode": "session",
+            "host": "gw.udp-vendor.test",
+            "port": 9000,
+            "username": {"parts": [{"text": "{credential.username}"}, {"text": "s-{session_id}"}]},
+            "password": "{credential.password}",
+            **extra,
+        }
+        for key, label, extra in (
+            ("res", "Residential", {"udp": {"port": 1080, "username_suffix": "-udp"}}),
+            ("mob", "Mobile", {}),
+        )
+    ],
+}
+
+
+# The UDP vendor with its residential relay's port a connector field, as a TCP port can be.
+UDP_PORT_VENDOR_SPEC: dict[str, Any] = {
+    **UDP_VENDOR_SPEC,
+    "id": "udpportvendor",
+    "name": "UDP Port Vendor",
+    "connector_fields": [
+        *UDP_VENDOR_SPEC["connector_fields"],
+        {"key": "udp_port", "label": "UDP port", "type": "number", "default": 1080, "min": 1, "max": 65535},
+    ],
+    "proxy_types": [
+        {**ptype, "udp": {"port": "{connector.udp_port|or:1080}"}} if ptype["key"] == "res" else ptype
+        for ptype in UDP_VENDOR_SPEC["proxy_types"]
+    ],
+}
+
+
+class TestConnectorUdp:
+    """udp_enabled through the API: only a type of sessions whose provider YAML declares a relay takes it."""
+
+    def _credential(self, client: TestClient, project: dict[str, Any], type_: str, config: dict[str, Any]) -> str:
+        response = client.post(
+            f"/api/v1/projects/{project['id']}/credentials",
+            json={"name": f"{type_}-{uuid.uuid4().hex[:6]}", "type": type_, "config": config},
+        )
+        assert response.status_code == 201, response.text
+        credential_id: str = response.json()["id"]
+        return credential_id
+
+    def _create(
+        self, client: TestClient, project: dict[str, Any], credential_id: str, config: dict[str, Any], **fields: Any
+    ) -> Any:
+        return client.post(
+            f"/api/v1/projects/{project['id']}/connectors",
+            json={"name": f"connector-{uuid.uuid4().hex[:6]}", "credential_id": credential_id, "config": config, **fields},
+        )
+
+    def _vendor(self, client: TestClient, project: dict[str, Any], proxy_type: str = "res") -> str:
+        """A credential of the UDP vendor, the vendor added first when it is not yet."""
+        if client.get("/api/v1/providers/udpvendor").status_code == 404:
+            assert client.post("/api/v1/providers", json={"spec": UDP_VENDOR_SPEC}).status_code == 201
+        return self._credential(client, project, "udpvendor", {"proxy_type": proxy_type, "username": "u", "password": "p"})
+
+    def test_the_provider_lists_its_relay_and_a_connector_turns_http3_on_and_off_with_history(
+        self, authenticated_client: TestClient, created_project: dict[str, Any]
+    ) -> None:
+        credential_id = self._vendor(authenticated_client, created_project)
+
+        created = self._create(authenticated_client, created_project, credential_id, {"num_proxies": 1}, udp_enabled=True)
+
+        assert created.status_code == 201, created.text
+        assert created.json()["udp_enabled"] is True
+        listed = {p["id"]: p for p in authenticated_client.get("/api/v1/providers").json()["providers"]}["udpvendor"]
+        assert listed["proxy_types"] == [
+            {"key": "res", "label": "Residential", "mode": "session", "udp": {"port": 1080, "username_suffix": "-udp"}},
+            {"key": "mob", "label": "Mobile", "mode": "session", "udp": None},
+        ]
+        url = f"/api/v1/projects/{created_project['id']}/connectors/{created.json()['id']}"
+        # Leaving it out keeps it; false turns it off.
+        assert authenticated_client.patch(url, json={"name": "Pool"}).json()["udp_enabled"] is True
+        assert authenticated_client.patch(url, json={"udp_enabled": False}).json()["udp_enabled"] is False
+        entries = authenticated_client.get(f"/api/v1/audit/connector/{created.json()['id']}").json()["entries"]
+        changes = [entry["changes"] for entry in entries if entry["action"] == "updated"]
+        assert {"udp_enabled": [True, False]} in changes
+        [first] = [entry for entry in entries if entry["action"] == "created"]
+        assert first["changes"]["udp_enabled"] == [None, True]
+
+    def test_a_value_that_is_not_a_switch_is_answered_with_422(
+        self, authenticated_client: TestClient, created_project: dict[str, Any]
+    ) -> None:
+        credential_id = self._vendor(authenticated_client, created_project)
+        connector = self._create(authenticated_client, created_project, credential_id, {"num_proxies": 1}).json()
+        url = f"/api/v1/projects/{created_project['id']}/connectors/{connector['id']}"
+
+        for value in ("maybe", {"port": 1080}, 7):
+            assert authenticated_client.patch(url, json={"udp_enabled": value}).status_code == 422, value
+        assert authenticated_client.get(url).json()["udp_enabled"] is False
+
+    def test_connectors_that_cannot_relay_udp_are_refused_in_plain_words(
+        self, authenticated_client: TestClient, created_project: dict[str, Any], created_connector: dict[str, Any]
+    ) -> None:
+        oxylabs = self._credential(authenticated_client, created_project, "oxylabs", OXYLABS_CREDENTIAL)
+        isp = self._credential(authenticated_client, created_project, "oxylabs", {**OXYLABS_CREDENTIAL, "proxy_type": "isp"})
+        # Stored as its vendor check leaves it, without asking the vendor.
+        webshare = Credential(name="Webshare", type="webshare", project_id=created_project["id"], config={"api_key": "KEY"})
+        on_app_loop(authenticated_client, _store_credential, api_runtime(authenticated_client).session_factory, webshare)
+        aws = self._credential(authenticated_client, created_project, "aws", AWS_CREDENTIAL)
+        udp = {"udp_enabled": True}
+
+        refused = {
+            "no relay": self._create(authenticated_client, created_project, oxylabs, OXYLABS_POOL, **udp),
+            "port mode": self._create(authenticated_client, created_project, isp, {"num_proxies": 2}, **udp),
+            "list mode": self._create(authenticated_client, created_project, webshare.id, {"mode": "direct"}, **udp),
+            "cloud": self._create(authenticated_client, created_project, aws, AWS_CONNECTOR, **udp),
+            "static": authenticated_client.patch(
+                f"/api/v1/projects/{created_project['id']}/connectors/{created_connector['id']}", json=udp
+            ),
+        }
+
+        details = {kind: (response.status_code, response.json()["detail"]) for kind, response in refused.items()}
+        assert {status for status, _ in details.values()} == {422}
+        assert "its provider's YAML declares no UDP relay for its proxy type" in details["no relay"][1]
+        assert "each port of its proxy type is its own exit" in details["port mode"][1]
+        assert "its proxies come from the vendor's list" in details["list mode"][1]
+        assert "its cloud instances run Squid, which relays no UDP" in details["cloud"][1]
+        assert details["static"][1] == (
+            "API Test Connector cannot take HTTP/3 (UDP): it is a static connector. "
+            "Only vendor connectors with sessions whose provider YAML declares a UDP relay (udp) can."
+        )
+        listed = authenticated_client.get(f"/api/v1/projects/{created_project['id']}/connectors").json()["connectors"]
+        assert [connector["udp_enabled"] for connector in listed] == [False]
+
+    def test_a_move_to_a_type_without_a_relay_goes_through_and_only_turning_http3_on_again_is_refused(
+        self, authenticated_client: TestClient, created_project: dict[str, Any]
+    ) -> None:
+        """A switch left on without a relay carries no UDP, so the move goes through, with on given again or not."""
+        residential = self._vendor(authenticated_client, created_project)
+        mobile = self._vendor(authenticated_client, created_project, "mob")
+        connector = self._create(
+            authenticated_client, created_project, residential, {"num_proxies": 1}, udp_enabled=True
+        ).json()
+        url = f"/api/v1/projects/{created_project['id']}/connectors/{connector['id']}"
+
+        given_on = authenticated_client.patch(url, json={"credential_id": mobile, "udp_enabled": True})
+        moved = authenticated_client.patch(url, json={"credential_id": mobile})
+        turned_off = authenticated_client.patch(url, json={"udp_enabled": False})
+        turned_on = authenticated_client.patch(url, json={"udp_enabled": True})
+
+        assert given_on.status_code == 200, given_on.text
+        assert (moved.json()["credential_id"], moved.json()["udp_enabled"]) == (mobile, True)
+        assert (turned_off.status_code, turned_off.json()["udp_enabled"]) == (200, False)
+        assert turned_on.status_code == 422 and "declares no UDP relay" in turned_on.json()["detail"]
+
+    def test_a_switch_left_on_with_a_port_that_is_no_port_takes_edits_that_give_it_on_again(
+        self, authenticated_client: TestClient, created_project: dict[str, Any]
+    ) -> None:
+        """The web form sends the switch on every save, so a port gone wrong after a YAML edit blocks only turning on."""
+        spec = {**UDP_PORT_VENDOR_SPEC, "id": f"udpstale{uuid.uuid4().hex[:6]}"}
+        assert authenticated_client.post("/api/v1/providers", json={"spec": spec}).status_code == 201
+        credential_id = self._credential(
+            authenticated_client, created_project, spec["id"], {"proxy_type": "res", "username": "u", "password": "p"}
+        )
+        connector = self._create(
+            authenticated_client, created_project, credential_id, {"num_proxies": 1, "udp_port": 2080}, udp_enabled=True
+        ).json()
+        url = f"/api/v1/projects/{created_project['id']}/connectors/{connector['id']}"
+        # The YAML drops the field's range, so a value that is no port is stored.
+        unbounded = [{k: v for k, v in f.items() if k != "max"} for f in spec["connector_fields"]]
+        edited = authenticated_client.put(f"/api/v1/providers/{spec['id']}", json={"spec": {**spec, "connector_fields": unbounded}})
+        assert edited.status_code == 200, edited.text
+        assert authenticated_client.patch(url, json={"config": {"num_proxies": 1, "udp_port": 70000}}).status_code == 200
+
+        renamed = authenticated_client.patch(url, json={"name": "Renamed", "udp_enabled": True})
+        turned_off = authenticated_client.patch(url, json={"udp_enabled": False})
+        turned_on = authenticated_client.patch(url, json={"udp_enabled": True})
+
+        assert renamed.status_code == 200, renamed.text
+        assert (renamed.json()["name"], renamed.json()["udp_enabled"]) == ("Renamed", True)
+        assert turned_off.json()["udp_enabled"] is False
+        assert (turned_on.status_code, turned_on.json()["detail"]) == (
+            422, "Renamed cannot take HTTP/3 (UDP): the UDP port renders to '70000', not a port from 1 to 65535."
+        )
+
+
+async def _store_credential(session_factory: SessionFactory, credential: Credential) -> None:
+    async with session_factory() as session:
+        await CredentialRepository(session).create(credential)
+        await session.commit()
 
 
 async def _pin_created_at(session_factory: SessionFactory, connector_ids: list[str], at: datetime) -> None:

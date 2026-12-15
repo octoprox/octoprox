@@ -648,6 +648,7 @@ class ConnectorRepository:
             rate_limit_config=connector.rate_limit_config,
             traffic_config=connector.traffic_config,
             health_check_config=connector.health_check_config,
+            udp_enabled=connector.udp_enabled,
             traffic_reset_at=connector.traffic_reset_at,
             enabled=connector.enabled,
             pending_deletion=connector.pending_deletion,
@@ -679,6 +680,7 @@ class ConnectorRepository:
             model.rate_limit_config = connector.rate_limit_config
             model.traffic_config = connector.traffic_config
             model.health_check_config = connector.health_check_config
+            model.udp_enabled = connector.udp_enabled
             model.traffic_reset_at = connector.traffic_reset_at
             if not model.pending_deletion:
                 model.enabled = connector.enabled
@@ -771,6 +773,7 @@ class ConnectorRepository:
             rate_limit_config=model.rate_limit_config or {},
             traffic_config=model.traffic_config or {},
             health_check_config=model.health_check_config or {},
+            udp_enabled=model.udp_enabled,
             traffic_reset_at=model.traffic_reset_at,
             enabled=model.enabled,
             pending_deletion=model.pending_deletion,

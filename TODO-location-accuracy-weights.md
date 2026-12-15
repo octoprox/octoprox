@@ -34,4 +34,4 @@ Requests then start on the provider that most often exits where asked, and weigh
   - its own project setting or mode;
   - what counts against a connector (contradicted only, or unknown too);
   - whether it applies to dynamic connectors only, since fixed rows are already chosen by where they were seen.
-- **Before building**, state the cost per connector kind: request path, writes, feed size, and the effect on spidey.
+- **Before building**, state the cost per connector kind: request path, writes, feed size, and the effect on large installs.

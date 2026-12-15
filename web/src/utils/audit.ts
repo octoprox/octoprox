@@ -68,6 +68,7 @@ const FIELD_NAMES: Record<string, string> = {
   client_ip: 'Address',
   user_agent: 'Browser',
   token_name: 'Token',
+  udp_enabled: 'HTTP/3 (UDP)',
   // A project's alert settings (under Alerts), in the Alert settings tab's words.
   success_rate: 'Warn about a low success rate',
   success_warning_below: 'Success rate: warning below (%)',

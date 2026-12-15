@@ -28,6 +28,7 @@ from tests.mcp.conftest import LEGACY, MODERN, Asking, McpClient, Tokens
 from tests.mcp.test_read_tools import _answer, _error, _project
 from tests.mcp.test_server import refused
 from tests.routes.test_attention import _check, _connector, _proxies
+from tests.routes.test_connectors import UDP_PORT_VENDOR_SPEC, UDP_VENDOR_SPEC
 from tests.services.conftest import AWS
 from tests.waits import until
 
@@ -624,6 +625,66 @@ class TestSetConnector:
             "action": "block",
             "price_per_gb": 1.5,
         }
+
+    def test_http3_on_where_the_provider_declares_a_relay_shown_by_the_connectors_tool_and_off_again(
+        self,
+        async_client: TestClient,
+        auth_headers: dict[str, str],
+        tokens: Tokens,
+        pools: dict[str, Any],
+    ) -> None:
+        added_vendor = async_client.post("/api/v1/providers", json={"spec": UDP_VENDOR_SPEC}, headers=auth_headers)
+        assert added_vendor.status_code == 201, added_vendor.text
+        resi = _connector(
+            async_client,
+            pools["id"],
+            "Resi",
+            "udpvendor",
+            credential={"proxy_type": "res", "username": "u", "password": "p"},
+            config={"num_proxies": 1},
+        )
+        mcp = McpClient(async_client, tokens.editor)
+        named = {"project": "shop", "connector": "resi"}
+
+        added = _answer(mcp, "octoprox_set_connector", {**named, "udp_enabled": True})
+        shown = _answer(McpClient(async_client, tokens.viewer), "octoprox_connectors", named)
+        off = _answer(mcp, "octoprox_set_connector", {**named, "udp_enabled": False})
+        static = _error(mcp, "octoprox_set_connector", {"project": "shop", "connector": "main", "udp_enabled": True})
+
+        # The relay the provider's YAML declares shows while HTTP/3 is on.
+        relay = {"port": 1080, "username_suffix": "-udp"}
+        assert (added["changed"], added["before"]["udp_enabled"], added["before"]["udp"]) == (True, False, None)
+        assert (added["after"]["udp_enabled"], added["after"]["udp"]) == (True, relay)
+        assert shown["connectors"][0]["udp_enabled"] is True
+        assert (off["changed"], off["after"]["udp_enabled"], off["after"]["udp"]) == (True, False, None)
+        assert static == (
+            "Error executing tool octoprox_set_connector: Main cannot take HTTP/3 (UDP): it is a static connector. "
+            "Only vendor connectors with sessions whose provider YAML declares a UDP relay (udp) can."
+        )
+        first, _off = reversed(_history(async_client, auth_headers, "connector", resi.id, "updated"))
+        assert first["changes"] == {"udp_enabled": [False, True]}
+
+    def test_http3_shows_the_port_rendered_for_the_connector(
+        self,
+        async_client: TestClient,
+        auth_headers: dict[str, str],
+        tokens: Tokens,
+        pools: dict[str, Any],
+    ) -> None:
+        """The YAML gives the port as a connector field: the answer names the port this connector uses."""
+        added_vendor = async_client.post("/api/v1/providers", json={"spec": UDP_PORT_VENDOR_SPEC}, headers=auth_headers)
+        assert added_vendor.status_code == 201, added_vendor.text
+        credential = {"proxy_type": "res", "username": "u", "password": "p"}
+        _connector(async_client, pools["id"], "Own", "udpportvendor", credential=credential, config={"udp_port": 10800})
+        _connector(async_client, pools["id"], "Default", "udpportvendor", credential=credential, config={})
+        mcp = McpClient(async_client, tokens.editor)
+
+        turn_on = {"project": "shop", "udp_enabled": True}
+        own = _answer(mcp, "octoprox_set_connector", {**turn_on, "connector": "own"})
+        default = _answer(mcp, "octoprox_set_connector", {**turn_on, "connector": "default"})
+
+        assert (own["before"]["udp"], own["after"]["udp"]) == (None, {"port": 10800, "username_suffix": None})
+        assert default["after"]["udp"] == {"port": 1080, "username_suffix": None}
 
     def test_a_setting_must_be_given(
         self, async_client: TestClient, tokens: Tokens, pools: dict[str, Any]

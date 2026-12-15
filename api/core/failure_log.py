@@ -24,6 +24,7 @@ import structlog
 from python_socks import ProxyConnectionError, ProxyError
 
 from api.core import utc_now
+from api.core.http_tunnel import UpstreamRefusalError
 from api.core.logging import scrubbed
 from api.core.publishers import BatchPublisher
 from api.core.stats import FailureCountKey, FailureExample, FailureKind
@@ -96,6 +97,8 @@ class RequestFailure:
     # what it said about it besides (its explaining headers and body text).
     upstream_status: int | None = None
     upstream_message: str | None = None
+    # The reply code when a SOCKS5 upstream refused the request: what a SOCKS5 client is refused with in turn.
+    upstream_reply: int | None = None
     latency_ms: float | None = None
     # The step of the request's latency it failed in (a Step), and the milliseconds each step it went through took.
     step: str | None = None
@@ -130,6 +133,7 @@ def build_failure(
     timer: RequestTimer | None = None,
     upstream_status: int | None = None,
     upstream_message: str | None = None,
+    upstream_reply: int | None = None,
     method: str | None = None,
     target: str | None = None,
 ) -> RequestFailure:
@@ -166,6 +170,7 @@ def build_failure(
         proxy=f"{proxy.host}:{proxy.port}" if proxy else None,
         upstream_status=upstream_status,
         upstream_message=upstream_message or None,
+        upstream_reply=upstream_reply,
         latency_ms=round(latency_ms, 1) if latency_ms is not None else None,
         step=timer.step.value if timer is not None else None,
         steps={step.value: round(ms, 1) for step, ms in timer.steps.items()} if timer is not None else None,
@@ -175,8 +180,11 @@ def build_failure(
 def classify_upstream_error(exc: BaseException, proxy: Proxy) -> tuple[FailureKind, int | None]:
     """The kind of a failure on the upstream leg, and the vendor's HTTP status if it answered with one.
 
-    A refused handshake carries an HTTP status from an HTTP upstream and a reply code from SOCKS; only a status is reported.
+    A refused handshake carries an HTTP status from an HTTP upstream and a reply code from SOCKS; only a status is reported
+    (:func:`socks_reply` has the code). Octoprox's own refusals say which they carry, whatever the row's protocol.
     """
+    if isinstance(exc, UpstreamRefusalError):
+        return FailureKind.UPSTREAM_REJECTED, exc.upstream_status
     if isinstance(exc, ProxyError):
         code = exc.error_code if isinstance(exc.error_code, int) else None
         if code is None:
@@ -192,6 +200,15 @@ def classify_upstream_error(exc: BaseException, proxy: Proxy) -> tuple[FailureKi
     if isinstance(exc, ConnectionRefusedError | ProxyConnectionError | socket.gaierror) or type(exc) is OSError:
         return FailureKind.UPSTREAM_UNREACHABLE, None
     return FailureKind.UPSTREAM_ERROR, None
+
+
+def socks_reply(exc: BaseException, proxy: Proxy) -> int | None:
+    """The reply code a SOCKS5 upstream refused with, None for any other failure."""
+    if isinstance(exc, UpstreamRefusalError):
+        return exc.socks_reply
+    if isinstance(exc, ProxyError) and proxy.protocol is ProxyProtocol.SOCKS5 and isinstance(exc.error_code, int):
+        return exc.error_code
+    return None
 
 
 def _scrub(message: str, proxy: Proxy) -> str:

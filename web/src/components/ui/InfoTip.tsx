@@ -8,6 +8,8 @@ import { cn } from '../../utils/cn'
 
 const BUBBLE_WIDTH = 256
 const MARGIN = 8
+const GAP = 6
+const CLOSE_DELAY = 120
 
 /**
  * A small info icon that reveals a short explanation on hover, keyboard focus or a tap.
@@ -20,20 +22,27 @@ const MARGIN = 8
  *
  * The bubble is portalled to the document body and positioned with fixed
  * coordinates, so scrolling containers such as the docked inspector cannot
- * clip it, and it is shifted to stay inside the viewport.
+ * clip it, and it is shifted to stay inside the viewport. It opens below the
+ * icon, else above when it fits there, else on the roomier side scrolling
+ * inside; a press on it, or the mouse moving onto it, keeps it open.
  */
 export function InfoTip({ children, className, label = 'More information' }: { children: ReactNode; className?: string; label?: string }) {
   const [open, setOpen] = useState(false)
-  const [pos, setPos] = useState<{ left: number; top: number } | null>(null)
+  const [pos, setPos] = useState<{ left: number; top: number; maxHeight: number } | null>(null)
   const buttonRef = useRef<HTMLButtonElement>(null)
+  const bubbleRef = useRef<HTMLSpanElement>(null)
   // A press under way: the focus it brings is not keyboard focus, and its click decides.
   const pressed = useRef(false)
+  const closeTimer = useRef(0)
   const id = useId()
+
+  useEffect(() => () => window.clearTimeout(closeTimer.current), [])
 
   useEffect(() => {
     if (!open) return
     const close = (e: PointerEvent) => {
-      if (!buttonRef.current?.contains(e.target as Node)) setOpen(false)
+      const target = e.target as Node
+      if (!buttonRef.current?.contains(target) && !bubbleRef.current?.contains(target)) setOpen(false)
     }
     document.addEventListener('pointerdown', close)
     return () => document.removeEventListener('pointerdown', close)
@@ -43,15 +52,26 @@ export function InfoTip({ children, className, label = 'More information' }: { c
     if (!open) { setPos(null); return }
     const place = () => {
       const rect = buttonRef.current?.getBoundingClientRect()
-      if (!rect) return
+      const bubble = bubbleRef.current
+      if (!rect || !bubble) return
       const left = Math.min(Math.max(MARGIN, rect.left + rect.width / 2 - BUBBLE_WIDTH / 2), window.innerWidth - BUBBLE_WIDTH - MARGIN)
-      setPos({ left, top: rect.bottom + 6 })
+      // The whole bubble, border included, even while a max height cuts it.
+      const height = bubble.scrollHeight + bubble.offsetHeight - bubble.clientHeight
+      const below = window.innerHeight - MARGIN - rect.bottom - GAP
+      const above = rect.top - GAP - MARGIN
+      const down = height <= below || (height > above && below >= above)
+      const maxHeight = Math.min(down ? below : above, window.innerHeight - 2 * MARGIN)
+      const shown = Math.min(height, maxHeight)
+      const top = down ? rect.bottom + GAP : rect.top - GAP - shown
+      setPos({ left, top: Math.min(Math.max(MARGIN, top), window.innerHeight - MARGIN - shown), maxHeight })
     }
+    // The bubble's own scroll moves nothing.
+    const onScroll = (e: Event) => { if (e.target !== bubbleRef.current) place() }
     place()
-    window.addEventListener('scroll', place, true)
+    window.addEventListener('scroll', onScroll, true)
     window.addEventListener('resize', place)
     return () => {
-      window.removeEventListener('scroll', place, true)
+      window.removeEventListener('scroll', onScroll, true)
       window.removeEventListener('resize', place)
     }
   }, [open])
@@ -59,8 +79,9 @@ export function InfoTip({ children, className, label = 'More information' }: { c
   return (
     <span
       className={cn('relative inline-flex align-middle', className)}
-      onPointerEnter={(e) => { if (e.pointerType === 'mouse') setOpen(true) }}
-      onPointerLeave={(e) => { if (e.pointerType === 'mouse') setOpen(false) }}
+      // React counts the portalled bubble as inside this span; the delay lets the mouse cross the gap onto it.
+      onPointerEnter={(e) => { if (e.pointerType === 'mouse') { window.clearTimeout(closeTimer.current); setOpen(true) } }}
+      onPointerLeave={(e) => { if (e.pointerType === 'mouse') closeTimer.current = window.setTimeout(() => setOpen(false), CLOSE_DELAY) }}
     >
       <button
         ref={buttonRef}
@@ -71,18 +92,24 @@ export function InfoTip({ children, className, label = 'More information' }: { c
         // A press the browser takes over for a scroll ends here, with no click to clear it.
         onPointerCancel={() => { pressed.current = false }}
         onFocus={() => { if (!pressed.current) setOpen(true) }}
-        onBlur={() => { pressed.current = false; setOpen(false) }}
+        // A press on the bubble focuses it, which is no reason to close.
+        onBlur={(e) => { pressed.current = false; if (!bubbleRef.current?.contains(e.relatedTarget as Node | null)) setOpen(false) }}
         onClick={() => { pressed.current = false; setOpen((v) => !v) }}
         className="p-0.5 -m-0.5 rounded-sm text-fg-subtle hover:text-fg focus:outline-hidden focus:ring-1 focus:ring-ring"
       >
         <Info className="w-3.5 h-3.5" />
       </button>
-      {open && pos && createPortal(
+      {open && createPortal(
+        // Hidden until placed, so it never shows at a wrong spot first.
         <span
+          ref={bubbleRef}
           id={id}
           role="tooltip"
-          style={{ position: 'fixed', left: pos.left, top: pos.top, width: BUBBLE_WIDTH }}
-          className="z-100 block rounded-lg border border-line bg-surface p-2.5 text-xs font-normal leading-relaxed text-fg shadow-lg normal-case"
+          tabIndex={-1}
+          // React passes a portal's clicks up to the icon's parents, such as a sortable column header.
+          onClick={(e) => e.stopPropagation()}
+          style={{ position: 'fixed', left: pos?.left ?? 0, top: pos?.top ?? 0, width: BUBBLE_WIDTH, maxHeight: pos?.maxHeight, visibility: pos ? undefined : 'hidden' }}
+          className="z-100 block overflow-y-auto overscroll-contain rounded-lg border border-line bg-surface p-2.5 text-xs font-normal leading-relaxed text-fg shadow-lg normal-case outline-hidden"
         >
           {children}
         </span>,

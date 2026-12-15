@@ -15,7 +15,7 @@ import structlog
 
 from api.core import utc_now
 from api.core.roles import JobKind
-from api.core.stats import HOST_OVERFLOW, MetricDelta, RequestCount
+from api.core.stats import HOST_HTTP3, HOST_OVERFLOW, MetricDelta, RequestCount
 from api.db.alert_repository import AlertRepository
 from api.db.audit_repository import AuditRepository, SystemSettingsRepository
 from api.db.auth_repository import ApiTokenRepository, OAuthClientRepository
@@ -211,7 +211,7 @@ class MetricsFlushJob(Job):
                 evidence.setdefault(key, RequestCount()).merge(counts)
         hosts: Counter[ConnectorSiteKey] = Counter()
         for (project_id, connector_id, host), delta in windows.hosts.items():
-            if project_id not in recording or host == HOST_OVERFLOW or delta.request_count <= 0:
+            if project_id not in recording or host in (HOST_OVERFLOW, HOST_HTTP3) or delta.request_count <= 0:
                 continue
             host_site = counted_site(host)
             if host_site is not None:

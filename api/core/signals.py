@@ -19,7 +19,11 @@ from blinker import signal
 #       target_host (str | None): the destination the request was for (the
 #       CONNECT target or the URL host), counted per host under the connector,
 #       location (LocationTarget | None): the place the client asked for, which
-#       exit reputation counts a dynamic connector's requests under
+#       exit reputation counts a dynamic connector's requests under,
+#       demand (bool, default True): False for a UDP association, which counts
+#       toward neither demand (cloud pool scaling) nor the outcomes
+#       health_based routing scores; target_host is then None, since its QUIC
+#       connections count on their host rows themselves
 request_completed = signal("request-completed")
 
 # Emitted when a request is refused before it reaches an upstream proxy (no
@@ -27,7 +31,9 @@ request_completed = signal("request-completed")
 # an invalid location); counted as demand. A preflight mismatch came after its
 # echo through the proxy, so it completes as a failed request instead.
 # Sender: ProxyServer
-# Args: project_id (str), reason (str)
+# Args: project_id (str), reason (str),
+#       demand (bool, default True): False for a UDP association's refusal,
+#       which counts as no demand
 request_rejected = signal("request-rejected")
 
 # Emitted for every request that failed or was refused, describing why, for

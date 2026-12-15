@@ -779,6 +779,20 @@ How often the connector's proxies are health-checked. Empty, they are checked ev
 
 Every connector response also carries `health_check_interval`, the seconds its proxies are checked at now (its own interval or the install's), and `default_health_check_interval`, the install's. A proxy still initializing (a new cloud instance) is checked at the install's interval until a check finds it healthy, whatever its connector sets.
 
+#### HTTP/3 (udp_enabled)
+
+Whether SOCKS5 clients can send HTTP/3 (QUIC) through the connector with UDP ASSOCIATE: `true` or `false`, `false` by default. The vendor relay it goes through is the one its provider's YAML declares for the connector's proxy type (`udp`, see [HTTP/3 (UDP)]({{ site.baseurl }}/providers#http3-udp)), on the host of the connector's proxies, with the same vendor session. When the YAML gives the relay's port as a template, the port is the one it renders from the connector's provider settings (`config`), so a connector changes it there. TCP keeps the connector's proxies either way.
+
+Only a connector whose proxy type runs sessions (dynamic or pooled) and declares a relay takes `true`. Any other connector answers `422` with the reason: a cloud, static, port-mode or list-mode connector, a session type whose provider YAML has no `udp`, or a relay whose port renders to no port from 1 to 65535 for the connector (`the UDP port renders to '70000', not a port from 1 to 65535`). Only a request turning it on from `false` is checked, so a connector left with `true` takes any other edit, `udp_enabled: true` given again included. `false` needs no relay, so any connector takes it. A connector with a domain whitelist takes no UDP, whatever its switch. On a connector with a domain blacklist, the blacklist applies to each QUIC connection by its site name: the name the client's SOCKS5 UDP header carries, else the one its TLS handshake asks for. A connection whose name stays unknown is let through.
+
+```json
+{
+  "udp_enabled": true
+}
+```
+
+Every connector response carries `udp_enabled`. The provider list (`GET /api/v1/providers`) gives each proxy type's relay as `udp` (`port`, `username_suffix`) as the YAML gives it, `null` for a type that declares none: `port` is a number, or a template string such as `"{connector.udp_port|or:1080}"`.
+
 #### Traffic Limits (traffic_config)
 
 Connectors meter the bytes through their proxies per billing period and can cap them. `traffic_config` holds the period, the limit, what happens at the limit and the price per GB; see the [Traffic Limits & Billing]({{ site.baseurl }}/traffic-limits) guide. Only explicit choices are stored, a key at its default is dropped.
@@ -1198,6 +1212,8 @@ GET /api/v1/projects/{project_id}/metrics/hosts?range=24h&connector_id=…&searc
 
 `request_share` and `bytes_share` (0-100) are the host's part of the window's requests and of its bytes both ways. A host named `overflow_host` is where requests to hosts beyond a configured ceiling were folded (see `metrics.hosts.max_hosts` in [Configuration]({{ site.baseurl }}/configuration#host-metrics); it never appears with the default of no ceiling); `enabled` is `false` when per-host counting is switched off, in which case nothing new is recorded. A connector entry whose `name` is `null` was deleted after its rows were written; its rows cascade with it on the next flush.
 
+HTTP/3 traffic is counted per QUIC connection under its site, and under the host `(http/3)` when its site name stayed unknown (see [UDP associations]({{ site.baseurl }}/metrics#udp-associations-http3)). Those requests are counted here alone, so with HTTP/3 clients `totals.request_count` can exceed the project's request count for the window; the bytes match.
+
 The busiest hosts over time, for a chart:
 
 ```bash
@@ -1312,7 +1328,7 @@ The examples seen last first. `kind` keeps one kind (leave it out for all of the
 }
 ```
 
-`kind` is one of `upstream_timeout`, `upstream_unreachable`, `upstream_rejected`, `upstream_error`, `client_closed`, `interrupted`, `preflight_mismatch` (the failures the request metrics count), `no_proxy_available`, `all_proxies_quarantined`, `exits_avoided` (every exit that could serve the request is avoided for its site by [exit reputation]({{ site.baseurl }}/exit-reputation#routing), or a sticky session's exit is), `traffic_limit_exceeded`, `invalid_location` (refused before a proxy was used), or `intercepted_request_failed` (one request inside a TLS-intercepted connection). `status` is what the client was answered; `upstream_status` is the vendor's HTTP status when an HTTP upstream refused the request, and `upstream_message` what it said about it besides: its error headers (such as `x-brd-error`) and the text of its error page, `null` when it said nothing more. `latency_ms` is the average time until the failure. `step` is the [step]({{ site.baseurl }}/metrics#latency-where-the-time-goes) of the request it failed in (`route`, `preflight`, `connect`, `handshake` or `response`), and `steps` how long each step it went through took; both are `null` for a request refused before a proxy was chosen and inside an intercepted connection. `count` is how many identical failures the example stands for, between `first_at` and `last_at`, from every gateway; `session_id` and `steps` are the first one's. `id` stays the same while the failure recurs. `total` is how many examples are kept and `max_entries` how many are kept per kind.
+`kind` is one of `upstream_timeout`, `upstream_unreachable`, `upstream_rejected`, `upstream_error`, `client_closed`, `interrupted`, `preflight_mismatch` (the failures the request metrics count), `no_proxy_available`, `all_proxies_quarantined`, `exits_avoided` (every exit that could serve the request is avoided for its site by [exit reputation]({{ site.baseurl }}/exit-reputation#routing), or a sticky session's exit is), `traffic_limit_exceeded`, `invalid_location` (refused before a proxy was used), or `intercepted_request_failed` (one request inside a TLS-intercepted connection). `status` is what the client was answered; `upstream_status` is the vendor's HTTP status when an HTTP upstream refused the request, and `upstream_message` what it said about it besides: its error headers (such as `x-brd-error`) and the text of its error page, `null` when it said nothing more. `method` is the client's: an HTTP method, `CONNECT` (an HTTP or SOCKS5 tunnel) or `UDP ASSOCIATE` (an [HTTP/3 association]({{ site.baseurl }}/connecting#http3-over-socks5-udp), whose `target` is `udp`); `target` is the host and port asked for. `latency_ms` is the average time until the failure. `step` is the [step]({{ site.baseurl }}/metrics#latency-where-the-time-goes) of the request it failed in (`route`, `preflight`, `connect`, `handshake` or `response`), and `steps` how long each step it went through took; both are `null` for a request refused before a proxy was chosen and inside an intercepted connection. `count` is how many identical failures the example stands for, between `first_at` and `last_at`, from every gateway; `session_id` and `steps` are the first one's. `id` stays the same while the failure recurs. `total` is how many examples are kept and `max_entries` how many are kept per kind.
 
 `newest` marks where the log stood when the first page was read. To tell how many examples are new or have happened again since, poll the head with it:
 

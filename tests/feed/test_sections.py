@@ -19,7 +19,13 @@ from api.models.connector import Connector
 from api.models.credential import Credential, CredentialType
 from api.models.location import LocationTarget
 from api.models.proxy import Proxy, ProxyProtocol
-from api.providers.sdk.descriptor import FieldSpec, ProviderDescriptor, split_scoped_key
+from api.providers.sdk.descriptor import (
+    FieldSpec,
+    ProviderDescriptor,
+    UdpRelay,
+    UdpSpec,
+    split_scoped_key,
+)
 from api.providers.sdk.loader import descriptor_from_dict, load_builtin_descriptors
 from api.providers.sdk.provider import DescriptorProvider
 
@@ -255,6 +261,22 @@ class TestRoutingCredential:
         assert on_gateway.is_dynamic
         assert rendered(on_gateway, shipped) == rendered(provider, credential)
         assert rendered(on_gateway, shipped)[1] == "s3cret-pinned"
+
+    def test_a_secret_the_udp_relay_reads_travels(self) -> None:
+        """The gateway renders a connector's UDP port and suffix from what travels, as the api checked its switch."""
+        descriptor = vendor()
+        [res] = descriptor.proxy_types
+        udp = UdpSpec(port="{credential.api_key|or:1080}", username_suffix="-{credential.api_key}")
+        descriptor = descriptor.model_copy(update={"proxy_types": [res.model_copy(update={"udp": udp})]})
+        credential = vendor_credential(api_key="2080")
+        provider = DescriptorProvider(descriptor, make_connector("vendor"), credential)
+
+        shipped = routing_credential(credential, provider)
+
+        assert shipped.config["api_key"] == "2080"
+        assert DescriptorProvider(descriptor, make_connector("vendor"), shipped).udp_relay() == UdpRelay(
+            port=2080, username_suffix="-2080"
+        )
 
     def test_a_credential_holding_nothing_to_leave_out_travels_as_it_is(self) -> None:
         credential = vendor_credential()

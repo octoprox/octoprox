@@ -3,7 +3,8 @@
 
 """Verify where a selected upstream really exits before forwarding a client's request: one echo through it, judged and cached.
 
-Only session-bound rows are checked, pooled slots and dynamic gateways, whose exit the vendor can move.
+Only session-bound rows are checked, pooled slots and dynamic gateways, whose exit the vendor can move. The echo goes
+through the upstream proxy over TCP, or for a UDP association over HTTP/3 through the vendor's UDP relay (:class:`EchoPath`).
 """
 
 from __future__ import annotations
@@ -12,10 +13,11 @@ import asyncio
 import json
 import random
 import time
+from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from datetime import datetime, timedelta
 from functools import partial
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import structlog
 
@@ -48,7 +50,9 @@ from api.providers.sdk.strategies import (
 from api.strategies.sticky import STICKY_BINDING_TTL_SECONDS
 
 if TYPE_CHECKING:
+    from api.core.vendor_udp import VendorAssociation
     from api.gateway.sightings import SightingPublisher
+    from api.providers.sdk.sources import IpDiscoverer
     from api.routing.exclusions import LocalExclusions
 
 logger = structlog.get_logger()
@@ -56,6 +60,8 @@ logger = structlog.get_logger()
 # Who set a preflight requirement (``PreflightVerdict.required_by``).
 REQUIRED_BY_REQUEST = "request"
 REQUIRED_BY_VENDOR = "vendor"
+# The reason of a verdict whose echo answered no IP.
+ECHO_FAILED = "echo request failed"
 
 # How long a moved client session keeps its generation past its verdict, in
 # seconds: the sticky binding's idle time. A session in use echoes again when
@@ -102,6 +108,11 @@ class PreflightVerdict(NamedTuple):
     def is_fresh(self, now: datetime) -> bool:
         """Whether a cached verdict still answers for its session at ``now``."""
         return self.fresh_until is None or self.fresh_until > now
+
+    @property
+    def echo_failed(self) -> bool:
+        """Whether an echo ran and answered no IP: an error, no IP in its answer, or a handshake that failed."""
+        return self.ip is None and self.reason == ECHO_FAILED
 
     def acceptable(self, rules: LocationRules, allowed: Sequence[str] = ()) -> bool:
         """Whether this verdict lets the request through under the project's ``rules``; one with no requirement never refuses.
@@ -229,6 +240,71 @@ class PreflightVerdict(NamedTuple):
 SKIP = PreflightVerdict(ok=True, expected=None, observed=None, ip=None, reason="not applicable")
 
 
+class EchoPath(ABC):
+    """How a check's echo reaches the exit under check, and which of the session's cached verdicts stands for it."""
+
+    # Appended to the verdict's cache key, so a verdict over one path never stands in for one over another.
+    cache_suffix = ""
+
+    @abstractmethod
+    async def fetch(
+        self, discoverer: IpDiscoverer, timeout: float | None, *, log_context: dict[str, Any]
+    ) -> tuple[str | None, LocationTarget | None]:
+        """The echo's ``(ip, place)``, ip None for an echo that failed past the upstream, within ``timeout`` seconds.
+
+        Raises:
+            The upstream's failure (:data:`~api.providers.sdk.sources.UPSTREAM_ERRORS`), TimeoutError past ``timeout``.
+        """
+
+    def answers(self, cached: PreflightVerdict, generation: int, now: datetime) -> bool:
+        """Whether ``cached`` answers a check at ``generation``: its own while fresh, or a later one another request
+        moved the session to, which the caller follows."""
+        return cached.generation > generation or (cached.generation == generation and cached.is_fresh(now))
+
+
+class TcpEcho(EchoPath):
+    """The echo over TCP through the upstream proxy itself, as every request's check runs."""
+
+    def __init__(self, proxy_url: str) -> None:
+        self.proxy_url = proxy_url
+
+    async def fetch(
+        self, discoverer: IpDiscoverer, timeout: float | None, *, log_context: dict[str, Any]
+    ) -> tuple[str | None, LocationTarget | None]:
+        bound = asyncio.timeout(timeout)
+        try:
+            async with bound:
+                return await discoverer.discover_with_place(self.proxy_url, log_context=log_context, raise_upstream=True)
+        except TimeoutError:
+            if not bound.expired():
+                raise
+            # The failure log words it with this bound, not the proxy's connection timeout.
+            raise TimeoutError(f"No answer from the echo through the upstream proxy within {timeout:g} seconds") from None
+
+
+class RelayEcho(EchoPath):
+    """The echo over HTTP/3 through a vendor's UDP relay, at the authority the echo advertised: a UDP association's check.
+
+    Its verdicts are cached apart, and answer only for the vendor session the association has open.
+    """
+
+    cache_suffix = ":udp"
+
+    def __init__(self, vendor: VendorAssociation, authority: tuple[str, int]) -> None:
+        self.vendor = vendor
+        self.authority = authority
+
+    async def fetch(
+        self, discoverer: IpDiscoverer, timeout: float | None, *, log_context: dict[str, Any]
+    ) -> tuple[str | None, LocationTarget | None]:
+        return await discoverer.discover_through_relay(
+            self.vendor, self.authority, timeout=timeout, log_context=log_context, raise_upstream=True
+        )
+
+    def answers(self, cached: PreflightVerdict, generation: int, now: datetime) -> bool:
+        return cached.generation == generation and cached.is_fresh(now)
+
+
 class PreflightChecker:
     """Runs and caches per-proxy exit verification on a gateway; a verdict is read from the cache before the echo and
     written to it in the background after.
@@ -282,6 +358,10 @@ class PreflightChecker:
     def max_attempts(self) -> int:
         """Proxies to try under ``retry`` before giving up."""
         return self._geo_service.settings.preflight_max_attempts
+
+    def h3_authority(self) -> tuple[str, int] | None:
+        """Where the echo speaks HTTP/3, while it advertises so (:meth:`GeoService.h3_authority`)."""
+        return self._geo_service.h3_authority()
 
     # --- what a request requires ---------------------------------------------------
 
@@ -347,6 +427,8 @@ class PreflightChecker:
         session_id: str | None,
         requested: LocationTarget | None,
         allowed: Sequence[str] = (),
+        timeout: float | None = None,
+        path: EchoPath | None = None,
     ) -> PreflightVerdict:
         """Verify the exit of ``proxy``, its credentials resolved, against the location the request requires.
 
@@ -357,6 +439,9 @@ class PreflightChecker:
 
         Args:
             allowed: the connector's declared countries, which with the rules decide whether a vendor's promise can refuse.
+            timeout: seconds the echo may take in all, None for no bound beyond the echo client's own; past it the
+                echo fails as an upstream that stayed silent (TimeoutError).
+            path: how the echo reaches the exit, and which cached verdicts answer for it; None echoes through ``proxy``.
 
         Raises:
             The upstream's error (:data:`~api.providers.sdk.sources.UPSTREAM_ERRORS`) when it failed the echo.
@@ -378,41 +463,38 @@ class PreflightChecker:
         if rotating and not guaranteed and not self._sample_rotating(proxy):
             return SKIP
 
-        key: str | None = GEO_PREFLIGHT_KEY.format(project_id=project.id, proxy_id=proxy.id)
-        if vendor_session:
-            # The same client session may ask for another place next time; the
-            # vendor then routes it elsewhere, so the verdict is per place too.
-            # Every generation of the session shares the key.
-            key = f"{key}:{session_id}:{expected.key if expected else '-'}"
-        elif rotating:
-            key = None
+        path = path or TcpEcho(proxy.url)
+        key = self._key(project, proxy, session_id, expected)
+        if key:
+            key += path.cache_suffix
         cached = await self._cached(key) if key else None
         generation = proxy.session_generation
         # A pooled slot's key names no requirement, and the same slot may serve
         # a request that asked for a place and one that rode on the vendor's
         # promise, which ``acceptable`` judges differently; a verdict is reused
         # only for the requirement it answered, and a session's only for the
-        # vendor session it echoed, while fresh.
-        if cached is not None and cached.expected == expected and cached.required_by == required_by:
-            if cached.generation > generation:
-                # Another request moved the session further meanwhile: it goes on from there.
-                return cached
-            if cached.generation == generation and cached.is_fresh(utc_now()):
-                return cached
+        # vendor session it echoed, while fresh (or one moved further, over TCP).
+        if (
+            cached is not None
+            and cached.expected == expected
+            and cached.required_by == required_by
+            and path.answers(cached, generation, utc_now())
+        ):
+            return cached
 
         self.checks += 1
         started = time.monotonic()
         # An upstream failing the echo raises here, uncached: it is the
         # request's own failure, and the next request asks the vendor again.
-        ip, endpoint = await self._geo_service.discoverer().discover_with_place(
-            proxy.url,
+        ip, endpoint = await path.fetch(
+            self._geo_service.discoverer(),
+            timeout,
             log_context={"proxy_id": proxy.id, "project_id": project.id, "preflight": True},
-            raise_upstream=True,
         )
         observed_at = utc_now()
         if ip is None:
             verdict = PreflightVerdict(
-                ok=True, expected=expected, observed=None, ip=None, reason="echo request failed", required_by=required_by,
+                ok=True, expected=expected, observed=None, ip=None, reason=ECHO_FAILED, required_by=required_by,
                 generation=generation,
             )
             # Short cache so a broken echo endpoint does not add a timeout to every request.
@@ -506,6 +588,35 @@ class PreflightChecker:
             ttl = self._verdict_ttl(proxy, elapsed=time.monotonic() - started)
             self._store_later(key, verdict, ttl=ttl, project_id=project.id)
         return verdict
+
+    async def generation_of(
+        self, project: Project, proxy: Proxy, session_id: str | None, requested: LocationTarget | None
+    ) -> int:
+        """The vendor session generation the client session is on, as its cached TCP verdict says; ``proxy``'s own when
+        none says later.
+
+        A UDP association checked over HTTP/3 renders its session there before its vendor association opens, as a TCP
+        check follows a move another request made.
+        """
+        expected, required_by = self.requirement(requested, proxy)
+        key = self._key(project, proxy, session_id, expected)
+        cached = await self._cached(key) if key else None
+        if cached is None or cached.expected != expected or cached.required_by != required_by:
+            return proxy.session_generation
+        return max(cached.generation, proxy.session_generation)
+
+    @staticmethod
+    def _key(project: Project, proxy: Proxy, session_id: str | None, expected: LocationTarget | None) -> str | None:
+        """Where the TCP verdict of a check is cached; None for a rotating request on a dynamic gateway, which shares nothing."""
+        key = GEO_PREFLIGHT_KEY.format(project_id=project.id, proxy_id=proxy.id)
+        if not proxy.is_dynamic_gateway:
+            return key
+        if not proxy.metadata.get(META_SESSION_ID):
+            return None
+        # The same client session may ask for another place next time; the
+        # vendor then routes it elsewhere, so the verdict is per place too.
+        # Every generation of the session shares the key.
+        return f"{key}:{session_id}:{expected.key if expected else '-'}"
 
     def _verdict_ttl(self, proxy: Proxy, *, elapsed: float) -> int:
         """How long a verdict is trusted: the preflight TTL, or what is left of the vendor session when that is shorter.
@@ -622,7 +733,7 @@ class PreflightChecker:
     def rejection_message(verdict: PreflightVerdict, rules: LocationRules, allowed: Sequence[str] = ()) -> str:
         expected = verdict.expected.describe() if verdict.expected else "?"
         if verdict.ip is None:
-            return f"Exit location not checked, echo request failed: requested {expected}"
+            return f"Exit location not checked, {ECHO_FAILED}: requested {expected}"
         observed = verdict.observed.describe() if verdict.observed else "unknown"
         if rules.contradicted == ContradictedAction.EVIDENCE and verdict.required_by == REQUIRED_BY_VENDOR and verdict.observed is not None:
             exit_country = verdict.observed.country

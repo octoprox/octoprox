@@ -1255,7 +1255,7 @@ export interface ProviderSummary {
   credential_fields: ProviderField[]
   connector_fields: ProviderField[]
   proxy_type_field: string | null
-  proxy_types: { key: string; label: string; mode: string }[]
+  proxy_types: { key: string; label: string; mode: string; udp: UdpRelay | null }[]
   egress_hosts: string[]
   gateway_hosts: string[]
   has_validation: boolean
@@ -1388,6 +1388,17 @@ export interface HealthCheckConfig {
   interval_seconds?: number
 }
 
+/** Where a vendor relays UDP for HTTP/3, as a proxy type of its provider's YAML declares it (`udp`). */
+export interface UdpRelay {
+  /**
+   * The vendor's SOCKS5 port on the host of the type's proxies: a number, or a template each connector renders for
+   * itself, such as `{connector.udp_port|or:1080}`.
+   */
+  port: number | string
+  /** Added to the vendor session username for UDP only, and may be a template; null for none. */
+  username_suffix: string | null
+}
+
 /**
  * Traffic accounting, limit and pricing for a connector. Only explicit choices are
  * stored; a missing key means the default in TRAFFIC_DEFAULTS.
@@ -1476,6 +1487,8 @@ export interface Connector {
   health_check_interval: number
   /** The install's default interval, which a connector without its own uses. */
   default_health_check_interval: number
+  /** HTTP/3 (UDP) on: it goes through the relay its provider's proxy type declares. */
+  udp_enabled: boolean
   traffic_reset_at: string | null
   traffic_usage: TrafficUsage | null
   enabled: boolean
@@ -1502,6 +1515,7 @@ export interface ConnectorCreate {
   rate_limit_config?: RateLimitConfig
   traffic_config?: TrafficConfig
   health_check_config?: HealthCheckConfig
+  udp_enabled?: boolean
   enabled?: boolean
 }
 
@@ -1513,6 +1527,7 @@ export interface ConnectorUpdate {
   rate_limit_config?: RateLimitConfig
   traffic_config?: TrafficConfig
   health_check_config?: HealthCheckConfig
+  udp_enabled?: boolean
   enabled?: boolean
 }
 

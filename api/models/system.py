@@ -212,6 +212,27 @@ class GatewaySnapshot(BaseModel):
     mitm_captures_dropped: int
     # The tunnel endpoints this gateway runs, one per protocol it terminates.
     tunnels: list[TunnelEndpointState]
+    # The UDP relay (SOCKS5 UDP ASSOCIATE): associations open now; those set up since start and their setup seconds
+    # summed; refused without a failure-log entry, by reason; payload bytes and datagrams relayed, by direction (sent,
+    # received); datagrams dropped, by reason; QUIC connections, by where their site name came from (header,
+    # handshake, unknown); site names looked up near the exit, by result (pinned, fallback); and the kernel's
+    # receive-buffer drops for the network namespace, None where unknown. Defaults let a snapshot from an older gateway
+    # be read; a gateway whose relay is off sends its refusals alone.
+    udp_associations: int = 0
+    udp_associate_setups: int = 0
+    udp_associate_seconds: float = 0.0
+    udp_associate_refused: dict[str, int] = Field(default_factory=dict)
+    udp_bytes: dict[str, int] = Field(default_factory=dict)
+    udp_datagrams: dict[str, int] = Field(default_factory=dict)
+    udp_dropped: dict[str, int] = Field(default_factory=dict)
+    udp_connections: dict[str, int] = Field(default_factory=dict)
+    udp_lookups: dict[str, int] = Field(default_factory=dict)
+    udp_rcvbuf_errors: int | None = None
+    # The associations' location checks over HTTP/3 through vendors' relays since start, by outcome (ok,
+    # error_status, handshake_failed, failed, timeout); None before the first.
+    h3_echo: dict[str, int] | None = None
+    # CONNECT-UDP (RFC 9298) requests the proxy listener refused with a 501 since start.
+    connect_udp_refused: int = 0
 
 
 # Every live gateway's part of its last heartbeat, by instance id in order; none when the heartbeats cannot be read.
@@ -341,6 +362,9 @@ class InstanceSnapshot(BaseModel):
     gateway: GatewaySnapshot | None = None
     controller: ControllerSnapshot | None = None
     worker: WorkerSnapshot | None = None
+    # The HTTP/3 echo the process serves (api and all roles), its connections and requests since start by outcome
+    # (served, handshake_failed, trusted_peer, busy); None while it does not run.
+    h3_echo: dict[str, int] | None = None
 
 
 # --- System view: the cluster ------------------------------------------------------------------

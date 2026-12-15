@@ -84,6 +84,7 @@ from api.models.proxy import MAX_QUARANTINE_LIFTS, ProxyPage, ProxyResponse, Pro
 from api.models.release import ReleasesResponse
 from api.models.system import SystemTopology, WorkStreams
 from api.models.user import UserRole
+from api.providers.sdk.descriptor import UdpRelay
 
 # The most characters of third-party text an answer carries.
 THIRD_PARTY_CHARS = 300
@@ -354,6 +355,13 @@ RateLimitChange = Annotated[
 HealthCheckChange = Annotated[
     HealthCheckSeconds | Literal["default"],
     Field(description='Seconds between two health checks of each proxy, 10-86400, or "default" for the install\'s'),
+]
+UdpSwitch = Annotated[
+    bool,
+    Field(
+        description="True turns HTTP/3 (UDP) on, through the vendor relay its provider's YAML declares (udp on a "
+        "proxy type of sessions); false turns it off"
+    ),
 ]
 
 
@@ -984,12 +992,18 @@ class McpConnectorSettings(BaseModel):
         description="Its own health check interval; null when the install's default applies"
     )
     traffic: TrafficConfig = Field(description="Its traffic settings, the limit in bytes")
+    udp_enabled: bool = Field(description="Whether HTTP/3 (UDP) is on")
+    udp: UdpRelay | None = Field(
+        description="Where its vendor relays UDP for HTTP/3: the port and username suffix its provider's YAML gives "
+        "for this connector; null while HTTP/3 is off, or when the YAML declares none or gives no valid port"
+    )
 
     @classmethod
     def of(
-        cls, connector: Connector, size_key: str | None, country_key: str | None
+        cls, connector: Connector, size_key: str | None, country_key: str | None, udp: UdpRelay | None = None
     ) -> McpConnectorSettings:
-        """The connector's settings, Maximum proxies and the countries read under the keys its type keeps them."""
+        """The connector's settings, Maximum proxies and the countries read under the keys its type keeps them, and
+        ``udp``, the relay its proxy type declares rendered for it, shown while HTTP/3 is on."""
         size = connector.config.get(size_key) if size_key else None
         return cls(
             enabled=connector.enabled,
@@ -999,6 +1013,8 @@ class McpConnectorSettings(BaseModel):
             rate_limit=connector.parsed_rate_limit_config,
             health_check_interval_seconds=connector.own_health_check_interval,
             traffic=connector.parsed_traffic_config,
+            udp_enabled=connector.udp_enabled,
+            udp=udp if connector.udp_enabled else None,
         )
 
 
@@ -1036,8 +1052,8 @@ class ConnectorChange(BaseModel):
             connector_id=after.id,
             name=after.name,
             cloud=adjustment.cloud,
-            before=McpConnectorSettings.of(before, *keys),
-            after=McpConnectorSettings.of(after, *keys),
+            before=McpConnectorSettings.of(before, *keys, adjustment.udp),
+            after=McpConnectorSettings.of(after, *keys, adjustment.udp),
             instances=(CLOUD_RESUMED if after.enabled else CLOUD_PAUSED)
             if paused_or_resumed
             else None,

@@ -288,6 +288,8 @@ class ConnectorModel(Base):
     traffic_reset_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     rate_limit_config: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
     health_check_config: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    # HTTP/3 (UDP) through the vendor relay its provider's proxy type declares; off takes no UDP.
+    udp_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=text("false"))
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now, onupdate=utc_now)
 

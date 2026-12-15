@@ -6,7 +6,9 @@
 The project's two location decisions say whether a verdict refuses the
 request, and the routing strategy whether a refused one may move to another
 eligible proxy, up to ``preflight_max_attempts``; what a mismatch does to the
-proxy itself was decided by its sighting preflight, not here.
+proxy itself was decided by its sighting preflight, not here. A UDP
+association checked over HTTP/3 through its vendor's relay gets one echo, and
+any failure of it refuses (:meth:`ExitVerifier.verify_relay`).
 """
 
 from __future__ import annotations
@@ -24,7 +26,7 @@ from api.core import utc_now
 from api.core.http_tunnel import TunnelRefusedError
 from api.geo.attributor import ProxyAttributor
 from api.geo.models import META_DISCOVERED_IP, LocationRules
-from api.geo.preflight import PreflightChecker, PreflightVerdict
+from api.geo.preflight import PreflightChecker, PreflightVerdict, RelayEcho
 from api.geo.readers import is_ip
 from api.models.location import LocationTarget
 from api.models.project import Project
@@ -32,9 +34,13 @@ from api.models.proxy import Proxy
 from api.providers.sdk.sources import UPSTREAM_ERRORS
 
 if TYPE_CHECKING:
+    from api.core.vendor_udp import VendorAssociation
     from api.routing.router import Router
 
 logger = structlog.get_logger()
+
+# How long a UDP association's HTTP/3 echo through its vendor's relay may take, in seconds.
+RELAY_ECHO_SECONDS = 4.0
 
 
 class ExitSource(StrEnum):
@@ -90,9 +96,18 @@ class ExitDecision:
     def rejected(self) -> bool:
         return self.rejection is not None
 
+    @property
+    def refuses(self) -> bool:
+        """Whether the request is refused here: a rejection, or the upstream failing the echo."""
+        return self.rejected or self.upstream_error is not None
+
     def known_exit(self) -> ExitIp | None:
         """The exit the request goes out through as far as Octoprox knows: preflight's answer, else the row's last recorded one."""
         return self.exit_ip or ExitIp.last_seen(self.proxy)
+
+
+class RelayEchoFailedError(Exception):
+    """The HTTP/3 echo through a vendor's UDP relay gave no exit IP: its handshake failed, or it answered an error or no IP."""
 
 
 def _worth_retrying(error: BaseException) -> bool:
@@ -139,6 +154,79 @@ class ExitVerifier:
         """Whether the request through ``proxy`` gets a preflight at all; :meth:`verify` passes any other straight on."""
         return PreflightChecker.applies(project, location, proxy)
 
+    def h3_authority(self) -> tuple[str, int] | None:
+        """Where the echo speaks HTTP/3 while it advertises so: a UDP association is then checked through its vendor's
+        relay (:meth:`verify_relay`), else over TCP before its vendor association opens (:meth:`verify`)."""
+        return self._preflight_checker.h3_authority()
+
+    async def follow_session(
+        self, project: Project, proxy: Proxy, *, session_id: str | None, location: LocationTarget | None
+    ) -> Proxy:
+        """``proxy`` rendered at the vendor session its client session's TCP verdict is on, as :meth:`verify` follows a
+        move another request made; for a UDP association checked over HTTP/3, before its vendor association opens."""
+        if not session_id or not proxy.is_dynamic_gateway:
+            return proxy
+        generation = await self._preflight_checker.generation_of(project, proxy, session_id, location)
+        if generation <= proxy.session_generation:
+            return proxy
+        return self._router.render_session(proxy, project.id, session_id, location, generation)
+
+    async def verify_relay(
+        self,
+        project: Project,
+        proxy: Proxy,
+        vendor: VendorAssociation,
+        authority: tuple[str, int],
+        *,
+        session_id: str | None,
+        location: LocationTarget | None,
+        timeout: float = RELAY_ECHO_SECONDS,
+    ) -> ExitDecision:
+        """Check ``proxy``'s exit once over HTTP/3 through ``vendor``'s relay at the echo's ``authority``: the proxy to
+        forward through, a rejection, or what the echo failed with.
+
+        Unlike a TCP check, every failure refuses: no answer within ``timeout`` seconds as a timeout, any other as the
+        echo's error, and a verdict the rules do not accept as a mismatch. Nothing is retried and the session never
+        moves: its vendor association is open, and moving the session would move its TCP exit too.
+        """
+        if not self.applies(project, location, proxy):
+            return ExitDecision(proxy)
+        rules = project.location_rules
+        allowed = self._router.declared_countries(proxy.connector_id)
+        try:
+            verdict = await self._preflight_checker.check(
+                project, proxy, session_id=session_id, requested=location, allowed=allowed, timeout=timeout,
+                path=RelayEcho(vendor, authority),
+            )
+        except UPSTREAM_ERRORS as exc:
+            logger.debug(
+                "Upstream failed the HTTP/3 preflight echo", proxy_id=proxy.id, project_id=project.id, error=str(exc)
+            )
+            return ExitDecision(proxy, upstream_error=exc)
+        except Exception as exc:
+            # Not the vendor's doing, yet it refuses all the same: UDP is never relayed unchecked.
+            logger.warning("Preflight check errored", proxy_id=proxy.id, error=str(exc))
+            return ExitDecision(proxy, upstream_error=exc)
+        if verdict.echo_failed:
+            failure = RelayEchoFailedError("The HTTP/3 echo through the vendor's UDP relay gave no exit IP")
+            return ExitDecision(proxy, upstream_error=failure)
+        rerender = proxy.is_dynamic_gateway and not session_id
+        if not rerender and self._router.get_proxy(proxy.id) is None:
+            # The slot left the pool while it was being checked, as :meth:`verify` sees it.
+            return ExitDecision(proxy, "Proxy replaced while it was being checked")
+        if verdict.acceptable(rules, allowed):
+            return ExitDecision(proxy, exit_ip=ExitIp.of_verdict(verdict))
+        logger.debug(
+            "Request refused for its exit location",
+            proxy_id=proxy.id,
+            project_id=project.id,
+            expected=verdict.expected.key if verdict.expected else None,
+            observed=verdict.observed.key if verdict.observed else None,
+            ip=verdict.ip,
+            attempt=1,
+        )
+        return ExitDecision(proxy, PreflightChecker.rejection_message(verdict, rules, allowed))
+
     async def verify(
         self,
         project: Project,
@@ -148,13 +236,17 @@ class ExitVerifier:
         location: LocationTarget | None,
         target_host: str | None,
         pinned_proxy_id: str | None = None,
+        attempts: int | None = None,
+        echo_timeout: float | None = None,
     ) -> ExitDecision:
         """Return the proxy to forward through, a rejection, or the upstream's failure of the echo.
 
         ``session_id`` is the client's explicit ``-sessid-`` value, handed
         back to the selector on a retry so a dynamic-sessions row keeps the
         same vendor session. ``pinned_proxy_id`` is handed back the same way,
-        so a retry never leaves the proxy the client pinned.
+        so a retry never leaves the proxy the client pinned. ``attempts``
+        replaces ``preflight_max_attempts`` and ``echo_timeout`` bounds each
+        echo, for a UDP association's check, which must fit its setup.
 
         An upstream that fails the echo is tried past on another proxy where
         the strategy allows and another try could help (:func:`_worth_retrying`),
@@ -181,16 +273,17 @@ class ExitVerifier:
         rerender = proxy.is_dynamic_gateway and not session_id
         moves = bool(session_id) and project.location_session_move
         can_retry = rerender or moves or self._router.strategy_for_project(project.id).allows_exit_reselection(session_id)
+        max_attempts = attempts if attempts is not None else self._preflight_checker.max_attempts
         excluded: set[str] = set()
         excluded_connectors: set[str] = set()
-        attempts = 0
+        attempt = 0
         while True:
-            attempts += 1
+            attempt += 1
             allowed = self._router.declared_countries(proxy.connector_id)
             upstream_error: BaseException | None = None
             try:
                 verdict = await self._preflight_checker.check(
-                    project, proxy, session_id=session_id, requested=location, allowed=allowed
+                    project, proxy, session_id=session_id, requested=location, allowed=allowed, timeout=echo_timeout
                 )
                 while session_id and verdict.generation > proxy.session_generation:
                     # Another request moved the session further meanwhile: it goes on from there,
@@ -201,7 +294,8 @@ class ExitVerifier:
                     if verdict.is_fresh(utc_now()):
                         break
                     verdict = await self._preflight_checker.check(
-                        project, proxy, session_id=session_id, requested=location, allowed=allowed
+                        project, proxy, session_id=session_id, requested=location, allowed=allowed,
+                        timeout=echo_timeout,
                     )
                     if proxy.session_generation != target:
                         # The row left the feed and could not be rendered there: judged as it is below.
@@ -214,7 +308,7 @@ class ExitVerifier:
             if upstream_error is not None:
                 logger.debug(
                     "Upstream failed the preflight echo",
-                    proxy_id=proxy.id, project_id=project.id, error=str(upstream_error), attempt=attempts,
+                    proxy_id=proxy.id, project_id=project.id, error=str(upstream_error), attempt=attempt,
                 )
             else:
                 if not rerender and self._router.get_proxy(proxy.id) is None:
@@ -235,13 +329,13 @@ class ExitVerifier:
                     observed=verdict.observed.key if verdict.observed else None,
                     ip=verdict.ip,
                     replaced=verdict.replaced,
-                    attempt=attempts,
+                    attempt=attempt,
                 )
             refused = upstream_error is not None and _refused_by_vendor(upstream_error)
             if refused:
                 excluded_connectors.add(proxy.connector_id)
             retry = can_retry and (upstream_error is None or refused or _worth_retrying(upstream_error))
-            if retry and attempts < self._preflight_checker.max_attempts:
+            if retry and attempt < max_attempts:
                 gone = upstream_error is None and verdict.replaced
                 unreachable = upstream_error is not None and _unreachable(upstream_error)
                 moved = None
@@ -257,7 +351,7 @@ class ExitVerifier:
                     logger.info(
                         "Preflight moving the session to a new vendor session",
                         project_id=project.id, proxy_id=proxy.id, generation=proxy.session_generation,
-                        attempt=attempts + 1,
+                        attempt=attempt + 1,
                     )
                     continue
                 if not rerender:
@@ -270,7 +364,7 @@ class ExitVerifier:
                 if replacement is not None:
                     logger.info(
                         "Preflight retrying with another proxy",
-                        project_id=project.id, rejected=proxy.id, next=replacement.id, attempt=attempts + 1,
+                        project_id=project.id, rejected=proxy.id, next=replacement.id, attempt=attempt + 1,
                     )
                     proxy = replacement
                     continue

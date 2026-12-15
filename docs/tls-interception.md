@@ -56,9 +56,11 @@ The engines open their own tunnels through the upstream proxy. A request that ca
 
 ## Protocol Support
 
-When MITM is **disabled**, Octoprox creates a raw TCP tunnel (`CONNECT`) and is completely protocol-agnostic - HTTP/2, WebSocket, and any other TCP protocol work transparently. HTTP/3 (QUIC) runs over UDP, which a `CONNECT` tunnel does not carry, so clients use HTTP/2 or HTTP/1.1 through it instead.
+When MITM is **disabled**, Octoprox creates a raw TCP tunnel (`CONNECT`) and is completely protocol-agnostic - HTTP/2, WebSocket, and any other TCP protocol work transparently. HTTP/3 (QUIC) runs over UDP, which a `CONNECT` tunnel does not carry; SOCKS5 clients get it with UDP ASSOCIATE through a connector that relays UDP (see [HTTP/3 over SOCKS5 UDP]({{ site.baseurl }}/connecting#http3-over-socks5-udp)), and other clients use HTTP/2 or HTTP/1.1.
 
-When MITM is **enabled**, the proxy terminates TLS and parses traffic itself. The current implementation uses [h11](https://h11.readthedocs.io/) on the client-facing side, which limits interception to **HTTP/1.1** only. On the relay side, the impersonation engines (`curl_cffi`, `rnet`) negotiate HTTP/2 with the target server automatically.
+When MITM is **enabled**, the project refuses UDP: an association is answered with SOCKS5 reply `0x02`, is not logged on the Failures page and counts in `octoprox_gateway_udp_associate_refused_total{reason="intercepting"}`. Octoprox cannot read or rewrite QUIC, so HTTP/3 would leave with the client's own fingerprint and none of the project's rules; its clients fall back to HTTP/2 or HTTP/1.1 over TCP, which is intercepted. A SOCKS5 `CONNECT` is intercepted like an HTTP `CONNECT`; when it names an IP rather than a site, the certificate is made for the name the client's TLS handshake asks for.
+
+With MITM enabled, the proxy terminates TLS and parses traffic itself. The current implementation uses [h11](https://h11.readthedocs.io/) on the client-facing side, which limits interception to **HTTP/1.1** only. On the relay side, the impersonation engines (`curl_cffi`, `rnet`) negotiate HTTP/2 with the target server automatically.
 
 WebSocket and HTTP/2 client-side support are planned for a future release.
 

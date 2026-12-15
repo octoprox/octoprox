@@ -21,6 +21,8 @@ Rate limiting is about request pace per proxy. To cap the **bytes** a connector 
 4. Quarantined proxies are excluded from proxy selection - they are still healthy, just temporarily resting.
 5. If **all** healthy proxies for a project are quarantined, the client receives **HTTP 429 Too Many Requests** instead of the usual 502.
 
+An [HTTP/3 association]({{ site.baseurl }}/connecting#http3-over-socks5-udp) counts as one request through its proxy, recorded in the window when it ends, however many QUIC connections it carried. A quarantined proxy takes no new associations; when every proxy that could serve one is resting, a SOCKS5 client gets reply `0x01` where an HTTP client gets the 429.
+
 ## Configuration
 
 Rate limiting is configured per-connector in the **Rate Limiting** tab (UI) or via the `rate_limit_config` field (API):

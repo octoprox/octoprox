@@ -30,6 +30,7 @@ from api.models.provider import (
     ProviderSummary,
     ProviderUpdate,
     ProviderValidateResponse,
+    ProxyTypeSummary,
 )
 from api.providers.sdk.checks import static_checks
 from api.providers.sdk.loader import (
@@ -359,7 +360,7 @@ class ProviderService:
             connector_fields=cls._with_dependencies(ptype, ptype.connector_fields),
             proxy_type_field=descriptor.proxy_type_field if descriptor else None,
             proxy_types=[
-                {"key": t.key, "label": t.label, "mode": t.mode} for t in descriptor.proxy_types
+                ProxyTypeSummary(key=t.key, label=t.label, mode=t.mode, udp=t.udp) for t in descriptor.proxy_types
             ]
             if descriptor
             else [],
