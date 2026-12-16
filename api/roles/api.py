@@ -160,7 +160,10 @@ class ApiRuntime(RoleRuntime):
         )
         # The Connect page, and the MITM captures with the CA certificate the gateways generated.
         self.connect_service = ConnectService(
-            session_factory, preview=self.preview, proxy_endpoint=settings.proxy_endpoint
+            session_factory,
+            preview=self.preview,
+            proxy_endpoint=settings.proxy_endpoint,
+            socks_endpoint=settings.proxy_socks_endpoint,
         )
         self.mitm_service = MitmService(session_factory, redis_client, ca_cert_path=settings.tls_mitm_ca_cert_path)
         # The Countries page: which connectors serve each country, and where each would route now.

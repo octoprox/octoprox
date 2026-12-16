@@ -27,7 +27,9 @@ A load balancer that terminates TLS in front of the proxy port makes it an **HTT
 
 Behind a load balancer or a NAT the proxy is published under another address than the gateway listens on. Set `OCTOPROX_PROXY_PUBLIC_URL` (see [Configuration]({{ site.baseurl }}/configuration#environment-variables)) to the URL clients should use, for example `https://proxy.example.com` or `https://proxy.example.com:8443`: the Connect page and its examples use it as given, leaving the port out when an `https://` URL has none (an `http://` one without a port gets `80`). Without it the page shows `http://` on the host the browser reached the web UI at and the proxy port, and [AI assistants]({{ site.baseurl }}/mcp) get the host of `OCTOPROX_PUBLIC_URL`.
 
-The Connect page is served by the api, so the setting belongs on the api. In a [role cluster]({{ site.baseurl }}/deployment#role-cluster) set it whenever clients reach the gateways at another host or port than the one the web UI is reached at, as behind separate load balancers for the UI and the proxy; an api in a cluster without it logs `The Connect page names the web UI's host as the proxy's` when it starts.
+The page also shows a `socks5h://` URL for [SOCKS5](#socks5) clients, which [HTTP/3](#http3-over-socks5-udp) needs: the proxy URL's host and port while that is `http://`. A balancer that terminates TLS carries no SOCKS5, so behind an `https://` proxy URL the page names no SOCKS5 address unless `OCTOPROX_PROXY_SOCKS_URL` gives one that reaches the gateways over plain TCP, such as a Service on the gateways' port 8080 for clients inside a Kubernetes cluster (`socks5h://octoprox-gateway:8080`). Set it also when SOCKS5 clients use another address than HTTP ones; without a port it means `1080`, the SOCKS default.
+
+The Connect page is served by the api, so these settings belong on the api. In a [role cluster]({{ site.baseurl }}/deployment#role-cluster) set `OCTOPROX_PROXY_PUBLIC_URL` whenever clients reach the gateways at another host or port than the one the web UI is reached at, as behind separate load balancers for the UI and the proxy; an api in a cluster without it logs `The Connect page names the web UI's host as the proxy's` when it starts.
 
 ## Username parameters
 
@@ -124,7 +126,7 @@ and pass `verify="octoprox-bundle.pem"` (or set `REQUESTS_CA_BUNDLE` to it). The
 
 ## SOCKS5
 
-A SOCKS5 client uses the proxy port with the project's username, routing parameters included, and password. The Connect page builds HTTP proxy URLs; a SOCKS5 URL is the same with another scheme:
+A SOCKS5 client uses the proxy port with the project's username, routing parameters included, and password. The Connect page shows the SOCKS5 URL (see [Endpoint](#endpoint)); reached directly, it is the HTTP proxy URL with another scheme:
 
 ```bash
 curl --proxy 'socks5h://proxy.example.com:8080' \
@@ -166,7 +168,7 @@ It is for clients that reach a gateway directly over UDP with their own address:
 
 It needs three things:
 
-- **A connector that takes UDP**: one whose provider's YAML declares a UDP relay for its proxy type, which only vendor connectors with sessions can have, with its HTTP/3 (UDP) switch on and no domain whitelist (see [HTTP/3 (UDP)]({{ site.baseurl }}/providers#http3-udp)). Only those connectors take associations; the others go on serving TCP.
+- **A connector that takes UDP**: one whose provider's YAML declares a UDP relay for its proxy type, which only vendor connectors with sessions can have, with its HTTP/3 (UDP) switch on and no domain whitelist (see [HTTP/3 (UDP)]({{ site.baseurl }}/providers#http3-udp)). Only those connectors take associations; the others go on serving TCP. The Connect page marks them HTTP/3.
 - **A project without [TLS interception]({{ site.baseurl }}/tls-interception)**, whose rules cannot see inside QUIC.
 - **A client that reaches the gateway's relay address** with its own address (see [Reaching the relay](#reaching-the-relay)).
 
@@ -209,7 +211,7 @@ The reply names the address the client's TCP connection reached, which on Kubern
 
 ## Where a username goes
 
-Below the credentials the Connect page lists the connectors a request with the username would reach right now and each one's expected share by [weight]({{ site.baseurl }}/routing-strategies#connector-weights). It uses the same eligibility as a real request, so it shows, for example, that a city is served only by a dynamic-sessions connector whose vendor can name it and by fixed exits known to be there, or that an "All countries" pool would create sessions for a new country on the first request. A connector with a [domain filter]({{ site.baseurl }}/domain-filtering) is listed as well, since the page does not know the destination. The same answer is available from the API: [`GET /api/v1/projects/{project_id}/connect`]({{ site.baseurl }}/api#connect).
+Below the credentials the Connect page lists the connectors a request with the username would reach right now and each one's expected share by [weight]({{ site.baseurl }}/routing-strategies#connector-weights). It uses the same eligibility as a real request, so it shows, for example, that a city is served only by a dynamic-sessions connector whose vendor can name it and by fixed exits known to be there, or that an "All countries" pool would create sessions for a new country on the first request. A connector with a [domain filter]({{ site.baseurl }}/domain-filtering) is listed as well, since the page does not know the destination. In a project that does not intercept TLS, connectors that take [HTTP/3](#http3-over-socks5-udp) are marked HTTP/3. The same answer is available from the API: [`GET /api/v1/projects/{project_id}/connect`]({{ site.baseurl }}/api#connect).
 
 ## Exit headers
 

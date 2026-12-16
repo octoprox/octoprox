@@ -252,13 +252,14 @@ The username is composed from the project's and the parameters, then read by the
 ```json
 {
   "endpoint": {"scheme": "https", "host": "proxy.example.com", "port": null},
+  "socks": {"host": "proxy.example.com", "port": 1080},
   "username": "myuser-cc-us-st-ny-city-new_york-sessid-job-1",
   "sessid": "job-1",
   "location": {"country": "US", "state": "NY", "city": "new_york"},
   "error": null,
   "routes": [
-    {"connector_id": "...", "connector_name": "ISP static", "dynamic": false, "on_demand": false, "proxies": 2, "share": 0.75},
-    {"connector_id": "...", "connector_name": "Residential", "dynamic": true, "on_demand": false, "proxies": 1, "share": 0.25}
+    {"connector_id": "...", "connector_name": "ISP static", "dynamic": false, "on_demand": false, "udp": false, "proxies": 2, "share": 0.75},
+    {"connector_id": "...", "connector_name": "Residential", "dynamic": true, "on_demand": false, "udp": true, "proxies": 1, "share": 0.25}
   ],
   "countries": ["DE", "US"],
   "any_country": false,
@@ -269,9 +270,10 @@ The username is composed from the project's and the parameters, then read by the
 | Field | Meaning |
 |-------|---------|
 | `endpoint` | Where clients reach the proxy, from `OCTOPROX_PROXY_PUBLIC_URL`: `scheme` (`http` or `https`), `host`, and `port`, which is `null` when the URL names none (clients use the scheme's default: 443 for `https`, which URLs then leave out, and 80 for `http`, which they should name, since curl reads a bare `http://` proxy as port 1080). Without the setting: `http`, `host` `null` (the host the web UI is reached at) and `server.proxy_port` |
+| `socks` | Where SOCKS5 clients reach the proxy, [HTTP/3]({{ site.baseurl }}/connecting#http3-over-socks5-udp) included: `host` and `port`, from `OCTOPROX_PROXY_SOCKS_URL` (port `1080` when it names none). Without the setting: the `endpoint`'s host and port while it is `http` (`80` when it names no port), and `null` while it is `https`, since a balancer that terminates TLS carries no SOCKS5 |
 | `username` | The username to send, normalised; as composed when it cannot be read |
 | `error` | The proxy's `400` message for the username, or `null`. A value containing a reserved delimiter (or forming one with the dash before or after it), or a session ID or tag with a colon, is refused here too |
-| `routes` | The enabled connectors a request with the username would reach now, with the routable proxies of each and the expected share of requests by weight. `dynamic` marks a dynamic-sessions gateway, `on_demand` an "All countries" pool that would create sessions for the country on the first request. Empty means the proxy would refuse the request: `502`, or `429` while the proxies that could serve it are rate limited, or the traffic-limit status (`509` by default) while their connectors are over their limit. No destination is known, so domain filters are not applied |
+| `routes` | The enabled connectors a request with the username would reach now, with the routable proxies of each and the expected share of requests by weight. `dynamic` marks a dynamic-sessions gateway, `on_demand` an "All countries" pool that would create sessions for the country on the first request, `udp` a connector that takes [HTTP/3]({{ site.baseurl }}/connecting#http3-over-socks5-udp) over SOCKS5 UDP ASSOCIATE. Empty means the proxy would refuse the request: `502`, or `429` while the proxies that could serve it are rate limited, or the traffic-limit status (`509` by default) while their connectors are over their limit. No destination is known, so domain filters are not applied |
 | `countries` | Countries the project serves: every connector's declared list and the known country of every healthy exit |
 | `any_country` | A country outside `countries` is served too: a dynamic-sessions connector or residential pool lists no countries |
 | `places` | States and cities healthy fixed exits are known to be in, busiest first, at most 200 |
@@ -293,10 +295,10 @@ GET /api/v1/projects/{project_id}/countries
      "countries": [], "provisions_per_country": false, "reserved_countries": [], "excluded_countries": [], "dynamic": true}
   ],
   "countries": [
-    {"country": "GB", "routes": [{"connector_id": "...", "connector_name": "GB residential", "dynamic": true, "on_demand": false, "proxies": 1, "share": 1.0}]}
+    {"country": "GB", "routes": [{"connector_id": "...", "connector_name": "GB residential", "dynamic": true, "on_demand": false, "udp": false, "proxies": 1, "share": 1.0}]}
   ],
-  "other": [{"connector_id": "...", "connector_name": "Residential", "dynamic": true, "on_demand": false, "proxies": 1, "share": 1.0}],
-  "untargeted": [{"connector_id": "...", "connector_name": "Residential", "dynamic": true, "on_demand": false, "proxies": 1, "share": 1.0}]
+  "other": [{"connector_id": "...", "connector_name": "Residential", "dynamic": true, "on_demand": false, "udp": false, "proxies": 1, "share": 1.0}],
+  "untargeted": [{"connector_id": "...", "connector_name": "Residential", "dynamic": true, "on_demand": false, "udp": false, "proxies": 1, "share": 1.0}]
 }
 ```
 

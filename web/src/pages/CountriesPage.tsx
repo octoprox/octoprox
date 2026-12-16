@@ -241,7 +241,7 @@ function CountryPanel({ code: given, overview, canMutate, onClose, onPick, onSav
   onPick: (code: string) => void
   onSaved: (next: CountriesOverview) => void
 }) {
-  const { selectedProjectId } = useProject()
+  const { selectedProjectId, selectedProject } = useProject()
   const toast = useToast()
   const [edits, setEdits] = useState<Record<string, CountryRole>>({})
   const [error, setError] = useState<string | null>(null)
@@ -319,7 +319,7 @@ function CountryPanel({ code: given, overview, canMutate, onClose, onPick, onSav
       <div className="p-4 space-y-5">
         <InspectorSection title={`Requests for ${code} now`}>
           {routes.length ? (
-            <RouteList projectId={selectedProjectId!} routes={routes} />
+            <RouteList projectId={selectedProjectId!} routes={routes} http3={selectedProject?.tls_mitm_mode === 'off'} />
           ) : (
             <Alert variant="warning" className="text-xs flex gap-2">
               <AlertTriangle className="w-4 h-4 flex-none mt-0.5" />

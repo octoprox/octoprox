@@ -17,7 +17,9 @@ from api.models.credential import Credential, CredentialType
 from api.models.location import LocationTarget
 from api.models.project import Project
 from api.models.proxy import Proxy, ProxyProtocol, ProxyStatus
+from api.providers.registry import build_registry
 from api.routing.router import Router
+from tests.providers.udp import with_udp
 from tests.routing.builder import FeedBuilder, healthy
 
 
@@ -130,6 +132,18 @@ class TestRoutePreview:
         assert "conn-pool" not in _routes(router, None)
         assert _routes(router, LocationTarget(country="JP")) == {}
 
+    def test_connectors_that_take_udp_are_marked(self, feed: FeedBuilder) -> None:
+        """HTTP/3 goes through a connector with its switch on whose proxy type declares a relay; the pool's is off."""
+        feed.registry = with_udp(build_registry(include_plugins=False))
+        feed.connectors["conn-dyn"].udp_enabled = True
+        router = feed.router()
+        assert {r.connector_id: r.udp for r in router.route_preview("project-1", None)} == {
+            "conn-static": False,
+            "conn-pool": False,
+            "conn-dyn": True,
+        }
+        assert [r.udp for r in router.route_preview("project-1", LocationTarget(country="JP"))] == [False]
+
 
 class TestServedPlaces:
     def test_countries_any_country_and_fixed_exit_places(self, feed: FeedBuilder) -> None:
@@ -191,3 +205,49 @@ class TestProxyPublicUrl:
     def test_the_superseded_host_and_port_settings_are_gone(self) -> None:
         """6.0 reads the URL only: the 4.6.6 pair is no longer a setting, so it cannot be read as one."""
         assert {"proxy_public_host", "proxy_public_port"}.isdisjoint(Settings.model_fields)
+
+
+class TestProxySocksUrl:
+    """server.proxy_socks_url: socks5 or socks5h, a host and an optional port, nothing else."""
+
+    @pytest.mark.parametrize(("value", "stored"), [
+        ("socks5h://proxy.example.com:8080", "socks5h://proxy.example.com:8080"),
+        (" socks5://proxy.example.com/ ", "socks5://proxy.example.com"),
+        ("socks5h://10.0.0.5:1080", "socks5h://10.0.0.5:1080"),
+        ("socks5h://[2001:db8::1]:8080", "socks5h://[2001:db8::1]:8080"),
+    ])
+    def test_accepted(self, value: str, stored: str) -> None:
+        assert Settings(proxy_socks_url=value).proxy_socks_url == stored
+
+    @pytest.mark.parametrize("value", [
+        "proxy.example.com:1080", "http://proxy.example.com:8080", "socks4://proxy.example.com", "socks5h://",
+        "socks5h://proxy.example.com:0", "socks5h://proxy.example.com:70000", "socks5h://proxy.example.com/path",
+        "socks5h://proxy.example.com?x=1", "socks5h://user:pw@proxy.example.com", "socks5h://proxy example.com",
+    ])
+    def test_refused(self, value: str) -> None:
+        with pytest.raises(ValidationError, match="proxy_socks_url is socks5:// or socks5h://"):
+            Settings(proxy_socks_url=value)
+
+    @staticmethod
+    def _endpoint(**values: object) -> tuple[str | None, int] | None:
+        # Every field given, so OCTOPROX_* in the environment cannot leak in.
+        fields = {"proxy_public_url": "", "proxy_socks_url": "", "proxy_port": 8080}
+        return Settings(**{**fields, **values}).proxy_socks_endpoint  # type: ignore[arg-type]
+
+    def test_the_setting_names_the_address_and_1080_when_it_names_no_port(self) -> None:
+        assert self._endpoint(
+            proxy_socks_url="socks5h://Gateway.example.com:8080", proxy_public_url="https://proxy.example.com"
+        ) == ("gateway.example.com", 8080)
+        assert self._endpoint(proxy_socks_url="socks5://gateway.example.com") == ("gateway.example.com", 1080)
+
+    def test_without_it_a_plain_http_endpoint_is_the_socks5_one(self) -> None:
+        """The listener speaks SOCKS5 on the same port, and a bare http:// URL means port 80."""
+        assert self._endpoint(proxy_public_url="http://proxy.example.com:18080") == ("proxy.example.com", 18080)
+        assert self._endpoint(proxy_public_url="http://proxy.example.com") == ("proxy.example.com", 80)
+
+    def test_without_it_or_a_public_url_it_is_the_web_uis_host_on_the_listeners_port(self) -> None:
+        assert self._endpoint() == (None, 8080)
+
+    def test_without_it_an_https_endpoint_has_none(self) -> None:
+        """A balancer that terminates TLS carries no SOCKS5."""
+        assert self._endpoint(proxy_public_url="https://proxy.example.com:8443") is None

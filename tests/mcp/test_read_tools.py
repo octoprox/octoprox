@@ -767,7 +767,9 @@ class TestTargetsTool:
             ).json()
 
         assert found["endpoint"] == {"scheme": "http", "host": host, "port": 8080}
+        assert found["socks"] == {"host": host, "port": 8080}
         assert shown["endpoint"] == {"scheme": "http", "host": None, "port": 8080}
+        assert shown["socks"] == {"host": None, "port": 8080}
 
     def test_withholds_the_project_password(
         self, asking: Asking, auth_headers: dict[str, str]

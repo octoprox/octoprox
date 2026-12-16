@@ -13,8 +13,8 @@ import { Page } from '../components/layout/Page'
 import { RouteList } from '../components/RouteList'
 import { Alert, Button, Card, CardHeader, CopyButton, InfoTip, Input, Label, Segmented, Select, Tabs } from '../components/ui'
 import {
-  COUNTRY_CODES, SNIPPETS, US_STATES, cityWords, countryLabel, effectivePort, formatEndpoint, needsEncoding, omitsPort, parseEndpoint,
-  proxyLine, proxyUrl, randomSessionId, snippet, type ProxyAccess, type ProxyEndpoint, type SnippetKind,
+  COUNTRY_CODES, SNIPPETS, US_STATES, cityWords, countryLabel, effectivePort, formatEndpoint, impliedSocks, needsEncoding, omitsPort,
+  parseEndpoint, proxyLine, proxyUrl, randomSessionId, snippet, socksUrl, type ProxyAccess, type ProxyEndpoint, type SnippetKind, type SocksEndpoint,
 } from '../utils/connect'
 
 const SNIPPET_KEY = 'octoprox_connect_snippet'
@@ -57,14 +57,23 @@ function fromLink(params: URLSearchParams) {
   }
 }
 
+/** One labelled row of the credentials card. */
+function Row({ label, children }: { label: ReactNode; children: ReactNode }) {
+  return (
+    <div className="grid grid-cols-[96px_minmax(0,1fr)] gap-x-3 items-center px-4 py-2 border-b border-line last:border-b-0">
+      <span className="text-xs text-fg-muted">{label}</span>
+      {children}
+    </div>
+  )
+}
+
 /**
  * One labelled value with a copy button; `copy` is what the clipboard gets when the shown value is masked,
  * and `note` a short remark on a line of its own under the value.
  */
 function Field({ label, value, copy, extra, note }: { label: ReactNode; value: string; copy?: string; extra?: ReactNode; note?: ReactNode }) {
   return (
-    <div className="grid grid-cols-[96px_minmax(0,1fr)] gap-x-3 items-center px-4 py-2 border-b border-line last:border-b-0">
-      <span className="text-xs text-fg-muted">{label}</span>
+    <Row label={label}>
       <div className="flex items-center gap-1 min-w-0">
         <span className="flex-1 min-w-0">
           <span className="block font-mono text-[12.5px] text-fg break-all">{value}</span>
@@ -73,7 +82,7 @@ function Field({ label, value, copy, extra, note }: { label: ReactNode; value: s
         {extra}
         <CopyButton text={copy ?? value} label={`Copy ${typeof label === 'string' ? label.toLowerCase() : 'value'}`} />
       </div>
-    </div>
+    </Row>
   )
 }
 
@@ -193,6 +202,15 @@ export default function ConnectPage() {
     mitm,
   }
   const shown: ProxyAccess = showPassword ? access : { ...access, password: MASK }
+  // The SOCKS5 address, on the browser's host when the api names none; null where there is none (an https endpoint).
+  // One the endpoint implies follows an endpoint typed here; one set apart from it (OCTOPROX_PROXY_SOCKS_URL) stays.
+  const implied = impliedSocks(defaultEndpoint)
+  const givenSocks: SocksEndpoint | null = info
+    ? info.socks && { host: info.socks.host ?? window.location.hostname, port: info.socks.port }
+    : implied
+  const socks = typedEndpoint && givenSocks?.host === implied?.host && givenSocks?.port === implied?.port
+    ? impliedSocks(typedEndpoint)
+    : givenSocks
   const passwordToggle = (
     <button type="button" onClick={() => setShowPassword((v) => !v)} title={showPassword ? 'Hide password' : 'Show password'} className="flex-none p-1 rounded-sm text-fg-subtle hover:text-fg hover:bg-surface-raised">
       {showPassword ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
@@ -330,10 +348,17 @@ export default function ConnectPage() {
               <Field label="Username" value={access.username} />
               <Field label="Password" value={shown.password} copy={access.password} extra={passwordToggle} />
               <Field label="Proxy URL" value={proxyUrl(shown)} copy={proxyUrl(access)} />
+              {socks ? (
+                <Field label="SOCKS5 URL" value={socksUrl(socks, shown)} copy={socksUrl(socks, access)} />
+              ) : (
+                <Row label="SOCKS5 URL">
+                  <span className="text-xs text-fg-subtle">SOCKS5 needs a plain TCP address: an admin can set one with <span className="font-mono wrap-anywhere">OCTOPROX_PROXY_SOCKS_URL</span>.</span>
+                </Row>
+              )}
               <Field label={<span className="inline-flex items-center gap-1">List format <InfoTip label="About the list format">host:port:username:password, the line proxy lists and many scraping tools import.{access.scheme === 'https' ? ' It carries no protocol, so choose HTTPS in the tool.' : ''}</InfoTip></span>} value={proxyLine(shown)} copy={proxyLine(access)} />
             </div>
             {needsEncoding(access) && (
-              <p className="px-4 py-2 border-t border-line text-xs text-fg-muted">The proxy URL percent-encodes characters of the username or password that would otherwise break it; clients decode them before sending.</p>
+              <p className="px-4 py-2 border-t border-line text-xs text-fg-muted">URLs percent-encode characters of the username or password that would otherwise break them; clients decode them before sending.</p>
             )}
           </Card>
 
@@ -364,8 +389,13 @@ export default function ConnectPage() {
               </Alert>
             ) : (
               <>
-                <RouteList projectId={selectedProjectId!} routes={info.routes} />
-                <p className="text-xs text-fg-subtle mt-2">Shares follow the connectors' weights. A connector with a domain filter only takes the hosts it allows.</p>
+                <RouteList projectId={selectedProjectId!} routes={info.routes} http3={!mitm} />
+                <p className="text-xs text-fg-subtle mt-2">
+                  Shares follow the connectors' weights. A connector with a domain filter only takes the hosts it allows.
+                  {info.routes.some((route) => route.udp) && (mitm
+                    ? ' TLS interception is on, so this project takes no HTTP/3: clients use TCP.'
+                    : " HTTP/3 goes over SOCKS5 UDP ASSOCIATE through the connectors marked HTTP/3, where the gateways run their UDP relay (off by default) and see the client's own address.")}
+                </p>
               </>
             )}
           </Card>

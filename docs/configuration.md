@@ -52,6 +52,7 @@ A saved change reaches the gateways within moments: the controller compiles it a
 | `OCTOPROX_CORS_ORIGINS` | Origins the API accepts browser calls from besides its own, as a JSON list: only needed when the web UI is served from another origin, as by its development server. The same origins may call `/mcp` and the app sign-in endpoints from a browser, as MCP Inspector does; `["*"]` allows any | `["http://localhost:3000", "http://localhost:5173"]` |
 | `OCTOPROX_PROXY_PORT` | The gateway's proxy listener port (`server.proxy_port`) | 8080 |
 | `OCTOPROX_PROXY_PUBLIC_URL` | The URL clients reach the proxy at: `http://` or `https://`, a host and an optional port, such as `https://proxy.example.com` behind a load balancer that terminates TLS. Read by the api, which shows it on the [Connect page]({{ site.baseurl }}/connecting) and in its examples as given, and gives it to [AI assistants]({{ site.baseurl }}/mcp). Without a port clients use the scheme's default: `https://` URLs leave it out (443), `http://` ones name `80`, since curl reads a bare `http://` proxy as port 1080. Set it in a cluster: the api's own host is rarely the proxy's, and an api without it logs `The Connect page names the web UI's host as the proxy's` at start | (`http://` on the host the browser reached the web UI at, port `server.proxy_port`; AI assistants get the host of `OCTOPROX_PUBLIC_URL`) |
+| `OCTOPROX_PROXY_SOCKS_URL` | The address SOCKS5 clients reach the proxy at: `socks5://` or `socks5h://` (either names the same address), a host and an optional port, `1080` (the SOCKS default) when left out, such as `socks5h://octoprox-gateway:8080` for a Service on the gateways' port 8080. Read by the api, which shows it on the [Connect page]({{ site.baseurl }}/connecting#endpoint) as a `socks5h://` URL and gives it to [AI assistants]({{ site.baseurl }}/mcp). Set it when `OCTOPROX_PROXY_PUBLIC_URL` is `https://`, since a balancer that terminates TLS carries no SOCKS5, or when SOCKS5 clients use another address than HTTP ones | (the HTTP proxy endpoint's host and port, `OCTOPROX_PROXY_PUBLIC_URL`'s or its default, while that is `http://`; none while it is `https://`) |
 | `OCTOPROX_DEFAULT_STRATEGY` | The strategy a project is routed with when no router has the one it stores (saved before names were checked, or since removed): the controller serves it in the feed in that one's place, and the api reports and previews it alike (`proxy.default_strategy`). A name no router has stops every role at start. A new project's strategy is set on the project itself | round_robin (`health_based` in `config/prod.yaml`) |
 | `OCTOPROX_HEALTH_CHECK_INTERVAL` | Seconds between two health checks of a proxy (`proxy.health_check.interval_seconds`): the controller publishes each proxy's check once per interval, spread over it. A connector can set its own on its Routing tab (`health_check_config`), which its proxies use instead | 60 |
 | `OCTOPROX_HEALTH_CHECK_TIMEOUT` | Seconds one health check may take (`proxy.health_check.timeout_seconds`) | 30 |
@@ -148,6 +149,7 @@ tls_mitm:
 | `server.api_port` | Port the `octoprox` command serves on. The image, the compose files and `make run` serve port 8000 | 8000 |
 | `server.proxy_port` | Port of the gateway's proxy listener | 8080 |
 | `server.proxy_public_url` | URL clients reach the proxy at, as shown on the Connect page and given to AI assistants (`OCTOPROX_PROXY_PUBLIC_URL`) | (empty) |
+| `server.proxy_socks_url` | Address SOCKS5 clients reach the proxy at, as shown on the Connect page and given to AI assistants (`OCTOPROX_PROXY_SOCKS_URL`) | (empty) |
 
 ### Proxy Configuration
 
@@ -366,7 +368,7 @@ In a cluster each role reads only part of the settings. Give each what it reads,
 | `OCTOPROX_REDIS_URL`, `OCTOPROX_REDIS_REQUEST_TIMEOUT` | yes | yes | yes | yes | |
 | `OCTOPROX_INTERNAL_SECRET` | yes | yes | yes | | |
 | `OCTOPROX_JWT_SECRET`, `OCTOPROX_JWT_EXPIRY_HOURS`, `OCTOPROX_AUTH_*`, `OCTOPROX_PUBLIC_URL`, `OCTOPROX_INVITE_TOKEN_EXPIRY_HOURS`, `OCTOPROX_CORS_ORIGINS`, `OCTOPROX_MCP_*` | yes | | | | |
-| `OCTOPROX_PROXY_PUBLIC_URL` | yes | | | | |
+| `OCTOPROX_PROXY_PUBLIC_URL`, `OCTOPROX_PROXY_SOCKS_URL` | yes | | | | |
 | `OCTOPROX_INTERNAL_API_URL` | | yes | | | |
 | `server.proxy_port` | yes (the Connect page's default) | yes | | | |
 | `proxy.connection.timeout_seconds`, `proxy.proxy_protocol.enabled`, `proxy.udp_relay.*` | | yes | | | |

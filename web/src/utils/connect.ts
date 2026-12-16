@@ -6,6 +6,7 @@
  * renders them. The proxy listener speaks plain HTTP (forwarding and CONNECT)
  * and authenticates with Basic auth; a load balancer that terminates TLS in
  * front of it makes it an https:// proxy, which every client here supports.
+ * The same port speaks SOCKS5, which such a balancer does not carry.
  * Every snippet carries the project's username, routing parameters included,
  * and password.
  */
@@ -70,6 +71,26 @@ export function parseEndpoint(text: string): ProxyEndpoint | null {
  */
 export const proxyUrl = (a: ProxyAccess) =>
   `${a.scheme}://${encodeURIComponent(a.username)}:${encodeURIComponent(a.password)}@${urlAuthority(a)}`
+
+/** Where SOCKS5 clients reach the proxy. The port is always named: the SOCKS default, 1080, is rarely the proxy's. */
+export interface SocksEndpoint {
+  host: string
+  port: number
+}
+
+/**
+ * The SOCKS5 address an endpoint implies when none is set, as the api derives it: its own host and port while it is
+ * plain http, whose listener speaks SOCKS5 too, and none behind https, since a balancer that terminates TLS carries none.
+ */
+export const impliedSocks = (e: ProxyEndpoint): SocksEndpoint | null =>
+  e.scheme === 'http' ? { host: e.host, port: effectivePort(e) } : null
+
+/**
+ * `socks5h://user:pass@host:port`, encoded as `proxyUrl` is. socks5h, so the client sends the site's name for the
+ * vendor to look up near the exit, rather than an address it looked up itself.
+ */
+export const socksUrl = (e: SocksEndpoint, a: ProxyAccess) =>
+  `socks5h://${encodeURIComponent(a.username)}:${encodeURIComponent(a.password)}@${urlHost(e.host)}:${e.port}`
 
 /** The `host:port:username:password` line proxy lists and many scraping tools import. It carries no scheme. */
 export const proxyLine = (a: ProxyAccess) => `${a.host}:${effectivePort(a)}:${a.username}:${a.password}`

@@ -23,7 +23,7 @@ from api.core.username_params import (
     parse_username_params,
 )
 from api.db.repository import ProjectRepository
-from api.models.connect import ConnectEndpoint, ConnectInfo, ConnectLocation
+from api.models.connect import ConnectEndpoint, ConnectInfo, ConnectLocation, ConnectSocksEndpoint
 from api.services.errors import NotFoundError
 
 if TYPE_CHECKING:
@@ -43,6 +43,7 @@ class ConnectService:
     Args:
         preview: Compiles one project as a fresh gateway would, with the quarantines and traffic blocks stored now.
         proxy_endpoint: ``(scheme, host, port)`` clients reach the proxy at (``Settings.proxy_endpoint``).
+        socks_endpoint: ``(host, port)`` SOCKS5 clients reach it at, or None (``Settings.proxy_socks_endpoint``).
     """
 
     def __init__(
@@ -51,10 +52,12 @@ class ConnectService:
         *,
         preview: RoutingPreview,
         proxy_endpoint: tuple[Literal["http", "https"], str | None, int | None],
+        socks_endpoint: tuple[str | None, int] | None,
     ) -> None:
         self._session_factory = session_factory
         self._preview = preview
         self._proxy_endpoint = proxy_endpoint
+        self._socks_endpoint = socks_endpoint
 
     async def info(
         self,
@@ -65,7 +68,8 @@ class ConnectService:
         sessid: str | None,
         tag: str | None = None,
     ) -> ConnectInfo:
-        """The proxy endpoint, the username for the place, session and tag, and the connectors it would spread over.
+        """The proxy and SOCKS5 endpoints, the username for the place, session and tag, and the connectors it would
+        spread over.
 
         A refusal is the one the proxy would answer the username with, and then nothing routes.
         """
@@ -99,9 +103,11 @@ class ConnectService:
         countries, any_country, places = preview.served_places(project_id)
 
         scheme, host, port = self._proxy_endpoint
+        socks = self._socks_endpoint
 
         return ConnectInfo(
             endpoint=ConnectEndpoint(scheme=scheme, host=host, port=port),
+            socks=ConnectSocksEndpoint(host=socks[0], port=socks[1]) if socks is not None else None,
             username=composed
             if error
             else format_username_params(project.username, params.sessid, location, params.tag),

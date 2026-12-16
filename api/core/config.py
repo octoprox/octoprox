@@ -211,6 +211,17 @@ class Settings(BaseSettings):
             "Empty means http:// on the host the browser reached the web UI at and proxy_port"
         ),
     )
+    # Where SOCKS5 clients reach the same listener, as written into the Connect page's SOCKS5 URL. A balancer that
+    # terminates TLS carries no SOCKS5, so behind one clients need another address, such as a Service in the cluster.
+    proxy_socks_url: str = Field(
+        default="",
+        description=(
+            "The address SOCKS5 clients reach the proxy at: socks5:// or socks5h://, a host and an optional port "
+            "(1080, the SOCKS default, when left out), such as socks5h://octoprox-gateway:8080 for a Service on the "
+            "gateways' port 8080. Empty means the HTTP proxy endpoint's host and port (proxy_public_url's, or its "
+            "default) while that is http://, and no SOCKS5 address while it is https://"
+        ),
+    )
 
     # Environment
     env: str = Field(default="development")
@@ -445,24 +456,20 @@ class Settings(BaseSettings):
     @classmethod
     def _check_proxy_public_url(cls, v: str) -> str:
         v = v.strip().rstrip("/")
-        if not v:
-            return v
-        parts = urlsplit(v)
-        try:
-            port = parts.port
-        except ValueError:
-            port = 0
-        if (
-            parts.scheme not in ("http", "https")
-            or not parts.hostname
-            or port == 0
-            or any(ch.isspace() or ch == "\\" for ch in v)
-            or parts.username is not None
-            # Nothing after the host and port: no path, and no query or fragment, not even an empty one.
-            or v[len(parts.scheme) + 3 :] != parts.netloc
-        ):
+        if v and not _is_address_url(v, ("http", "https")):
             raise ValueError(
                 "proxy_public_url is http:// or https://, a host and an optional port, such as https://proxy.example.com"
+            )
+        return v
+
+    @field_validator("proxy_socks_url")
+    @classmethod
+    def _check_proxy_socks_url(cls, v: str) -> str:
+        v = v.strip().rstrip("/")
+        if v and not _is_address_url(v, ("socks5", "socks5h")):
+            raise ValueError(
+                "proxy_socks_url is socks5:// or socks5h://, a host and an optional port, "
+                "such as socks5h://proxy.example.com:8080"
             )
         return v
 
@@ -547,6 +554,18 @@ class Settings(BaseSettings):
             parts = urlsplit(self.proxy_public_url)
             return "https" if parts.scheme == "https" else "http", parts.hostname, parts.port
         return "http", None, self.proxy_port
+
+    @property
+    def proxy_socks_endpoint(self) -> tuple[str | None, int] | None:
+        """``(host, port)`` SOCKS5 clients reach the proxy at: ``proxy_socks_url``, else a plain http endpoint's, whose
+        listener speaks SOCKS5 too; None behind an https one. ``host`` None means the browser's host, as for HTTP.
+        """
+        # A port left out is the SOCKS default, 1080, in the setting, and plain HTTP's, 80, in the public URL.
+        if self.proxy_socks_url:
+            parts = urlsplit(self.proxy_socks_url)
+            return parts.hostname, 1080 if parts.port is None else parts.port
+        scheme, host, port = self.proxy_endpoint
+        return None if scheme == "https" else (host, 80 if port is None else port)
 
     @property
     def udp_relay_ports(self) -> tuple[int, int] | None:
@@ -924,6 +943,24 @@ class Settings(BaseSettings):
             dotenv_settings,
             YamlConfigSettingsSource(settings_cls),
         )
+
+
+def _is_address_url(url: str, schemes: tuple[str, ...]) -> bool:
+    """Whether ``url`` is one of ``schemes``, a host and an optional port from 1 to 65535, and nothing else."""
+    parts = urlsplit(url)
+    try:
+        port = parts.port
+    except ValueError:
+        port = 0
+    return not (
+        parts.scheme not in schemes
+        or not parts.hostname
+        or port == 0
+        or any(ch.isspace() or ch == "\\" for ch in url)
+        or parts.username is not None
+        # Nothing after the host and port: no path, and no query or fragment, not even an empty one.
+        or url[len(parts.scheme) + 3 :] != parts.netloc
+    )
 
 
 def _port_range(text: str) -> tuple[int, int] | None:

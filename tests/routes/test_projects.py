@@ -21,6 +21,7 @@ from api.core.username_params import LOCATION_INVALID_COUNTRY, LOCATION_NEEDS_CO
 from api.db.redis import QUARANTINE_KEY
 from api.models.proxy import Proxy, ProxyProtocol, ProxyStatus
 from tests.conftest import api_runtime, on_app_loop, queued_jobs
+from tests.routes.test_connectors import UDP_VENDOR_SPEC
 
 
 class TestProjectEndpoints:
@@ -624,6 +625,7 @@ class TestConnectInfo:
         assert data["username"] == created_project["username"]
         assert data["location"] is None and data["sessid"] is None and data["error"] is None
         assert data["endpoint"] == {"scheme": "http", "host": None, "port": test_settings.proxy_port}
+        assert data["socks"] == {"host": None, "port": test_settings.proxy_port}
         assert data["routes"] == [] and data["places"] == [] and data["countries"] == []
         assert data["any_country"] is False
 
@@ -684,6 +686,7 @@ class TestConnectInfo:
                 "connector_name": created_connector["name"],
                 "dynamic": False,
                 "on_demand": False,
+                "udp": False,
                 "proxies": 1,
                 "share": 1.0,
             }
@@ -692,6 +695,29 @@ class TestConnectInfo:
         redis = api_runtime(authenticated_client).redis_client
         on_app_loop(authenticated_client, redis.client.zadd, QUARANTINE_KEY, {proxy.id: time.time() + 600})
         assert self._get(authenticated_client, created_project)["routes"] == []
+
+    def test_routes_mark_the_connectors_that_take_http3(
+        self, authenticated_client: TestClient, created_project: dict[str, Any]
+    ) -> None:
+        """A connector with HTTP/3 on whose proxy type declares a UDP relay takes UDP, and with it off takes none."""
+        if authenticated_client.get("/api/v1/providers/udpvendor").status_code == 404:
+            assert authenticated_client.post("/api/v1/providers", json={"spec": UDP_VENDOR_SPEC}).status_code == 201
+        url = f"/api/v1/projects/{created_project['id']}"
+        credential = authenticated_client.post(
+            f"{url}/credentials",
+            json={"name": "UDP vendor", "type": "udpvendor", "config": {"proxy_type": "res", "username": "u", "password": "p"}},
+        ).json()
+        connector = authenticated_client.post(
+            f"{url}/connectors",
+            json={"name": "HTTP/3 pool", "credential_id": credential["id"], "config": {"num_proxies": 1}, "udp_enabled": True},
+        ).json()
+        _add_proxy(authenticated_client, connector["id"], ProxyStatus.HEALTHY)
+
+        on = [(route["connector_name"], route["udp"]) for route in self._get(authenticated_client, created_project)["routes"]]
+        authenticated_client.patch(f"{url}/connectors/{connector['id']}", json={"udp_enabled": False})
+        off = [(route["connector_name"], route["udp"]) for route in self._get(authenticated_client, created_project)["routes"]]
+
+        assert (on, off) == ([("HTTP/3 pool", True)], [("HTTP/3 pool", False)])
 
     def test_not_found(self, authenticated_client: TestClient) -> None:
         assert authenticated_client.get("/api/v1/projects/non-existent-id/connect").status_code == 404
@@ -717,32 +743,45 @@ class TestConnectInfo:
 
 
 class TestConfiguredConnectEndpoint:
-    """GET /projects/{id}/connect names the proxy endpoint this install was started with."""
+    """GET /projects/{id}/connect names the proxy and SOCKS5 endpoints this install was started with."""
 
     @pytest.fixture(params=[
-        ("http://proxy.example.com:18080", {"scheme": "http", "host": "proxy.example.com", "port": 18080}),
-        # A TLS load balancer in front of the listener, on the default port.
-        ("https://proxy.example.com", {"scheme": "https", "host": "proxy.example.com", "port": None}),
+        (
+            "http://proxy.example.com:18080",
+            "",
+            {"scheme": "http", "host": "proxy.example.com", "port": 18080},
+            {"host": "proxy.example.com", "port": 18080},
+        ),
+        # A TLS load balancer in front of the listener, on the default port: it carries no SOCKS5.
+        ("https://proxy.example.com", "", {"scheme": "https", "host": "proxy.example.com", "port": None}, None),
+        (
+            "https://proxy.example.com",
+            "socks5h://octoprox-gateway:8080",
+            {"scheme": "https", "host": "proxy.example.com", "port": None},
+            {"host": "octoprox-gateway", "port": 8080},
+        ),
     ])
-    def endpoint(self, request: pytest.FixtureRequest) -> tuple[str, dict[str, Any]]:
-        """The public URL configured, and the endpoint the page shows for it."""
-        configured: tuple[str, dict[str, Any]] = request.param
+    def endpoint(self, request: pytest.FixtureRequest) -> tuple[str, str, dict[str, Any], dict[str, Any] | None]:
+        """The public and SOCKS5 URLs configured, and the endpoints the page shows for them."""
+        configured: tuple[str, str, dict[str, Any], dict[str, Any] | None] = request.param
         return configured
 
     @pytest.fixture
-    def test_settings(self, test_settings: Settings, endpoint: tuple[str, dict[str, Any]]) -> Settings:
-        test_settings.proxy_public_url = endpoint[0]
+    def test_settings(
+        self, test_settings: Settings, endpoint: tuple[str, str, dict[str, Any], dict[str, Any] | None]
+    ) -> Settings:
+        test_settings.proxy_public_url, test_settings.proxy_socks_url = endpoint[0], endpoint[1]
         return test_settings
 
     def test_configured_endpoint(
         self,
         authenticated_client: TestClient,
         created_project: dict[str, Any],
-        endpoint: tuple[str, dict[str, Any]],
+        endpoint: tuple[str, str, dict[str, Any], dict[str, Any] | None],
     ) -> None:
         response = authenticated_client.get(f"/api/v1/projects/{created_project['id']}/connect")
         assert response.status_code == 200
-        assert response.json()["endpoint"] == endpoint[1]
+        assert (response.json()["endpoint"], response.json()["socks"]) == (endpoint[2], endpoint[3])
 
 
 def _add_proxy(client: TestClient, connector_id: str, status: ProxyStatus) -> Proxy:

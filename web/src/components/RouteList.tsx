@@ -6,6 +6,7 @@ import { Link, useNavigate } from 'react-router'
 import type { ConnectRoute } from '../api/client'
 import { useNavigationGuardContext } from '../contexts/NavigationGuardContext'
 import { cn } from '../utils/cn'
+import { Badge } from './ui'
 
 /**
  * A link to another page's view. A plain click asks first while an editor has unsaved work; a modifier click opens a
@@ -55,13 +56,17 @@ function routeKind(route: ConnectRoute): string {
   return `${route.proxies} ${route.proxies === 1 ? 'proxy' : 'proxies'}`
 }
 
-/** The connectors a request would reach now, each with how it takes the request and its expected share by weight. */
-export function RouteList({ projectId, routes }: { projectId: string; routes: ConnectRoute[] }) {
+/**
+ * The connectors a request would reach now, each with how it takes the request and its expected share by weight, and,
+ * when the project takes HTTP/3 (`http3`: it does not intercept TLS), an HTTP/3 mark on those that take UDP.
+ */
+export function RouteList({ projectId, routes, http3 }: { projectId: string; routes: ConnectRoute[]; http3: boolean }) {
   return (
     <ul className="divide-y divide-line">
       {routes.map((route) => (
         <li key={route.connector_id} className="flex items-center gap-3 py-2 text-[13px]">
           <ConnectorLink projectId={projectId} connectorId={route.connector_id}>{route.connector_name}</ConnectorLink>
+          {http3 && route.udp && <Badge color="gray" className="flex-none py-0 text-[10px]" title="Takes HTTP/3 (QUIC) over SOCKS5 UDP ASSOCIATE">HTTP/3</Badge>}
           <span className="text-xs text-fg-muted flex-1 truncate">{routeKind(route)}</span>
           <span className="text-xs tabular-nums text-fg-muted flex-none" title="Expected share of requests, by connector weight">{Math.round(route.share * 100)}%</span>
         </li>

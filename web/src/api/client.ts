@@ -1791,6 +1791,8 @@ export interface ConnectRoute {
   dynamic: boolean
   /** Nothing serves the country yet: this pool provisions a slot group for it on the first request. */
   on_demand: boolean
+  /** It takes HTTP/3: SOCKS5 UDP associations go through it. */
+  udp: boolean
   proxies: number
   /** Expected share of requests by routing weight, 0..1. */
   share: number
@@ -1811,6 +1813,11 @@ export interface ConnectInfo {
    * port is null when the public URL names none (the scheme's default; https URLs leave it out).
    */
   endpoint: { scheme: 'http' | 'https'; host: string | null; port: number | null }
+  /**
+   * Where SOCKS5 clients reach the proxy, HTTP/3 included; host is null as for `endpoint`.
+   * Null behind an https endpoint with no SOCKS5 address set: a balancer that terminates TLS carries no SOCKS5.
+   */
+  socks: { host: string | null; port: number } | null
   /** Canonical when it parses, as composed when it does not. */
   username: string
   sessid: string | null

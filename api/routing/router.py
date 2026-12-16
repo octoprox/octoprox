@@ -499,6 +499,7 @@ class Router:
                 connector_name=view.connector.name,
                 dynamic=any(proxy.is_dynamic_gateway for proxy in by_connector.get(view.connector.id, ())),
                 on_demand=wanted is not None,
+                udp=view.takes_udp,
                 proxies=len(by_connector.get(view.connector.id, ())),
                 share=max(view.weight, 1) / total,
             )

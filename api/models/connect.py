@@ -20,6 +20,14 @@ class ConnectEndpoint(BaseModel):
     port: int | None
 
 
+class ConnectSocksEndpoint(BaseModel):
+    """Where SOCKS5 clients reach the proxy listener, HTTP/3 over UDP ASSOCIATE included."""
+
+    # None when no address is configured, as for the HTTP endpoint.
+    host: str | None
+    port: int
+
+
 class ConnectLocation(BaseModel):
     """The place a username asks for, normalised as the proxy reads it."""
 
@@ -37,6 +45,8 @@ class ConnectRoute(BaseModel):
     dynamic: bool
     # Nothing serves the country yet: this "All countries" pool provisions a slot group for it on the first request.
     on_demand: bool
+    # It takes HTTP/3: SOCKS5 UDP associations go through it (``ConnectorView.takes_udp``).
+    udp: bool
     # Routable proxies of the connector for the username (the gateway row for a dynamic connector).
     proxies: int
     # Expected share of requests by routing weight, among the connectors listed.
@@ -53,9 +63,11 @@ class ConnectPlace(BaseModel):
 
 
 class ConnectInfo(BaseModel):
-    """The proxy endpoint, the username for the place and session asked for, and where it would route."""
+    """The proxy and SOCKS5 endpoints, the username for the place and session asked for, and where it would route."""
 
     endpoint: ConnectEndpoint
+    # None behind an https endpoint with no SOCKS5 address set, since a balancer that terminates TLS carries none.
+    socks: ConnectSocksEndpoint | None
     # The username to send: canonical when it parses, as composed when it does not.
     username: str
     sessid: str | None
@@ -75,9 +87,14 @@ class ConnectInfo(BaseModel):
         return self.model_copy(update={"places": [place for place in self.places if country and place.country == country]})
 
     def hosted_at(self, public_url: str) -> "ConnectInfo":
-        """This answer with a missing proxy host taken from the public URL's host name, as the Connect page takes the
-        browser's; the scheme and port stay the proxy's, and an unset public URL leaves the host null."""
+        """This answer with a missing proxy or SOCKS5 host taken from the public URL's host name, as the Connect page
+        takes the browser's; the scheme and ports stay the proxy's, and an unset public URL leaves the hosts null."""
         host = urlsplit(public_url).hostname
-        if self.endpoint.host is not None or not host:
+        if not host:
             return self
-        return self.model_copy(update={"endpoint": self.endpoint.model_copy(update={"host": host})})
+        update: dict[str, BaseModel] = {}
+        if self.endpoint.host is None:
+            update["endpoint"] = self.endpoint.model_copy(update={"host": host})
+        if self.socks is not None and self.socks.host is None:
+            update["socks"] = self.socks.model_copy(update={"host": host})
+        return self.model_copy(update=update)
