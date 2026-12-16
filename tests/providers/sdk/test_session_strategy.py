@@ -10,7 +10,14 @@ import pytest
 from api.models.proxy import Proxy, ProxyProtocol, ProxyStatus
 from api.providers.sdk.descriptor import ProviderDescriptor
 from api.providers.sdk.provider import DescriptorProvider, SdkRuntime
-from tests.providers.sdk.conftest import TEST_POLICY, make_connector, make_credential
+from api.providers.sdk.strategies import META_TYPE_KEYS, META_TYPE_TAGS
+from tests.providers.sdk.conftest import (
+    TEST_POLICY,
+    edited_products,
+    make_connector,
+    make_credential,
+    products,
+)
 
 
 @pytest.fixture
@@ -26,7 +33,6 @@ class TestOxylabsResidential:
 
     async def test_creates_session_proxies_with_placeholders(self, builtins: dict[str, ProviderDescriptor], runtime: SdkRuntime) -> None:
         provider = self._provider(builtins, runtime, {"num_proxies": 3, "country_code": "US", "session_duration_minutes": 10})
-        assert provider.is_session_based()
         to_add, to_remove = await provider.sync_proxies([])
         assert to_remove == [] and len(to_add) == 3
         for proxy in to_add:
@@ -65,8 +71,8 @@ class TestOxylabsResidential:
         assert to_add == []
         assert set(to_remove) == {"sick", "unknown"}
 
-    async def test_legacy_rows_are_adopted_without_churn(self, builtins: dict[str, ProviderDescriptor], runtime: SdkRuntime) -> None:
-        """Proxies created by the old OxylabsProvider count as existing slots."""
+    async def test_legacy_rows_are_adopted_and_rendered_as_built_now(self, builtins: dict[str, ProviderDescriptor], runtime: SdkRuntime) -> None:
+        """Proxies created by the old OxylabsProvider count as existing slots, and a refresh renders them as built now."""
         provider = self._provider(builtins, runtime, {"num_proxies": 2, "country_code": "US"})
         legacy = [
             Proxy(host="pr.oxylabs.io", port=7777, username="customer-{username}-cc-US-sessid-abc", password="{password}",
@@ -74,12 +80,136 @@ class TestOxylabsResidential:
             Proxy(host="pr.oxylabs.io", port=7777, username="customer-{username}-cc-US-sessid-def", password="{password}",
                   connector_id="conn-1", status=ProxyStatus.HEALTHY, metadata={"session_id": "def", "proxy_type": "residential"}),
         ]
+        ids = [proxy.id for proxy in legacy]
         assert await provider.sync_proxies(legacy) == ([], [])
+        changed, removed = await provider.refresh_ips(legacy)
+        assert changed == legacy and removed == [] and [proxy.id for proxy in legacy] == ids
+        assert [proxy.username for proxy in legacy] == ["customer-alice-cc-US-sessid-abc", "customer-alice-cc-US-sessid-def"]
+        assert all(proxy.tags == ["oxylabs", "residential"] for proxy in legacy)
         assert await provider.refresh_ips(legacy) == ([], [])
 
     async def test_requires_credential(self, builtins: dict[str, ProviderDescriptor], runtime: SdkRuntime) -> None:
         with pytest.raises(ValueError, match="requires a credential"):
             DescriptorProvider(builtins["oxylabs"], make_connector("oxylabs", {}), None, runtime)
+
+
+class TestPoolFollowsTheSettings:
+    """A refresh renders each slot again from the current settings, in place: its ID, session and runtime keys stay."""
+
+    async def test_a_product_switch_rewrites_every_slot(self, runtime: SdkRuntime) -> None:
+        slots, _ = await products(runtime, "web", num_proxies=2).sync_proxies([])
+        slots[0].metadata.update({"country": "GB", "vendor_country": "GB"})
+        before = [(proxy.id, proxy.metadata["session_id"]) for proxy in slots]
+        switched = products(runtime, "socks", num_proxies=2)
+
+        changed, removed = await switched.refresh_ips(slots)
+
+        assert changed == slots and removed == []
+        assert [(proxy.id, proxy.metadata["session_id"]) for proxy in slots] == before
+        for proxy, (_, session_id) in zip(slots, before, strict=True):
+            assert (proxy.protocol, proxy.host, proxy.port) == (ProxyProtocol.SOCKS5, "socks.example", 1080)
+            assert (proxy.username, proxy.password, proxy.tags) == (f"alice-socks-{session_id}", "{password}", ["socks"])
+            # The type's keys follow it, the web product's own key goes with it.
+            assert (proxy.metadata["proxy_type"], proxy.metadata["tier"]) == ("socks", "socks")
+            assert "plan" not in proxy.metadata
+        assert (slots[0].metadata["country"], slots[0].metadata["vendor_country"]) == ("GB", "GB")
+        assert await switched.sync_proxies(slots) == ([], [])
+
+    async def test_a_gateway_edit_moves_every_slot_and_a_stable_pool_reports_nothing(self, runtime: SdkRuntime) -> None:
+        slots, _ = await products(runtime, "web", num_proxies=2).sync_proxies([])
+        assert await products(runtime, "web", num_proxies=2).refresh_ips(slots) == ([], [])
+        usernames = [proxy.username for proxy in slots]
+        edited = products(runtime, "web", num_proxies=2, gateway="eu.web.example", gateway_port="8100")
+
+        changed, removed = await edited.refresh_ips(slots)
+
+        assert changed == slots and removed == []
+        assert [(proxy.host, proxy.port) for proxy in slots] == [("eu.web.example", 8100)] * 2
+        assert [proxy.username for proxy in slots] == usernames
+        assert await edited.refresh_ips(slots) == ([], [])
+
+    async def test_tags_set_by_hand_stay_and_only_the_types_own_tags_follow_it(self, runtime: SdkRuntime) -> None:
+        (slot,), _ = await products(runtime, "web").sync_proxies([])
+        slot.tags = ["ops", *slot.tags]
+        assert await products(runtime, "web").refresh_ips([slot]) == ([], [])
+
+        changed, _ = await products(runtime, "socks").refresh_ips([slot])
+
+        assert changed == [slot] and slot.tags == ["ops", "socks"]
+
+    async def test_a_yaml_edit_takes_back_the_metadata_key_and_tag_it_removes(self, runtime: SdkRuntime) -> None:
+        """The type keeps its key, so only the record on each row says what it rendered there before."""
+        beta = edited_products("web", tags=["web", "beta"], metadata={"plan": "web", "channel": "beta"})
+        slots, _ = await products(runtime, "web", beta, num_proxies=2).sync_proxies([])
+        assert all((p.metadata[META_TYPE_KEYS], p.metadata[META_TYPE_TAGS]) == (["channel", "plan"], ["beta", "web"]) for p in slots)
+        slots[0].tags.append("ops")
+        slots[0].metadata.update({"country": "GB", "vendor_country": "GB"})
+        edited = products(runtime, "web", num_proxies=2)
+
+        changed, removed = await edited.refresh_ips(slots)
+
+        assert changed == slots and removed == []
+        assert [p.tags for p in slots] == [["web", "ops"], ["web"]]
+        for proxy in slots:
+            assert "channel" not in proxy.metadata and proxy.metadata["plan"] == "web"
+            assert (proxy.metadata[META_TYPE_KEYS], proxy.metadata[META_TYPE_TAGS]) == (["plan"], ["web"])
+        assert (slots[0].metadata["country"], slots[0].metadata["vendor_country"]) == ("GB", "GB")
+        assert await edited.refresh_ips(slots) == ([], [])
+
+    async def test_a_tag_set_by_hand_stays_when_the_type_that_took_it_up_drops_it(self, runtime: SdkRuntime) -> None:
+        (slot,), _ = await products(runtime, "web").sync_proxies([])
+        slot.tags.append("fast")
+
+        assert await products(runtime, "web", edited_products("web", tags=["web", "fast"])).refresh_ips([slot]) == ([], [])
+        assert await products(runtime, "web").refresh_ips([slot]) == ([], [])
+        assert slot.tags == ["web", "fast"] and slot.metadata[META_TYPE_TAGS] == ["web"]
+
+    async def test_a_row_from_before_the_record_gets_it_once(self, runtime: SdkRuntime) -> None:
+        """Until then the type the row names says what is the type's; a row with its record up to date reports nothing."""
+        rows, _ = await products(runtime, "web", num_proxies=2).sync_proxies([])
+        for proxy in rows:
+            del proxy.metadata[META_TYPE_KEYS], proxy.metadata[META_TYPE_TAGS]
+            proxy.tags.append("ops")
+        same, switched = [proxy.model_copy(deep=True) for proxy in rows]
+
+        assert await products(runtime, "web", num_proxies=2).refresh_ips([same]) == ([same], [])
+        assert (same.metadata[META_TYPE_KEYS], same.metadata[META_TYPE_TAGS], same.tags) == (["plan"], ["web"], ["web", "ops"])
+        assert await products(runtime, "web", num_proxies=2).refresh_ips([same]) == ([], [])
+
+        socks = products(runtime, "socks", num_proxies=2)
+        assert await socks.refresh_ips([switched]) == ([switched], [])
+        assert (switched.tags, "plan" in switched.metadata, switched.metadata["tier"]) == (["ops", "socks"], False, "socks")
+        assert (switched.metadata[META_TYPE_KEYS], switched.metadata[META_TYPE_TAGS]) == (["tier"], ["socks"])
+        assert await socks.refresh_ips([switched]) == ([], [])
+
+    @pytest.mark.parametrize("named", [{"proxy_type": "gone"}, {}], ids=["gone type", "no type"])
+    async def test_a_row_from_before_the_record_naming_no_known_type_is_taken_as_the_current_type(
+        self, runtime: SdkRuntime, named: dict[str, str]
+    ) -> None:
+        """Its record claims the current type's tags, so a later switch takes them back as on any other row."""
+        (row,), _ = await products(runtime, "web").sync_proxies([])
+        del row.metadata[META_TYPE_KEYS], row.metadata[META_TYPE_TAGS], row.metadata["proxy_type"]
+        row.metadata.update(named)
+
+        assert await products(runtime, "web").refresh_ips([row]) == ([row], [])
+        assert (row.tags, row.metadata["proxy_type"], row.metadata[META_TYPE_TAGS]) == (["web"], "web", ["web"])
+        assert await products(runtime, "socks").refresh_ips([row]) == ([row], [])
+        assert row.tags == ["socks"]
+
+    async def test_each_country_group_renders_its_own_country(self, builtins: dict[str, ProviderDescriptor], runtime: SdkRuntime) -> None:
+        credential = make_credential("oxylabs", {"proxy_type": "residential", "username": "alice", "password": "pw"})
+        config: dict[str, object] = {"num_proxies": 1, "country_code": ["US", "DE"]}
+        slots, _ = await DescriptorProvider(builtins["oxylabs"], make_connector("oxylabs", config), credential, runtime).sync_proxies([])
+        mobile = make_credential("oxylabs", {"proxy_type": "mobile", "username": "alice", "password": "pw"})
+        provider = DescriptorProvider(builtins["oxylabs"], make_connector("oxylabs", config), mobile, runtime)
+
+        changed, _ = await provider.refresh_ips(slots)
+
+        assert changed == slots
+        for proxy in slots:
+            country, session_id = proxy.metadata["geo"], proxy.metadata["session_id"]
+            assert proxy.username == f"customer-alice-cc-{country}-sessid-{session_id}"
+            assert (proxy.metadata["proxy_type"], proxy.metadata["country_code"], proxy.tags) == ("mobile", country, ["oxylabs", "mobile"])
 
 
 class TestPasswordEncodedProviders:

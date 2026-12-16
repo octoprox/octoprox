@@ -184,7 +184,7 @@ def services(
         projects=ProjectService(
             sessions, jobs, redis_client, changes=change_log, connectors=connectors, alerts=alert_checks
         ),
-        credentials=CredentialService(sessions, registry, changes=change_log),
+        credentials=CredentialService(sessions, jobs, registry, changes=change_log),
         connectors=connectors,
         proxies=ProxyService(sessions, jobs, redis_client, registry, changes=change_log, alerts=alert_checks),
         actor=AuditLog().actor("user-1", "alice"),

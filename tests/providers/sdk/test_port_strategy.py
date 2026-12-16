@@ -10,6 +10,7 @@ import httpx
 from api.models.proxy import Proxy, ProxyStatus
 from api.providers.sdk.descriptor import ProviderDescriptor
 from api.providers.sdk.provider import DescriptorProvider
+from api.providers.sdk.strategies import META_TYPE_KEYS, META_TYPE_TAGS
 from tests.providers.sdk.conftest import MockVendor, json_response, make_connector, make_credential
 
 
@@ -30,6 +31,18 @@ def _discovery_by_port(ips: dict[int, str | None]) -> Callable[[MockVendor], Cal
     return factory
 
 
+def _isp_row(proxy_id: str, port: int, **metadata: str) -> Proxy:
+    """An Oxylabs ISP slot of the user ``alice`` as a sync builds it, with the runtime ``metadata`` given."""
+    return Proxy(
+        id=proxy_id, host="isp.oxylabs.io", port=port, username="user-alice", password="{password}",
+        connector_id="conn-1", status=ProxyStatus.HEALTHY, tags=["oxylabs", "isp"],
+        metadata={
+            "provider": "oxylabs", "proxy_type": "isp", "port": str(port),
+            META_TYPE_KEYS: ["port"], META_TYPE_TAGS: ["isp", "oxylabs"], **metadata,
+        },
+    )
+
+
 class TestOxylabsSequentialPorts:
     def _provider(self, builtins: dict[str, ProviderDescriptor], vendor: MockVendor, num_proxies: int) -> DescriptorProvider:
         credential = make_credential("oxylabs", {"proxy_type": "isp", "username": "alice", "password": "pw"})
@@ -40,7 +53,6 @@ class TestOxylabsSequentialPorts:
         vendor = MockVendor(api_handler=lambda r: json_response({}))
         vendor.discovery_handler = _discovery_by_port({8001: "1.1.1.1", 8002: "2.2.2.2", 8003: "3.3.3.3"})(vendor)
         provider = self._provider(builtins, vendor, 3)
-        assert not provider.is_session_based()
         to_add, to_remove = await provider.sync_proxies([])
         assert to_remove == []
         assert [(p.port, p.display_host) for p in to_add] == [(8001, "1.1.1.1"), (8002, "2.2.2.2"), (8003, "3.3.3.3")]
@@ -86,9 +98,9 @@ class TestOxylabsSequentialPorts:
         vendor = MockVendor(api_handler=lambda r: json_response({}))
         vendor.discovery_handler = _discovery_by_port({8001: "1.1.1.1", 8002: "1.1.1.1", 8003: "9.9.9.9"})(vendor)
         proxies = [
-            Proxy(id="a", host="isp.oxylabs.io", port=8001, connector_id="conn-1", metadata={"discovered_ip": "1.1.1.1"}),
-            Proxy(id="b", host="isp.oxylabs.io", port=8002, connector_id="conn-1", metadata={"discovered_ip": "2.2.2.2"}),
-            Proxy(id="c", host="isp.oxylabs.io", port=8003, connector_id="conn-1", metadata={"discovered_ip": "3.3.3.3"}),
+            _isp_row("a", 8001, discovered_ip="1.1.1.1"),
+            _isp_row("b", 8002, discovered_ip="2.2.2.2"),
+            _isp_row("c", 8003, discovered_ip="3.3.3.3"),
         ]
         updated, to_remove = await self._provider(builtins, vendor, 3).refresh_ips(proxies)
         assert to_remove == ["b"]
@@ -192,7 +204,7 @@ class TestBrightDataPinnedIps:
         credential = make_credential("brightdata", {"token": "T", "customer_id": "c_123"})
         connector = make_connector("brightdata", {"zone_name": "res", "zone_password": "zp", "proxy_type": "residential", "num_proxies": 1, "country_code": "GB"})
         provider = DescriptorProvider(builtins["brightdata"], connector, credential, vendor.runtime())
-        assert provider.is_session_based()
+        assert provider.proxy_type.mode == "session"
         to_add, _ = await provider.sync_proxies([])
         username = to_add[0].username or ""
         assert username.startswith("brd-customer-c_123-zone-res-session-glob_")
@@ -454,8 +466,7 @@ class TestRefreshReportsOnlyChanges:
         credential = make_credential("oxylabs", {"proxy_type": "isp", "username": "alice", "password": "pw"})
         provider = DescriptorProvider(builtins["oxylabs"], make_connector("oxylabs", {"num_proxies": 10}), credential, vendor.runtime())
         proxies = [
-            Proxy(id=f"p{p}", host="isp.oxylabs.io", port=p, connector_id="conn-1", status=ProxyStatus.HEALTHY,
-                  metadata={"discovered_ip": f"1.1.1.{p - 8000}", "country": "US", "vendor_country": "US"})
+            _isp_row(f"p{p}", p, discovered_ip=f"1.1.1.{p - 8000}", country="US", vendor_country="US")
             for p in range(8001, 8011)
         ]
         proxies[3].metadata["vendor_country"] = "CA"  # the vendor's answer moved
@@ -480,10 +491,8 @@ class TestRefreshReportsOnlyChanges:
         credential = make_credential("oxylabs", {"proxy_type": "isp", "username": "alice", "password": "pw"})
         provider = DescriptorProvider(builtins["oxylabs"], make_connector("oxylabs", {"num_proxies": 2}), credential, vendor.runtime())
         proxies = [
-            Proxy(id="stale", host="isp.oxylabs.io", port=8001, connector_id="conn-1",
-                  metadata={"discovered_ip": "1.1.1.1", "country": "CA", "endpoint_country": "US"}),
-            Proxy(id="fine", host="isp.oxylabs.io", port=8002, connector_id="conn-1",
-                  metadata={"discovered_ip": "1.1.1.2", "country": "US", "vendor_country": "US"}),
+            _isp_row("stale", 8001, discovered_ip="1.1.1.1", country="CA", endpoint_country="US"),
+            _isp_row("fine", 8002, discovered_ip="1.1.1.2", country="US", vendor_country="US"),
         ]
         updated, to_remove = await provider.refresh_ips(proxies)
         assert to_remove == [] and [p.id for p in updated] == ["stale"]
@@ -495,14 +504,106 @@ class TestRefreshReportsOnlyChanges:
         vendor.discovery_handler = _geo_discovery_by_port({8001: None, 8002: ("2.2.2.2", "DE")})(vendor)
         credential = make_credential("oxylabs", {"proxy_type": "isp", "username": "alice", "password": "pw"})
         provider = DescriptorProvider(builtins["oxylabs"], make_connector("oxylabs", {"num_proxies": 2}), credential, vendor.runtime())
-        proxies = [
-            Proxy(id="a", host="isp.oxylabs.io", port=8001, connector_id="conn-1", metadata={"discovered_ip": "1.1.1.1", "country": "US"}),
-            Proxy(id="b", host="isp.oxylabs.io", port=8002, connector_id="conn-1", metadata={"discovered_ip": "2.2.2.2"}),
-        ]
+        proxies = [_isp_row("a", 8001, discovered_ip="1.1.1.1", country="US"), _isp_row("b", 8002, discovered_ip="2.2.2.2")]
+        untouched = proxies[0].model_copy(deep=True)
         updated, to_remove = await provider.refresh_ips(proxies)
         assert to_remove == []
         assert [p.id for p in updated] == ["b"] and updated[0].metadata["country"] == "DE"
-        assert proxies[0].metadata == {"discovered_ip": "1.1.1.1", "country": "US"}
+        assert proxies[0] == untouched
+
+
+class TestSlotsFollowTheSettings:
+    """A refresh renders each slot again from the current settings first, on its own port and pinned exit."""
+
+    async def test_a_type_switch_keeps_each_slot_on_its_port_and_exit(self, builtins: dict[str, ProviderDescriptor]) -> None:
+        """An ISP credential switched to datacenter: the slots move to the datacenter gateway under their IDs."""
+        vendor = MockVendor(api_handler=lambda r: json_response({}))
+        vendor.discovery_handler = _geo_discovery_by_port({8001: ("1.1.1.1", "US"), 8002: ("2.2.2.2", "US")})(vendor)
+        proxies = [
+            _isp_row("a", 8001, discovered_ip="1.1.1.1", country="US", vendor_country="US"),
+            _isp_row("b", 8002, discovered_ip="2.2.2.2", country="US", vendor_country="US"),
+        ]
+        credential = make_credential("oxylabs", {"proxy_type": "datacenter", "username": "alice", "password": "pw"})
+        provider = DescriptorProvider(builtins["oxylabs"], make_connector("oxylabs", {"num_proxies": 2}), credential, vendor.runtime())
+
+        updated, to_remove = await provider.refresh_ips(proxies)
+
+        assert updated == proxies and to_remove == []
+        assert [(p.id, p.host, p.port, p.metadata["port"]) for p in proxies] == [
+            ("a", "dc.oxylabs.io", 8001, "8001"), ("b", "dc.oxylabs.io", 8002, "8002"),
+        ]
+        assert all(p.tags == ["oxylabs", "datacenter"] and p.metadata["proxy_type"] == "datacenter" for p in proxies)
+        assert [p.metadata["discovered_ip"] for p in proxies] == ["1.1.1.1", "2.2.2.2"]
+        # Discovery asked through the slots as they now read.
+        assert [url for url, _ in vendor.discovery_requests] == [
+            "http://user-alice:pw@dc.oxylabs.io:8001", "http://user-alice:pw@dc.oxylabs.io:8002",
+        ]
+        assert await provider.refresh_ips(proxies) == ([], [])
+        assert await provider.sync_proxies(proxies) == ([], [])
+
+    async def test_a_fixed_slot_keeps_the_exit_ip_its_username_pins(self, builtins: dict[str, ProviderDescriptor]) -> None:
+        vendor = MockVendor(api_handler=lambda r: json_response([{"ip": "5.5.5.5", "country": "us"}, {"ip": "6.6.6.6", "country": "us"}]))
+        credential = make_credential("brightdata", {"token": "T", "customer_id": "c_123"})
+        zone = {"zone_password": "zp", "proxy_type": "isp", "num_proxies": 2}
+        built = DescriptorProvider(builtins["brightdata"], make_connector("brightdata", {**zone, "zone_name": "isp_zone"}), credential, vendor.runtime())
+        proxies, _ = await built.sync_proxies([])
+        moved = DescriptorProvider(builtins["brightdata"], make_connector("brightdata", {**zone, "zone_name": "isp_zone_2"}), credential, vendor.runtime())
+
+        updated, to_remove = await moved.refresh_ips(proxies)
+
+        assert updated == proxies and to_remove == []
+        assert [(p.port, p.username, p.metadata["zone_name"], p.metadata["index"]) for p in proxies] == [
+            (44445, "brd-customer-c_123-zone-isp_zone_2-ip-5.5.5.5", "isp_zone_2", "0"),
+            (44445, "brd-customer-c_123-zone-isp_zone_2-ip-6.6.6.6", "isp_zone_2", "1"),
+        ]
+        assert await moved.refresh_ips(proxies) == ([], [])
+
+    async def test_fixed_slots_take_the_types_new_port(self, builtins: dict[str, ProviderDescriptor]) -> None:
+        """Every fixed slot shares the type's port, so an edited port reaches the stored slots as it does new ones."""
+        vendor = MockVendor(api_handler=lambda r: json_response([{"ip": "5.5.5.5", "country": "us"}, {"ip": "6.6.6.6", "country": "us"}]))
+        credential = make_credential("brightdata", {"token": "T", "customer_id": "c_123"})
+        connector = make_connector("brightdata", {"zone_name": "isp_zone", "zone_password": "zp", "proxy_type": "isp", "num_proxies": 2})
+        proxies, _ = await DescriptorProvider(builtins["brightdata"], connector, credential, vendor.runtime()).sync_proxies([])
+        descriptor = builtins["brightdata"]
+        edited = descriptor.model_copy(update={"proxy_types": [
+            ptype.model_copy(update={"port": 44446}) if ptype.key == "isp" else ptype for ptype in descriptor.proxy_types
+        ]})
+        provider = DescriptorProvider(edited, connector, credential, vendor.runtime())
+
+        updated, to_remove = await provider.refresh_ips(proxies)
+
+        assert updated == proxies and to_remove == []
+        assert [(p.port, p.username) for p in proxies] == [
+            (44446, "brd-customer-c_123-zone-isp_zone-ip-5.5.5.5"), (44446, "brd-customer-c_123-zone-isp_zone-ip-6.6.6.6"),
+        ]
+        assert await provider.sync_proxies(proxies) == ([], [])
+
+    async def test_a_yaml_edit_takes_back_the_metadata_key_and_tag_it_removes(self, builtins: dict[str, ProviderDescriptor]) -> None:
+        """The ISP type keeps its key, so only the record on each slot says what it rendered there before."""
+        vendor = MockVendor(api_handler=lambda r: json_response({}))
+        vendor.discovery_handler = _geo_discovery_by_port({8001: ("1.1.1.1", "US"), 8002: ("2.2.2.2", "US")})(vendor)
+        credential = make_credential("oxylabs", {"proxy_type": "isp", "username": "alice", "password": "pw"})
+        connector = make_connector("oxylabs", {"num_proxies": 2})
+        descriptor = builtins["oxylabs"]
+        extended = descriptor.model_copy(update={"proxy_types": [
+            ptype.model_copy(update={"tags": [*ptype.tags, "static"], "metadata": {**ptype.metadata, "zone": "eu"}})
+            if ptype.key == "isp" else ptype
+            for ptype in descriptor.proxy_types
+        ]})
+        proxies, _ = await DescriptorProvider(extended, connector, credential, vendor.runtime()).sync_proxies([])
+        assert [p.metadata[META_TYPE_KEYS] for p in proxies] == [["port", "zone"]] * 2
+        proxies[0].tags.append("ops")
+        provider = DescriptorProvider(descriptor, connector, credential, vendor.runtime())
+
+        updated, to_remove = await provider.refresh_ips(proxies)
+
+        assert updated == proxies and to_remove == []
+        assert [p.tags for p in proxies] == [["oxylabs", "isp", "ops"], ["oxylabs", "isp"]]
+        for proxy in proxies:
+            assert "zone" not in proxy.metadata and proxy.metadata["port"] == str(proxy.port)
+            assert (proxy.metadata[META_TYPE_KEYS], proxy.metadata[META_TYPE_TAGS]) == (["port"], ["isp", "oxylabs"])
+        assert [p.metadata["discovered_ip"] for p in proxies] == ["1.1.1.1", "2.2.2.2"]
+        assert await provider.refresh_ips(proxies) == ([], [])
 
 
 class TestPlaceClaims:

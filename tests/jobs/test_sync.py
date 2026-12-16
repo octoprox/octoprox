@@ -20,9 +20,10 @@ from sqlalchemy import event
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from api.core.roles import JobKind
-from api.db.redis import RedisClient
+from api.db.redis import CHANGES_STREAM_KEY, RedisClient
 from api.db.repository import (
     ConnectorRepository,
+    CredentialRepository,
     ProviderDescriptorRepository,
     ProxyRepository,
 )
@@ -42,7 +43,7 @@ from api.models.project import Project
 from api.models.provider import ProviderRecord
 from api.models.proxy import Proxy, ProxyStatus
 from api.providers.registry import ProviderRegistry
-from api.providers.sdk.strategies import META_SESSION_ID
+from api.providers.sdk.strategies import META_SESSION_ID, META_TYPE_KEYS, META_TYPE_TAGS
 from api.providers.store import ProviderStore
 from api.roles.refresh import DefinitionsRefresher
 from api.services.proxies import ProxyService
@@ -63,7 +64,6 @@ class Vendor:
 
     refresh: Answer | None = None
     sync: Answer | None = None
-    session_based: bool = False
     # What the job asked, in order.
     calls: list[str] = field(default_factory=list)
 
@@ -75,9 +75,6 @@ def vendor(registry: ProviderRegistry) -> Vendor:
     class ScriptedProvider:
         def __init__(self, connector: Connector, credential: Credential) -> None:
             self.connector = connector
-
-        def is_session_based(self) -> bool:
-            return script.session_based
 
         def needs_periodic_sync(self) -> bool:
             return False
@@ -140,6 +137,15 @@ async def _set_config(sessions: async_sessionmaker[AsyncSession], connector: Con
     async with sessions() as session:
         edited = connector.model_copy(update={"config": {**connector.config, **config}})
         await ConnectorRepository(session).update(edited)
+        await session.commit()
+
+
+async def _set_credential(sessions: async_sessionmaker[AsyncSession], connector: Connector, **config: Any) -> None:
+    async with sessions() as session:
+        credentials = CredentialRepository(session)
+        credential = await credentials.get_by_id(connector.credential_id)
+        assert credential is not None
+        await credentials.update(credential.model_copy(update={"config": {**credential.config, **config}}))
         await session.commit()
 
 
@@ -207,6 +213,134 @@ class TestSessionPool:
         groups = [slot.metadata.get(META_GEO_COUNTRY) for slot in await rows.of(pool)]
         assert sorted(groups, key=str) == sorted([None, None, "DE", "DE"], key=str)
 
+    async def test_a_product_switch_rewrites_the_slots_in_place(
+        self,
+        job: ProviderSyncJob,
+        rows: Rows,
+        pool: Connector,
+        sessions: async_sessionmaker[AsyncSession],
+        redis_client: RedisClient,
+    ) -> None:
+        """Oxylabs picks the product on the credential: its slots follow, keeping their IDs, sessions and runtime keys."""
+        await job.run(batch_of(pool.id))
+        slots = await rows.of(pool)
+        async with sessions() as session:
+            await ProxyRepository(session).patch_metadata(slots[0].id, {"operator_note": "kept"}, (), None)
+            await session.commit()
+        await _set_credential(sessions, pool, proxy_type="mobile")
+        await redis_client.client.delete(CHANGES_STREAM_KEY)
+
+        await job.run(batch_of(pool.id))
+
+        stored = await rows.of(pool)
+        assert [(p.id, p.metadata[META_SESSION_ID]) for p in stored] == [(p.id, p.metadata[META_SESSION_ID]) for p in slots]
+        assert all(p.tags == ["oxylabs", "mobile"] and p.metadata["proxy_type"] == "mobile" for p in stored)
+        assert stored[0].metadata["operator_note"] == "kept"
+        # One write for the run, announced once, and no further sync asked for.
+        assert await announced(redis_client) == [("proxy", "")]
+        assert await waiting(redis_client, "sync") == set()
+
+    async def test_slots_only_rendered_again_hand_attribution_no_exit(
+        self,
+        job: ProviderSyncJob,
+        rows: Rows,
+        pool: Connector,
+        sessions: async_sessionmaker[AsyncSession],
+        geo: GeoStack,
+        redis_client: RedisClient,
+    ) -> None:
+        """A slot holds the exit attribution last saw; a product switch rewrites the slot, but no discovery ran."""
+        await job.run(batch_of(pool.id))
+        async with sessions() as session:
+            for slot in await rows.of(pool):
+                await ProxyRepository(session).patch_metadata(slot.id, {META_DISCOVERED_IP: LONDON_IP}, (), None)
+            await session.commit()
+        await recorded(geo, redis_client)
+        await _set_credential(sessions, pool, proxy_type="mobile")
+
+        await job.run(batch_of(pool.id))
+
+        assert all(p.metadata["proxy_type"] == "mobile" for p in await rows.of(pool))
+        assert [o for o in await recorded(geo, redis_client) if isinstance(o, IpObservation)] == []
+
+    async def test_a_stable_pool_writes_and_announces_nothing(
+        self, job: ProviderSyncJob, rows: Rows, pool: Connector, redis_client: RedisClient
+    ) -> None:
+        await job.run(batch_of(pool.id))
+        first = await rows.of(pool)
+        await redis_client.client.delete(CHANGES_STREAM_KEY)
+
+        await job.run(batch_of(pool.id))
+
+        assert await rows.of(pool) == first
+        assert await announced(redis_client) == []
+
+
+class TestTypeRecord:
+    """Each row records the metadata keys and tags its proxy type put on it, so an edit of the type takes them back."""
+
+    async def test_a_yaml_edit_takes_back_the_metadata_key_and_tag_it_removes(
+        self,
+        job: ProviderSyncJob,
+        rows: Rows,
+        project: Project,
+        sessions: async_sessionmaker[AsyncSession],
+        redis_client: RedisClient,
+    ) -> None:
+        """The type keeps its key, so only the record on each stored slot says what it rendered there before."""
+        res = {**ACME["proxy_types"][0], "tags": ["acme", "beta"], "metadata": {"plan": "res", "channel": "beta"}}
+        async with sessions() as session:
+            await ProviderDescriptorRepository(session).create(
+                ProviderRecord(id="acme", name="Acme", spec={**ACME, "proxy_types": [res]})
+            )
+            await session.commit()
+        acme = await rows.connector(project, "acme", credential={"username": "alice"}, config={"num_proxies": 2})
+        await job.run(batch_of(acme.id))
+        slots = await rows.of(acme)
+        edited = {**ACME, "proxy_types": [{**res, "tags": ["acme"], "metadata": {"plan": "res"}}]}
+        async with sessions() as session:
+            await ProxyRepository(session).update(slots[0].model_copy(update={"tags": [*slots[0].tags, "ops"]}))
+            await ProviderDescriptorRepository(session).update(ProviderRecord(id="acme", name="Acme", spec=edited, version=2))
+            await session.commit()
+        await redis_client.client.delete(CHANGES_STREAM_KEY)
+
+        await job.run(batch_of(acme.id))
+
+        stored = await rows.of(acme)
+        assert [p.id for p in stored] == [p.id for p in slots]
+        assert [p.tags for p in stored] == [["acme", "ops"], ["acme"]]
+        for proxy in stored:
+            assert "channel" not in proxy.metadata and proxy.metadata["plan"] == "res"
+            assert (proxy.metadata[META_TYPE_KEYS], proxy.metadata[META_TYPE_TAGS]) == (["plan"], ["acme"])
+        assert await announced(redis_client) == [("proxy", "")]
+        await redis_client.client.delete(CHANGES_STREAM_KEY)
+        await job.run(batch_of(acme.id))
+        assert await announced(redis_client) == []
+
+    async def test_a_slot_from_before_the_record_is_written_once(
+        self,
+        job: ProviderSyncJob,
+        rows: Rows,
+        pool: Connector,
+        sessions: async_sessionmaker[AsyncSession],
+        redis_client: RedisClient,
+    ) -> None:
+        await job.run(batch_of(pool.id))
+        first = await rows.of(pool)
+        async with sessions() as session:
+            for slot in first:
+                await ProxyRepository(session).patch_metadata(slot.id, {}, (META_TYPE_KEYS, META_TYPE_TAGS), None)
+            await session.commit()
+        await redis_client.client.delete(CHANGES_STREAM_KEY)
+
+        await job.run(batch_of(pool.id))
+
+        assert [p.metadata for p in await rows.of(pool)] == [p.metadata for p in first]
+        assert await announced(redis_client) == [("proxy", "")]
+        await redis_client.client.delete(CHANGES_STREAM_KEY)
+        await job.run(batch_of(pool.id))
+        assert await announced(redis_client) == []
+
 
 class TestWhatIsSynced:
     def test_a_worker_syncs_four_connectors_at_once_one_a_run(self) -> None:
@@ -251,13 +385,42 @@ class TestWhatIsSynced:
 
         assert len(await rows.of(acme)) == 2
 
-    async def test_a_session_pool_is_not_refreshed(
+    async def test_a_custom_provider_edited_moments_ago_is_read_before_its_connector_is_synced(
+        self,
+        job: ProviderSyncJob,
+        rows: Rows,
+        project: Project,
+        registry: ProviderRegistry,
+        sessions: async_sessionmaker[AsyncSession],
+    ) -> None:
+        """The edit asks for this sync, which may reach the worker before the edit's change entry does."""
+        async with sessions() as session:
+            await ProviderDescriptorRepository(session).create(ProviderRecord(id="acme", name="Acme", spec=ACME))
+            await session.commit()
+        acme = await rows.connector(project, "acme", credential={"username": "alice"}, config={"num_proxies": 2})
+        await job.run(batch_of(acme.id))
+        slots = await rows.of(acme)
+        moved = {**ACME, "proxy_types": [{**ACME["proxy_types"][0], "host": "gw2.acme.test", "port": 9100}]}
+        async with sessions() as session:
+            await ProviderDescriptorRepository(session).update(ProviderRecord(id="acme", name="Acme", spec=moved, version=2))
+            await session.commit()
+
+        await job.run(batch_of(acme.id))
+
+        stored = await rows.of(acme)
+        assert [p.id for p in stored] == [p.id for p in slots]
+        assert all((p.host, p.port) == ("gw2.acme.test", 9100) for p in stored)
+        assert [p.username for p in stored] == [p.username for p in slots]
+        ptype = registry.get("acme")
+        assert ptype is not None and ptype.descriptor is not None and ptype.descriptor.proxy_types[0].port == 9100
+
+    async def test_a_pool_with_rows_is_refreshed_then_reconciled(
         self, job: ProviderSyncJob, scripted: Connector, vendor: Vendor, rows: Rows
     ) -> None:
-        vendor.session_based = True
+        """Session pools too: their refresh renders each row again from the current settings."""
         await rows.proxy(scripted)
         await job.run(batch_of(scripted.id))
-        assert vendor.calls == ["sync"]
+        assert vendor.calls == ["refresh", "sync"]
 
     async def test_an_empty_port_pool_is_only_reconciled(
         self, job: ProviderSyncJob, scripted: Connector, vendor: Vendor

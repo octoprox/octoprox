@@ -271,8 +271,8 @@ class DescriptorProvider(ProxyProvider):
         switching ``-cc-`` or ``-city-`` moves to another exit instead of
         asking the vendor to relocate a session it has already placed, and
         coming back finds the earlier exit again. Host and port templates are
-        re-rendered too. Secrets stay runtime placeholders for the proxy
-        manager to fill in.
+        re-rendered too, and the protocol is the type's. Secrets stay runtime
+        placeholders for the proxy manager to fill in.
         """
         seed = f"{scope}:{sessid}" if sessid else None
         ctx = self._ctx
@@ -457,9 +457,6 @@ class DescriptorProvider(ProxyProvider):
         return to_add
 
     # --- SyncableProvider -----------------------------------------------------------
-
-    def is_session_based(self) -> bool:
-        return self._strategy.is_session_based()
 
     def needs_periodic_sync(self) -> bool:
         """List types always reconcile after refresh; so do port types constrained to countries."""

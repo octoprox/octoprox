@@ -115,9 +115,9 @@ def project_service(
 
 @pytest.fixture
 def credential_service(
-    sessions: async_sessionmaker[AsyncSession], registry: ProviderRegistry, change_log: ChangeLog
+    sessions: async_sessionmaker[AsyncSession], jobs: JobQueue, registry: ProviderRegistry, change_log: ChangeLog
 ) -> CredentialService:
-    return CredentialService(sessions, registry, changes=change_log)
+    return CredentialService(sessions, jobs, registry, changes=change_log)
 
 
 @pytest.fixture

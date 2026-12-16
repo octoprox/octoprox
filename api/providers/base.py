@@ -42,10 +42,6 @@ class SyncableProvider(Protocol):
     entry point group.
     """
 
-    def is_session_based(self) -> bool:
-        """Session-based providers have no per-proxy IPs to refresh."""
-        ...
-
     def needs_periodic_sync(self) -> bool:
         """Whether the periodic refresh should also reconcile additions (list mode)."""
         ...
@@ -55,11 +51,11 @@ class SyncableProvider(Protocol):
         ...
 
     async def refresh_ips(self, proxies: list[Proxy]) -> tuple[list[Proxy], list[str]]:
-        """Return ``(changed_proxies, proxy_ids_to_remove)`` after re-checking IPs.
+        """Return ``(changed_proxies, proxy_ids_to_remove)`` after bringing the stored rows to the current settings and
+        re-checking their IPs; asked before each reconcile of a connector that holds rows.
 
-        Only proxies whose definition changed (IP, credentials, country) need
-        to be returned: the sync job writes each one, so an unchanged one costs
-        a write but does no harm.
+        Only proxies whose definition changed (settings, IP, credentials, country) need to be returned: the sync job
+        writes what changed on each one, so an unchanged one does no harm.
         """
         ...
 

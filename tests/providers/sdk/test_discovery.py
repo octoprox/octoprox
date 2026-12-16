@@ -14,6 +14,7 @@ from api.providers.sdk.discovery import (
     ResolvedOption,
 )
 from api.providers.sdk.provider import SdkRuntime
+from api.providers.sdk.strategies import META_TYPE_KEYS, META_TYPE_TAGS
 from tests.providers.sdk.conftest import MockVendor, json_response
 
 ZONES = [
@@ -198,6 +199,8 @@ class TestProxyRequest:
         assert result["proxy"]["username"].startswith("customer-alice-cc-US-sessid-")
         assert "password" not in result["proxy"]  # never echoed, even as a placeholder
         assert result["proxy"]["metadata"]["proxy_type"] == "residential"
+        # The record of what the type rendered is the sync's own bookkeeping, not part of the row the author tests.
+        assert result["proxy"]["metadata"].keys().isdisjoint({META_TYPE_KEYS, META_TYPE_TAGS})
         assert result["status"] == 200 and result["exit_ip"] == "9.9.9.9" and result["target_url"] == "https://httpbin.org/ip"
         assert [t.as_dict()["url"] for t in outcome.traces] == ["https://httpbin.org/ip"] and outcome.traces[0].status == 200
 

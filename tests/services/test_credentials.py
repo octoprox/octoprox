@@ -14,9 +14,11 @@ import pytest
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from api.core.audit import Actor
+from api.core.roles import JobKind
 from api.db.redis import RedisClient
 from api.db.repository import CredentialRepository
 from api.db.streams import ChangeKind, ChangeLog
+from api.jobs.queue import JobQueue
 from api.models.audit import MASK
 from api.models.connector import ConnectorCreate
 from api.models.credential import Credential, CredentialCreate, CredentialUpdate
@@ -33,8 +35,10 @@ from api.services.errors import (
     WriteRejectedError,
 )
 from api.services.projects import ProjectService
+from tests.conftest import queued_job_keys
 from tests.services.conftest import (
     AWS_CREDENTIAL,
+    OXYLABS_POOL,
     STATIC,
     Witness,
     announced,
@@ -79,11 +83,11 @@ def vendor() -> FakeVendor:
 
 @pytest.fixture
 def checked_service(
-    sessions: async_sessionmaker[AsyncSession], vendor: FakeVendor, change_log: ChangeLog
+    sessions: async_sessionmaker[AsyncSession], jobs: JobQueue, vendor: FakeVendor, change_log: ChangeLog
 ) -> CredentialService:
     """A credential service whose providers reach the fake vendor."""
     registry = build_registry(runtime=vendor.runtime(), include_plugins=False)
-    return CredentialService(sessions, registry, changes=change_log)
+    return CredentialService(sessions, jobs, registry, changes=change_log)
 
 
 async def stored(sessions: async_sessionmaker[AsyncSession], credential_id: str) -> Credential | None:
@@ -182,6 +186,35 @@ class TestUpdate:
             await checked_service.update(project.id, credential.id, CredentialUpdate(config={"token": "U"}), actor)
         assert len(vendor.calls) == 2
 
+    async def test_a_changed_config_syncs_the_enabled_connectors_using_it(
+        self,
+        credential_service: CredentialService,
+        connector_service: ConnectorService,
+        project: Project,
+        redis_client: RedisClient,
+        actor: Actor,
+    ) -> None:
+        """Oxylabs picks the proxy type on the credential: its connectors' proxies follow a switch at that sync."""
+        credential = await credential_service.create(
+            project.id, CredentialCreate(name="Oxylabs", type="oxylabs", config=OXYLABS_POOL.credential), actor
+        )
+        used = await connector_service.create(
+            project.id, ConnectorCreate(name="Used", credential_id=credential.id, config=OXYLABS_POOL.connector), actor
+        )
+        await connector_service.create(
+            project.id,
+            ConnectorCreate(name="Off", credential_id=credential.id, config=OXYLABS_POOL.connector, enabled=False),
+            actor,
+        )
+        await redis_client.client.flushdb()
+
+        await credential_service.update(project.id, credential.id, CredentialUpdate(name="Renamed"), actor)
+        assert await queued_job_keys(redis_client, JobKind.SYNC) == []
+
+        switched = {**OXYLABS_POOL.credential, "proxy_type": "mobile"}
+        await credential_service.update(project.id, credential.id, CredentialUpdate(config=switched), actor)
+        assert await queued_job_keys(redis_client, JobKind.SYNC) == [used.id]
+
     async def test_a_refused_edit_leaves_the_stored_credential_as_it_was(
         self,
         credential_service: CredentialService,
@@ -267,6 +300,7 @@ class TestChangeEntries:
     async def test_each_entry_follows_its_commit(
         self,
         sessions: async_sessionmaker[AsyncSession],
+        jobs: JobQueue,
         registry: ProviderRegistry,
         project: Project,
         redis_client: RedisClient,
@@ -274,7 +308,7 @@ class TestChangeEntries:
     ) -> None:
         """A consumer woken by an entry reads Postgres: the write must be there by then, or it is missed."""
         witness = Witness(redis_client, lambda ref: stored(sessions, ref))
-        service = CredentialService(sessions, registry, changes=witness)
+        service = CredentialService(sessions, jobs, registry, changes=witness)
 
         credential = await service.create(project.id, CredentialCreate(name="Static", type=STATIC.type), actor)
         renamed = await service.update(project.id, credential.id, CredentialUpdate(name="Renamed"), actor)

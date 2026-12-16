@@ -33,7 +33,7 @@ from api.providers.sdk.extract import ExtractionError, ValueExtractor
 from api.providers.sdk.http import CallTrace, HttpCallError, HttpCallExecutor, _redact_text
 from api.providers.sdk.provider import DescriptorProvider, SdkRuntime
 from api.providers.sdk.sources import ListSource, default_proxied_client_factory
-from api.providers.sdk.strategies import ProxyBuilder
+from api.providers.sdk.strategies import META_TYPE_KEYS, META_TYPE_TAGS, ProxyBuilder
 from api.providers.sdk.templating import RenderContext, TemplateRenderer, country_field_key
 
 logger = structlog.get_logger()
@@ -550,14 +550,16 @@ class DescriptorTester:
 
     @staticmethod
     def _describe_proxy(proxy: Proxy, url: str) -> dict[str, Any]:
-        """What the proxy row would look like; secrets stay ``{placeholders}``, the password is omitted."""
+        """What the proxy row would look like; secrets stay ``{placeholders}``, the password and the sync's record of what
+        the type rendered are left out."""
+        metadata = {key: value for key, value in proxy.metadata.items() if key not in (META_TYPE_KEYS, META_TYPE_TAGS)}
         return {
             "proxy": {
                 "host": proxy.host,
                 "port": proxy.port,
                 "protocol": proxy.protocol.value,
                 "username": proxy.username,
-                "metadata": dict(proxy.metadata),
+                "metadata": metadata,
             },
             "target_url": url,
         }

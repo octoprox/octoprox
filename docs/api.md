@@ -603,6 +603,8 @@ GET /api/v1/projects/{project_id}/credentials/{credential_id}
 PATCH /api/v1/projects/{project_id}/credentials/{credential_id}
 ```
 
+Returns the updated credential. An edit that changes its `config` queues a sync of each enabled connector using it, when its provider syncs, so their proxies follow the new settings within seconds (see [Update Connector](#update-connector)).
+
 ### Delete Credential
 
 ```bash
@@ -917,6 +919,8 @@ Returns the updated connector. A connector being deleted takes no edit (`400`). 
 - a reconcile (`sync`) for a connector of a syncing provider, and a scaling check (`scale`) for a cloud connector;
 - a traffic decision when the edit changes the limit, the action, the period or the reset day of `traffic_config`; until it is stored, the answer shows the stored block with `traffic_usage.pending` true. An edit of the price, the currency, `warn_percent` or `limit_status` applies at once and asks for nothing;
 - a change of `rate_limit_config` lifts the quarantines of the connector's proxies, tripped under limits that no longer apply.
+
+A sync renders each session, dynamic and port proxy of the connector again from its current settings, its credential and its provider, and writes only the proxies that changed. They keep their IDs, sticky sessions and metric history, and their health and quarantine carry over until their next check. A port proxy keeps the exit IP it is pinned to, and on sequential ports its own port. Tags added by hand stay; the tags and metadata keys the proxy type put on a proxy follow the type, so a tag or a metadata key removed from the type in the provider's YAML is removed from its proxies too. A list proxy follows the vendor's list instead.
 
 ### Delete Connector
 

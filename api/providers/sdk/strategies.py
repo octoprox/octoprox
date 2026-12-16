@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 from abc import ABC, abstractmethod
+from collections.abc import Iterable
 from typing import Any, Literal
 from uuid import UUID, uuid5
 
@@ -95,9 +96,15 @@ META_EXIT_SAMPLE_PERCENT = "exit_sample_percent"
 META_SESSION_SECONDS = "session_seconds"
 META_LIST_IDENTITY = "list_identity"
 META_PROVIDER = "provider"
+# The metadata keys and the tags a row's proxy type last rendered on it, so a later edit of the type can take back
+# what it no longer renders.
+META_TYPE_KEYS = "type_keys"
+META_TYPE_TAGS = "type_tags"
 
 # Namespace of the proxy IDs derived from what a row stands for (ProxyBuilder.stable_id).
 _STABLE_PROXY_IDS = UUID("40469fb7-f914-4101-abe6-ebacafcae08c")
+# The fields of a gateway-style row its proxy type renders (ProxyBuilder.refit).
+_RENDERED_FIELDS = ("host", "port", "protocol", "username", "password")
 
 
 class ProxyBuilder:
@@ -167,8 +174,13 @@ class ProxyBuilder:
         return str(uuid5(_STABLE_PROXY_IDS, f"{self._connector_id}/{key}"))
 
     def build(self, ctx: RenderContext, *, port: int | None = None, status: ProxyStatus) -> Proxy:
-        """Create a proxy for a gateway-style (session/port) type."""
+        """Create a proxy for a gateway-style (session/port) type, with the record of the metadata keys its templates
+        rendered and the tags it added, which :meth:`refit` takes back once the type no longer has them."""
         host = self._renderer.render(self._ptype.host, ctx, "proxy")
+        metadata = self.metadata(ctx)
+        # A template that renders empty puts no key on the row.
+        metadata[META_TYPE_KEYS] = sorted(key for key in self._ptype.metadata if key in metadata)
+        metadata[META_TYPE_TAGS] = sorted(set(self._ptype.tags))
         proxy = Proxy(
             host=host,
             port=port if port is not None else self.port(ctx),
@@ -178,7 +190,7 @@ class ProxyBuilder:
             connector_id=self._connector_id,
             status=status,
             tags=list(self._ptype.tags),
-            metadata=self.metadata(ctx),
+            metadata=metadata,
         )
         return proxy
 
@@ -219,13 +231,55 @@ class ProxyBuilder:
         proxy.password = self._renderer.render(self._ptype.password, ctx, "proxy") or None
 
     def rerender_endpoint(self, proxy: Proxy, ctx: RenderContext) -> None:
-        """Re-render host and port too, for a session type whose gateway templates depend on the request.
+        """Re-render host and port, and take the type's protocol, for a session type whose gateway follows the request.
 
         Not for port mode: there the slot's port is ``base + index``, which the
         port template alone does not know.
         """
         proxy.host = self._renderer.render(self._ptype.host, ctx, "proxy")
         proxy.port = self.port(ctx)
+        proxy.protocol = self._ptype.protocol
+
+    def refit(self, proxy: Proxy, ctx: RenderContext, *, port: int | None = None) -> bool:
+        """Bring a stored row to the type as it reads now, rendered for the slot ``ctx`` names (``port`` keeping a slot's
+        own port); whether it changed.
+
+        Of the tags and metadata only what a type put on the row is rewritten: this type's, and what the row's record
+        says (on a row from before the record, the type the row names, or this type when it names none the descriptor
+        has), so tags set by hand and the session, exit and place stay. The record is brought up to date too.
+        """
+        fresh = self.build(ctx, port=port, status=proxy.status)
+        changed = False
+        for name in _RENDERED_FIELDS:
+            value = getattr(fresh, name)
+            if getattr(proxy, name) != value:
+                setattr(proxy, name, value)
+                changed = True
+        former = self._descriptor.get_proxy_type(str(proxy.metadata.get(META_PROXY_TYPE, ""))) or self._ptype
+        added = self._recorded(proxy, META_TYPE_TAGS, former.tags)
+        # A tag of the type that the row held before the type had it was set by hand, and stays the row's own.
+        record = {
+            META_TYPE_KEYS: fresh.metadata[META_TYPE_KEYS],
+            META_TYPE_TAGS: sorted({tag for tag in self._ptype.tags if tag in added or tag not in proxy.tags}),
+        }
+        kept = [tag for tag in proxy.tags if tag not in added or tag in self._ptype.tags]
+        tags = [*kept, *(tag for tag in self._ptype.tags if tag not in kept)]
+        if tags != proxy.tags:
+            proxy.tags = tags
+            changed = True
+        rendered = self._recorded(proxy, META_TYPE_KEYS, former.metadata)
+        for key in {META_PROVIDER, META_PROXY_TYPE, *self._ptype.metadata, *rendered}:
+            value = fresh.metadata.get(key)
+            if value is None:
+                changed |= proxy.metadata.pop(key, None) is not None
+            elif proxy.metadata.get(key) != value:
+                proxy.metadata[key] = value
+                changed = True
+        for key, value in record.items():
+            if proxy.metadata.get(key) != value:
+                proxy.metadata[key] = value
+                changed = True
+        return changed
 
     def metadata(self, ctx: RenderContext) -> dict[str, Any]:
         metadata: dict[str, Any] = {
@@ -241,6 +295,12 @@ class ProxyBuilder:
         if ctx.target_country:
             metadata[META_GEO_COUNTRY] = ctx.target_country
         return metadata
+
+    @staticmethod
+    def _recorded(proxy: Proxy, key: str, fallback: Iterable[str]) -> set[str]:
+        """The names a row's record under ``key`` holds; ``fallback`` on a row from before the record."""
+        record = proxy.metadata.get(key)
+        return set(fallback if record is None else record)
 
     def slot_count(self, ctx: RenderContext) -> int:
         """Desired number of slots from the type's ``count_field`` (default 1)."""
@@ -263,10 +323,6 @@ class ProxyBuilder:
 class SyncStrategy(ABC):
     """Contract the provider syncer drives (see ``SyncableProvider``)."""
 
-    @abstractmethod
-    def is_session_based(self) -> bool:
-        """Session-based types have nothing to refresh periodically."""
-
     def needs_periodic_sync(self) -> bool:
         """Whether the periodic refresh should also reconcile additions."""
         return False
@@ -277,15 +333,15 @@ class SyncStrategy(ABC):
 
     @abstractmethod
     async def refresh(self, proxies: list[Proxy]) -> SyncResult:
-        """Return ``(changed_proxies, proxy_ids_to_remove)``.
+        """Return ``(changed_proxies, proxy_ids_to_remove)``, changing the stored rows in place.
 
         Only proxies whose definition actually changed are returned, so the
         syncer writes and announces nothing for a stable pool.
         """
 
 
-class SessionModeStrategy(SyncStrategy):
-    """Gateway + a fresh session id per slot; the vendor rotates the exit IP."""
+class SessionStrategy(SyncStrategy):
+    """A gateway type whose rows differ only by vendor session: a refresh re-renders them, with no vendor round trip."""
 
     def __init__(
         self, builder: ProxyBuilder, ctx: RenderContext, session_ids: SessionIdGenerator
@@ -294,8 +350,18 @@ class SessionModeStrategy(SyncStrategy):
         self._ctx = ctx
         self._session_ids = session_ids
 
-    def is_session_based(self) -> bool:
-        return True
+    async def refresh(self, proxies: list[Proxy]) -> SyncResult:
+        """Re-render each row from the current settings under its own session id; the rows that changed."""
+        changed = [
+            proxy
+            for proxy in proxies
+            if self._builder.refit(proxy, self._ctx.with_slot(session_id=proxy.metadata.get(META_SESSION_ID)))
+        ]
+        return changed, []
+
+
+class SessionModeStrategy(SessionStrategy):
+    """Gateway + a fresh session id per slot; the vendor rotates the exit IP."""
 
     async def sync(self, existing: list[Proxy]) -> SyncResult:
         target = self._builder.slot_count(self._ctx)
@@ -314,11 +380,8 @@ class SessionModeStrategy(SyncStrategy):
             return [], [p.id for p in ordered[target:]]
         return [], []
 
-    async def refresh(self, proxies: list[Proxy]) -> SyncResult:
-        return [], []
 
-
-class DynamicSessionStrategy(SyncStrategy):
+class DynamicSessionStrategy(SessionStrategy):
     """One gateway row; the session id and country are rendered per request.
 
     The row exists so routing, metrics and rate limiting keep a proxy to
@@ -330,16 +393,6 @@ class DynamicSessionStrategy(SyncStrategy):
     country, so the connector's country list is an allow-list applied at
     routing.
     """
-
-    def __init__(
-        self, builder: ProxyBuilder, ctx: RenderContext, session_ids: SessionIdGenerator
-    ) -> None:
-        self._builder = builder
-        self._ctx = ctx
-        self._session_ids = session_ids
-
-    def is_session_based(self) -> bool:
-        return True
 
     def build_gateway(self) -> Proxy:
         """The connector's gateway row, the same ID each time: its verdicts are per client session, which outlive it."""
@@ -358,9 +411,6 @@ class DynamicSessionStrategy(SyncStrategy):
             return [], [p.id for p in existing if p.id != keep.id]
         # Switching a pool connector to dynamic: every slot row goes, one gateway row arrives.
         return [self.build_gateway()], [p.id for p in existing]
-
-    async def refresh(self, proxies: list[Proxy]) -> SyncResult:
-        return [], []
 
 
 class PortModeStrategy(SyncStrategy):
@@ -395,9 +445,6 @@ class PortModeStrategy(SyncStrategy):
         self._countries: list[str] = [
             c.strip().upper() for c in (countries or []) if c and c.strip()
         ]
-
-    def is_session_based(self) -> bool:
-        return False
 
     @property
     def _sequential(self) -> bool:
@@ -735,8 +782,27 @@ class PortModeStrategy(SyncStrategy):
     # --- refresh -------------------------------------------------------------
 
     async def refresh(self, proxies: list[Proxy]) -> SyncResult:
+        """Re-render each slot from the current settings, then check its exit; the rows that changed, in their order."""
         if not proxies:
             return [], []
+        # Re-rendered first, so discovery asks through each slot as the type now reads.
+        refitted = [proxy for proxy in proxies if self._refit(proxy)]
+        moved, to_remove = await self._refresh_exits(proxies)
+        changed = {proxy.id for proxy in [*refitted, *moved]} - set(to_remove)
+        return [proxy for proxy in proxies if proxy.id in changed], to_remove
+
+    def _refit(self, proxy: Proxy) -> bool:
+        """Re-render a slot as :meth:`_build_slot` builds it: on its own port when sequential, else on the type's port
+        with the exit IP its username pins."""
+        if self._sequential:
+            port, ip = proxy.port, None
+        else:
+            port, ip = self._base_port, proxy.metadata.get(META_DISCOVERED_IP)
+        ctx = self._ctx.with_slot(index=self._slot_index(proxy), port=port, discovered_ip=ip)
+        return self._builder.refit(proxy, ctx, port=port)
+
+    async def _refresh_exits(self, proxies: list[Proxy]) -> SyncResult:
+        """Ask the vendor where each slot exits now: the rows whose exit or place moved, and the rows to remove."""
         if self._known_ips is not None:
             via_api = await self._refresh_from_known_ips(proxies)
             if via_api is not None:
@@ -895,9 +961,6 @@ class ListModeStrategy(SyncStrategy):
         self._ctx = ctx
         self._source = source
         self._listing: list[ListedProxy] | None = None
-
-    def is_session_based(self) -> bool:
-        return False
 
     def needs_periodic_sync(self) -> bool:
         return True

@@ -1,25 +1,42 @@
 # Copyright 2026 Octoprox Authors
 # SPDX-License-Identifier: Apache-2.0
 
-"""The checks a descriptor passes before it is saved, tested or asked for options: egress and expressions, no network."""
+"""The checks a descriptor passes before it is saved, tested or asked for options: egress, expressions and what a proxy
+type's templates and metadata may use, no network.
+
+A stored descriptor is loaded without them, so one that a later rule refuses keeps serving until it is next edited.
+"""
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from api.geo import models as geo_models
+from api.models import location
+from api.providers.sdk import strategies
+from api.providers.sdk.descriptor import TemplateSpec
 from api.providers.sdk.egress import EgressDeniedError, EgressGuard
 from api.providers.sdk.extract import ExtractionError, ValueExtractor
 from api.providers.sdk.templating import TemplateRenderer
 
 if TYPE_CHECKING:
-    from api.providers.sdk.descriptor import ProviderDescriptor
+    from api.providers.sdk.descriptor import ProviderDescriptor, ProxyTypeSpec, Template
     from api.providers.sdk.egress import EgressPolicy
+
+# The proxy metadata keys Octoprox itself writes on the rows a descriptor renders, or reads from them: every ``META_``
+# constant of the modules that name them. A type's metadata cannot use one, since each sync would overwrite or drop it.
+RUNTIME_METADATA_KEYS = frozenset(
+    value
+    for module in (strategies, geo_models, location)
+    for name, value in vars(module).items()
+    if name.startswith("META_")
+)
 
 
 def static_checks(
     descriptor: ProviderDescriptor, policy: EgressPolicy
 ) -> tuple[list[str], list[str]]:
-    """Egress/expression checks that need no network; returns ``(errors, warnings)``."""
+    """Egress, expression and template checks that need no network; returns ``(errors, warnings)``."""
     errors: list[str] = []
     warnings: list[str] = []
     guard = EgressGuard(policy)
@@ -48,6 +65,8 @@ def static_checks(
         known_fields |= {f"credential.{k}" for k in descriptor.validation.capture}
     country_field = descriptor.country_field()
     for ptype in descriptor.proxy_types:
+        errors.extend(_index_errors(ptype))
+        errors.extend(_reserved_metadata_errors(ptype))
         for template in (ptype.host, ptype.username, ptype.password):
             for path in TemplateRenderer.referenced_paths(template):
                 if path.startswith(("credential.", "connector.")) and path not in known_fields:
@@ -60,6 +79,57 @@ def static_checks(
     if not descriptor.credential_fields:
         warnings.append("descriptor has no credential fields")
     return errors, warnings
+
+
+def _index_errors(ptype: ProxyTypeSpec) -> list[str]:
+    """The templates that read ``index``, as a placeholder or in a part's ``when``, of a type whose proxies are rendered
+    again without it: a session type's (a dynamic gateway's and its UDP relay's too), and a fixed port type's unless its
+    metadata keeps the index."""
+    if ptype.mode == "session":
+        reason = "which is empty for session types; only port mode types have an index"
+    elif ptype.port_strategy == "fixed" and ptype.metadata.get("index") != "{index}":
+        reason = 'which a fixed port type keeps only with the metadata index: "{index}"'
+    else:
+        return []
+    return [
+        f"proxy type '{ptype.key}': {name} reads index, {reason}"
+        for name, template in _rendered_templates(ptype)
+        if "index" in _template_paths(template)
+    ]
+
+
+def _reserved_metadata_errors(ptype: ProxyTypeSpec) -> list[str]:
+    """The type's metadata keys that Octoprox sets on proxies itself."""
+    return [
+        f"proxy type '{ptype.key}': metadata key '{key}' is a name Octoprox sets on proxies itself, so each sync would "
+        "overwrite or remove it; choose another name"
+        for key in ptype.metadata
+        if key in RUNTIME_METADATA_KEYS
+    ]
+
+
+def _rendered_templates(ptype: ProxyTypeSpec) -> list[tuple[str, Template | None]]:
+    """Every template a gateway type renders for its proxies, by the name the descriptor gives it."""
+    templates: list[tuple[str, Template | None]] = [
+        ("host", ptype.host),
+        ("port", ptype.port_template),
+        ("username", ptype.username),
+        ("password", ptype.password),
+    ]
+    if ptype.udp is not None:
+        templates += [("udp.port", ptype.udp.port_template), ("udp.username_suffix", ptype.udp.username_suffix)]
+    templates += [(f"metadata.{key}", template) for key, template in ptype.metadata.items()]
+    return templates
+
+
+def _template_paths(template: Template | None) -> set[str]:
+    """The variable paths a template reads: its placeholders, whatever their filters, and the fields its parts test."""
+    paths = TemplateRenderer.referenced_paths(template)
+    if isinstance(template, TemplateSpec):
+        for part in template.parts:
+            conditions = part.when if isinstance(part.when, list) else [part.when] if part.when is not None else []
+            paths |= {condition.field for condition in conditions}
+    return paths
 
 
 def _all_expressions(descriptor: ProviderDescriptor) -> list[str]:

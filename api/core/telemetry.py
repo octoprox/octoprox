@@ -409,7 +409,8 @@ class GatewayFamilies(RoleFamilies[GatewaySnapshot]):
             "socket it would leave on was full), socket (no upstream socket could be made or sent on), at_capacity (a "
             "new QUIC connection while the relay held as many sockets as udp_relay_max_sockets allows), domain (a QUIC "
             "connection to a site the connector's domain blacklist lists), lookup (it came while the most datagrams "
-            "already waited for its site name's lookup)",
+            "already waited for its site name's lookup), reply_port (a reply from the vendor's relay whose header names "
+            "a source port other than 443, such as a late answer to the gateway's own site name lookup)",
             "reason",
         )
         for reason, count in _counted_from_zero(UdpDropReason, gateway.udp_dropped).items():

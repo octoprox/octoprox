@@ -20,7 +20,8 @@ A site name a header carries is looked up once per association, at a public reso
 answer is the one near the exit, and the name's datagrams leave for that one address under an IPv4 header: some vendors
 look a name up again for every datagram, which spreads one QUIC connection over a site's several servers and breaks it.
 Such a datagram waits while the lookup is under way, and costs one more dict lookup and a new header after it; the site
-it counts under stays the header's name.
+it counts under stays the header's name. Only datagrams from port 443 go back to the client: some vendors' relays send
+every answer to the socket that sent to them last, so a lookup's late answer can reach a QUIC connection's socket.
 
 The relay counts every UDP socket it holds, client-facing, upstream and lookups', against ``udp_relay_max_sockets``, so
 clients cannot take the kernel's ephemeral ports from the rest of the gateway. It bounds the relay's file descriptors
@@ -174,6 +175,9 @@ class DropReason(StrEnum):
     DOMAIN = "domain"
     # It came while ``LOOKUP_DATAGRAMS`` already waited for its site name's lookup; QUIC sends it again.
     LOOKUP = "lookup"
+    # From the vendor's relay with a source port other than QUIC_PORT in its header, such as a late answer to a site
+    # name's lookup.
+    REPLY_PORT = "reply_port"
 
 
 class NameSource(StrEnum):
@@ -953,6 +957,11 @@ class UdpAssociation:
             pin.settle(None)
         elif self._lookups >= MAX_LOOKUPS:
             self._owner.lookups[LookupResult.FALLBACK] += 1
+            logger.debug(
+                "UDP relay lookup fell back: the name goes by name",
+                name=name,
+                reason="too many lookups under way",
+            )
             pin.settle(None)
         else:
             self._lookups += 1
@@ -963,8 +972,9 @@ class UdpAssociation:
         """Look ``name`` up near the exit, then send the datagrams that waited for it: to its address, or by name
         without one."""
         address: bytes | None = None
+        reason = "lookup failed"
         try:
-            address = await self._query(name)
+            address, reason = await self._query(name)
         except Exception as exc:
             logger.warning("UDP relay lookup failed", name=name, error=error_text(exc))
         finally:
@@ -973,28 +983,32 @@ class UdpAssociation:
             return
         self._owner.lookups[LookupResult.FALLBACK if address is None else LookupResult.PINNED] += 1
         if address is None:
-            logger.debug("UDP relay lookup gave no address: the name goes by name", name=name)
+            logger.debug(
+                "UDP relay lookup fell back: the name goes by name", name=name, reason=reason
+            )
+        else:
+            logger.debug("UDP relay lookup pinned", name=name, address=socket.inet_ntoa(address))
         for upstream, data, length, naming in pin.settle(address):
             if self.closed:
                 break
             if not upstream.closed:
                 self._send(upstream, data, length, naming)
 
-    async def _query(self, name: str) -> bytes | None:
+    async def _query(self, name: str) -> tuple[bytes | None, str]:
         """The first global unicast IPv4 address of ``name``, asked of ``RESOLVER`` through the vendor's relay from a
-        socket of its own; None when no such answer comes within ``LOOKUP_SECONDS`` or no socket is free."""
+        socket of its own, and why it may be None: no such answer within ``LOOKUP_SECONDS``, or no socket free."""
         relay = self._relay
         assert relay is not None  # lookups start with datagrams, relayed only once run set it
         owner = self._owner
         if owner.full:
-            return None
+            return None, "no socket free"
         try:
             sock = owner.bound_socket("::" if ":" in relay[0] else "0.0.0.0", 0)
         except OSError:
-            return None
+            return None, "no socket free"
         loop = asyncio.get_running_loop()
         query_id = secrets.randbits(16)
-        side = _LookupSide(relay[0], query_id, loop.create_future())
+        side = _LookupSide(relay[0], name, query_id, loop.create_future())
         try:
             transport, _ = await loop.create_datagram_endpoint(lambda: side, sock=sock)
         except BaseException as exc:
@@ -1002,15 +1016,16 @@ class UdpAssociation:
             owner.socket_closed()
             if isinstance(exc, OSError):
                 logger.debug("UDP relay lookup socket not wrapped", error=error_text(exc))
-                return None
+                return None, "socket not wrapped"
             raise
         query = _RESOLVER_HEADER + a_query(name, query_id)
         again = loop.call_later(LOOKUP_SECONDS / 2, transport.sendto, query, relay)
         try:
             transport.sendto(query, relay)
-            return await asyncio.wait_for(side.answer, LOOKUP_SECONDS)
+            address = await asyncio.wait_for(side.answer, LOOKUP_SECONDS)
+            return address, "an error answer or no global unicast IPv4 address"
         except TimeoutError:
-            return None
+            return None, "no answer in time"
         finally:
             again.cancel()
             transport.close()
@@ -1364,11 +1379,14 @@ class _Pin:
 
 
 class _LookupSide(asyncio.DatagramProtocol):
-    """A lookup's socket: the resolver's answer from the vendor's relay, read for its first global unicast IPv4
-    address."""
+    """A lookup's socket: the resolver's answer from the vendor's relay to the query for ``name``, read for its first
+    global unicast IPv4 address."""
 
-    def __init__(self, relay_ip: str, query_id: int, answer: asyncio.Future[bytes | None]) -> None:
+    def __init__(
+        self, relay_ip: str, name: str, query_id: int, answer: asyncio.Future[bytes | None]
+    ) -> None:
         self._relay_ip = relay_ip
+        self._name = name
         self._query_id = query_id
         self.answer = answer
 
@@ -1378,7 +1396,7 @@ class _LookupSide(asyncio.DatagramProtocol):
         length = header_length(data)
         if length is None:
             return
-        addresses = a_answers(data[length:], self._query_id)
+        addresses = a_answers(data[length:], self._name, self._query_id)
         if addresses is not None:
             self.answer.set_result(
                 next((address for address in addresses if _global(address)), None)
@@ -1458,6 +1476,11 @@ class _VendorSide(asyncio.DatagramProtocol):
         length = header_length(data)
         if length is None or data[0] or data[1] or data[2]:
             association._drop(DropReason.HEADER)
+            return
+        if data[length - 2 : length] != _QUIC_PORT_BYTES:
+            # Not from a QUIC server: a lookup's late answer, say, from a relay that sends each answer to the socket
+            # that sent to it last.
+            association._drop(DropReason.REPLY_PORT)
             return
         client = self._client
         if client.get_write_buffer_size() > WRITE_PRESSURE_BYTES:  # type: ignore[attr-defined]

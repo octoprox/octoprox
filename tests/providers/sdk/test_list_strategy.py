@@ -45,7 +45,7 @@ def _provider(builtins: dict[str, ProviderDescriptor], vendor: MockVendor, conne
 async def test_mirrors_paginated_list_with_filter(builtins: dict[str, ProviderDescriptor]) -> None:
     vendor = MockVendor(api_handler=_api)
     provider = _provider(builtins, vendor, {})
-    assert not provider.is_session_based() and provider.needs_periodic_sync()
+    assert provider.needs_periodic_sync()
     to_add, to_remove = await provider.sync_proxies([])
     assert to_remove == []
     assert [(p.host, p.port, p.username, p.password) for p in to_add] == [

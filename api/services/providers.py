@@ -4,7 +4,8 @@
 """The provider catalog and the admin-managed descriptors: reads, the authoring dry run, and the writes announced with a
 ``descriptor`` entry.
 
-The catalog reads and the writes apply the stored rows to this registry first, so any api sees what another just wrote.
+The catalog reads and the writes apply the stored rows to this registry first, so any api sees what another just wrote,
+and an edit asks for a sync of the provider's connectors.
 """
 
 from __future__ import annotations
@@ -17,7 +18,12 @@ import structlog
 
 from api.core import utc_now
 from api.core.logging import error_text
-from api.db.repository import CredentialRepository, ProviderDescriptorRepository
+from api.core.roles import JobKind
+from api.db.repository import (
+    ConnectorRepository,
+    CredentialRepository,
+    ProviderDescriptorRepository,
+)
 from api.db.streams import ChangeKind
 from api.models.audit import AuditAction
 from api.models.cloud_options import COUNTRIES
@@ -54,6 +60,7 @@ if TYPE_CHECKING:
     from api.core.audit import Actor
     from api.db.session import SessionFactory
     from api.db.streams import ChangeLog
+    from api.jobs.queue import JobQueue
     from api.providers.registry import ProviderType
     from api.providers.sdk.descriptor import FieldSpec, ProviderDescriptor
     from api.providers.store import ProviderStore
@@ -74,9 +81,10 @@ class ProviderService:
     """
 
     def __init__(
-        self, session_factory: SessionFactory, provider_store: ProviderStore, *, changes: ChangeLog
+        self, session_factory: SessionFactory, jobs: JobQueue, provider_store: ProviderStore, *, changes: ChangeLog
     ) -> None:
         self._session_factory = session_factory
+        self._jobs = jobs
         self._store = provider_store
         self._registry = provider_store.registry
         self._changes = changes
@@ -280,8 +288,8 @@ class ProviderService:
         enabled: bool | None,
         actor: Actor,
     ) -> ProviderDetail:
-        """Store a custom descriptor's new document or enabled flag, record the change, and apply it to this process's
-        registry."""
+        """Store a custom descriptor's new document or enabled flag, record the change, apply it to this process's
+        registry, and ask for a sync of the provider's enabled connectors when it changed."""
         registry = self._registry
         repo = ProviderDescriptorRepository(session)
         record = await repo.get_by_id(ptype.id)
@@ -322,6 +330,8 @@ class ProviderService:
             actor=actor.name,
             hosts_changed=hosts_changed,
         )
+        if (record.spec, record.enabled) != (before.spec, before.enabled):
+            await self._sync_connectors(session, ptype.id)
         usage = await CredentialRepository(session).usage_by_type(ptype.id)
         refreshed = registry.get(ptype.id)
         if refreshed is None:
@@ -332,6 +342,15 @@ class ProviderService:
                 origin="database",
             )
         return self._detail(refreshed, usage, record)
+
+    async def _sync_connectors(self, session: AsyncSession, provider_id: str) -> None:
+        """Ask for a sync of the provider's enabled connectors, whose proxies its descriptor renders, when it syncs."""
+        if not self._registry.is_syncable(provider_id):
+            return
+        connectors = await ConnectorRepository(session).get_all()
+        await self._jobs.request_now(
+            JobKind.SYNC, [c.id for c in connectors if c.credential_type == provider_id and c.enabled]
+        )
 
     @classmethod
     def _summary(

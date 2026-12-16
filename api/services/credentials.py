@@ -4,7 +4,8 @@
 """Credentials: a project's read, and its writes validated by the provider registry and announced with a ``credential``
 entry.
 
-The vendor's check runs before the transaction opens, and a credential a connector uses is never deleted.
+The vendor's check runs before the transaction opens, a config edit asks for a sync of the connectors using the
+credential, and a credential a connector uses is never deleted.
 """
 
 from __future__ import annotations
@@ -14,6 +15,7 @@ from typing import TYPE_CHECKING, Any
 import structlog
 from sqlalchemy.exc import IntegrityError
 
+from api.core.roles import JobKind
 from api.db.repository import ConnectorRepository, CredentialRepository, ProjectRepository
 from api.db.streams import ChangeKind
 from api.models.credential import Credential, CredentialCreate, CredentialUpdate
@@ -32,6 +34,7 @@ if TYPE_CHECKING:
     from api.core.audit import Actor
     from api.db.session import SessionFactory
     from api.db.streams import ChangeLog
+    from api.jobs.queue import JobQueue
     from api.providers.registry import ProviderRegistry, ProviderType
 
 logger = structlog.get_logger()
@@ -44,9 +47,15 @@ class CredentialService:
     """Reads, creates, edits and deletes a project's credentials."""
 
     def __init__(
-        self, session_factory: SessionFactory, provider_registry: ProviderRegistry, *, changes: ChangeLog
+        self,
+        session_factory: SessionFactory,
+        jobs: JobQueue,
+        provider_registry: ProviderRegistry,
+        *,
+        changes: ChangeLog,
     ) -> None:
         self._session_factory = session_factory
+        self._jobs = jobs
         self._registry = provider_registry
         self._changes = changes
 
@@ -90,7 +99,8 @@ class CredentialService:
         """Apply a new name or config to a credential of the project; the saved credential.
 
         The type never changes; a new config is validated for the credential's type, and checked with the vendor when a
-        credential field changed.
+        credential field changed. A changed config asks for a sync of the enabled connectors using the credential, whose
+        proxies it renders.
         """
         async with self._session_factory() as session:
             current = await CredentialRepository(session).get_in_project(project_id, credential_id)
@@ -119,6 +129,8 @@ class CredentialService:
             raise NotFoundError("Credential not found")
         logger.info("Updated credential", credential_id=credential_id, name=saved.name)
         await self._changes.record(ChangeKind.CREDENTIAL, credential_id)
+        if stored is not None and saved.config != stored.config:
+            await self._sync_users(saved)
         return saved
 
     async def delete(self, project_id: str, credential_id: str, actor: Actor) -> None:
@@ -143,6 +155,15 @@ class CredentialService:
                 raise WriteRejectedError("Cannot delete credential: a connector is using it") from None
         logger.info("Removed credential", credential_id=credential_id)
         await self._changes.record(ChangeKind.CREDENTIAL, credential_id)
+
+    async def _sync_users(self, credential: Credential) -> None:
+        """Ask for a sync of the enabled connectors using ``credential``, when its provider syncs."""
+        if not self._registry.is_syncable(credential.type):
+            return
+        async with self._session_factory() as session:
+            connectors = await ConnectorRepository(session).get_by_project(credential.project_id)
+        users = [c.id for c in connectors if c.credential_id == credential.id and c.enabled]
+        await self._jobs.request_now(JobKind.SYNC, users)
 
     def _provider_type(self, type_id: str) -> ProviderType:
         """The registered provider type ``type_id`` names; an unknown type is an invalid config."""

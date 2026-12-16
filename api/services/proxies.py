@@ -66,9 +66,9 @@ _AWAITING_FIRST_CHECK = frozenset({ProxyStatus.UNKNOWN, ProxyStatus.INITIALIZING
 # The editable definition fields a proxy edit copies as given; the exit
 # country and the pinned place are applied into the metadata after them.
 _EDITABLE = frozenset({"host", "port", "protocol", "username", "password", "connector_id", "tags", "metadata"})
-# The definition fields a sync's refresh may change, written as the vendor
-# left them (a credential a listed endpoint no longer has is cleared).
-_SYNCED = ("host", "port", "protocol", "username", "password")
+# The definition fields a sync's refresh may change, written as it left them: rendered again from the current
+# settings, or as the vendor lists them (a credential a listed endpoint no longer has is cleared).
+_SYNCED = ("host", "port", "protocol", "username", "password", "tags")
 
 
 class StatusMove(NamedTuple):
@@ -82,7 +82,7 @@ class SyncEdit(NamedTuple):
     """What a provider sync's refresh changed on one stored row: definition fields, and metadata keys."""
 
     proxy_id: str
-    # Definition fields (host, port, protocol, username, password) to their new values, None clearing one.
+    # Definition fields (host, port, protocol, username, password, tags) to their new values, None clearing one.
     definition: Mapping[str, Any]
     # Metadata keys set, and keys dropped; merged key by key.
     changed: Mapping[str, Any]

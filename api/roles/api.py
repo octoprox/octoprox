@@ -136,9 +136,9 @@ class ApiRuntime(RoleRuntime):
             connectors=self.connector_service,
             alerts=self.alert_checks,
         )
-        self.credential_service = CredentialService(session_factory, self.provider_registry, changes=changes)
+        self.credential_service = CredentialService(session_factory, jobs, self.provider_registry, changes=changes)
         # The provider catalog and its descriptor writes, and the live vendor calls of the forms and the builder.
-        self.provider_service = ProviderService(session_factory, provider_store, changes=changes)
+        self.provider_service = ProviderService(session_factory, jobs, provider_store, changes=changes)
         self.provider_call_service = ProviderCallService(session_factory, self.provider_registry)
         self.proxy_service = ProxyService(
             session_factory, jobs, redis_client, self.provider_registry, changes=changes, alerts=self.alert_checks

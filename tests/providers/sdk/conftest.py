@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from typing import Any
 
 import httpx
 import pytest
@@ -21,8 +22,8 @@ from api.models.connector import Connector
 from api.models.credential import Credential
 from api.providers.sdk.descriptor import ProviderDescriptor
 from api.providers.sdk.egress import EgressPolicy
-from api.providers.sdk.loader import load_builtin_descriptors
-from api.providers.sdk.provider import SdkRuntime
+from api.providers.sdk.loader import descriptor_from_dict, load_builtin_descriptors
+from api.providers.sdk.provider import DescriptorProvider, SdkRuntime
 
 Handler = Callable[[httpx.Request], httpx.Response]
 
@@ -83,3 +84,77 @@ def make_connector(type_id: str, config: dict[str, object], connector_id: str = 
 
 def json_response(payload: object, status: int = 200) -> httpx.Response:
     return httpx.Response(status, json=payload)
+
+
+# Two session products picked on the credential, as Oxylabs, Decodo and NetNut pick theirs: "web" over HTTP on a
+# gateway the connector may name, "socks" over SOCKS5 on its own host and port. Each sets a metadata key of its own.
+PRODUCTS: dict[str, Any] = {
+    "id": "products",
+    "name": "Products",
+    "credential_fields": [
+        {
+            "key": "product",
+            "label": "Product",
+            "type": "select",
+            "default": "web",
+            "options": [{"value": "web", "label": "Web"}, {"value": "socks", "label": "SOCKS"}],
+        },
+        {"key": "username", "label": "U", "required": True},
+        {"key": "password", "label": "P", "type": "password", "secret": True, "required": True},
+    ],
+    "connector_fields": [
+        {
+            "key": "session_mode",
+            "label": "S",
+            "type": "select",
+            "default": "pool",
+            "options": [{"value": "pool", "label": "p"}, {"value": "dynamic", "label": "d"}],
+        },
+        {"key": "num_proxies", "label": "N", "type": "number", "default": 1},
+        {"key": "gateway", "label": "Gateway"},
+        {"key": "gateway_port", "label": "Gateway port"},
+    ],
+    "proxy_type_field": "credential.product",
+    "proxy_types": [
+        {
+            "key": "web",
+            "label": "Web",
+            "mode": "session",
+            "host": "{connector.gateway|or:web.example}",
+            "port": "{connector.gateway_port|or:8000}",
+            "username": "{credential.username}-web-{session_id}",
+            "password": "{credential.password}",
+            "tags": ["web"],
+            "metadata": {"plan": "web"},
+        },
+        {
+            "key": "socks",
+            "label": "SOCKS",
+            "mode": "session",
+            "protocol": "socks5",
+            "host": "socks.example",
+            "port": 1080,
+            "username": "{credential.username}-socks-{session_id}",
+            "password": "{credential.password}",
+            "tags": ["socks"],
+            "metadata": {"tier": "socks"},
+        },
+    ],
+}
+
+
+def products(
+    runtime: SdkRuntime, product: str, spec: dict[str, Any] = PRODUCTS, **connector_config: object
+) -> DescriptorProvider:
+    """A connector of :data:`PRODUCTS`, or of the edit of it ``spec``, on a credential picking ``product``."""
+    credential = make_credential("products", {"product": product, "username": "alice", "password": "pw"})
+    connector = make_connector("products", dict(connector_config))
+    return DescriptorProvider(descriptor_from_dict(spec), connector, credential, runtime)
+
+
+def edited_products(product: str, **changes: object) -> dict[str, Any]:
+    """:data:`PRODUCTS` with the proxy type ``product`` changed, as an edit of the YAML that keeps its key would."""
+    return {
+        **PRODUCTS,
+        "proxy_types": [{**ptype, **changes} if ptype["key"] == product else ptype for ptype in PRODUCTS["proxy_types"]],
+    }

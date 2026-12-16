@@ -203,6 +203,23 @@ class VendorRelay(Peer):
             self.send(answer, addr)
 
 
+class LatestSourceRelay(VendorRelay):
+    """A vendor's relay that sends every datagram to the gateway socket it last heard from, whatever it answers, as
+    some vendors' relays do: a lookup's answer can reach a QUIC connection's socket."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.latest: tuple[str, int] | None = None
+
+    def datagram_received(self, data: bytes, addr: tuple[str, int]) -> None:
+        self.latest = addr
+        super().datagram_received(data, addr)
+
+    def send(self, data: bytes, to: tuple[str, int]) -> None:
+        assert self.latest is not None
+        super().send(data, self.latest)
+
+
 def _query_name(query: bytes) -> str:
     """The name a DNS query asks for."""
     labels, offset = [], 12
@@ -276,9 +293,10 @@ class Harness:
         client_host: str = LOCAL,
         client_port: int = 0,
         relay_address: tuple[str, int] | None = None,
+        vendor_kind: Callable[[], VendorRelay] = VendorRelay,
     ) -> Running:
         association = await self.relay.associate(LOCAL, client_host, client_port)
-        vendor_relay = await self.peer(VendorRelay)
+        vendor_relay = await self.peer(vendor_kind)
         accepted: asyncio.Queue[tuple[asyncio.StreamReader, asyncio.StreamWriter]] = asyncio.Queue()
         server = await asyncio.start_server(lambda r, w: accepted.put_nowait((r, w)), LOCAL, 0)
         reader, writer = await asyncio.open_connection(LOCAL, server.sockets[0].getsockname()[1])
@@ -605,6 +623,21 @@ class TestDrops:
 
         assert (await client.next())[0] == _datagram(b"good")
         assert harness.relay.dropped == {DropReason.HEADER: 2}
+
+    @pytest.mark.parametrize("host", [GOOGLE[0], "2607:f8b0:4004:c1b::64", "www.google.com"])
+    async def test_an_answer_from_a_source_port_other_than_443(
+        self, harness: Harness, host: str
+    ) -> None:
+        running = await harness.running()
+        client = await harness.peer()
+        client.send(_datagram(b"x"), running.address)
+        _, upstream = await running.vendor_relay.next()
+
+        running.vendor_relay.send(_datagram(b"late", host, 53), upstream)
+        running.vendor_relay.send(_datagram(b"good", host), upstream)
+
+        assert (await client.next())[0] == _datagram(b"good", host)
+        assert harness.relay.dropped == {DropReason.REPLY_PORT: 1}
 
     async def test_an_answer_from_another_ip_than_the_relays(self, harness: Harness) -> None:
         running = await harness.running()
@@ -1501,12 +1534,14 @@ class TestPinningSiteNames:
         loop = asyncio.new_event_loop()
         try:
             answer: asyncio.Future[bytes | None] = loop.create_future()
-            side = udp_relay._LookupSide(LOCAL, 7, answer)
+            side = udp_relay._LookupSide(LOCAL, "www.google.com", 7, answer)
             query = dns_query.a_query("www.google.com", 7)
             other = dns_query.a_query("www.google.com", 8)
+            other_name = dns_query.a_query("other.example", 7)
 
             side.datagram_received(RESOLVER_HEADER + dns_answer(query, PINNED), ("10.9.9.9", 9))
             side.datagram_received(RESOLVER_HEADER + dns_answer(other, PINNED), (LOCAL, 9))
+            side.datagram_received(RESOLVER_HEADER + dns_answer(other_name, PINNED), (LOCAL, 9))
             side.datagram_received(b"\x00\x00", (LOCAL, 9))
             assert not answer.done()
             side.datagram_received(RESOLVER_HEADER + dns_answer(query, PINNED), (LOCAL, 9))
@@ -1514,6 +1549,60 @@ class TestPinningSiteNames:
             assert answer.result() == socket.inet_aton(PINNED)
         finally:
             loop.close()
+
+
+class TestRelayAnsweringItsLatestSource:
+    """A vendor's relay that sends every answer to the gateway socket it last heard from hands a lookup's late answers
+    to a QUIC connection's socket: they never reach the client, and count as neither an answer nor bytes received."""
+
+    async def test_an_answer_to_the_query_sent_again_after_the_name_was_pinned_is_dropped(
+        self, harness: Harness, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(udp_relay, "LOOKUP_SECONDS", 0.4)
+        running = await harness.running(vendor_kind=LatestSourceRelay)
+        relay = running.vendor_relay
+        relay.names["www.google.com"] = PINNED
+        held: list[tuple[bytes, tuple[str, int]]] = []
+        relay.held = held
+        client = await harness.peer()
+
+        client.send(_datagram(b"initial", "www.google.com"), running.address)
+        # The query and, halfway through the lookup, the same query again: the first answer comes after both.
+        await until(lambda: len(held) == 2)
+        relay.send(*held.pop(0))
+        data, upstream = await relay.next()
+        relay.send(*held.pop(0))
+        relay.send(_datagram(b"answer", PINNED), upstream)
+
+        assert data == _datagram(b"initial", PINNED)
+        assert await client.next() == (_datagram(b"answer", PINNED), running.address)
+        assert harness.relay.dropped == {DropReason.REPLY_PORT: 1}
+        assert harness.relay.lookups == {LookupResult.PINNED: 1}
+        harness.relay.sweep()
+        assert running.hooks.flushes == [{"www.google.com": (7, 6)}]
+        assert running.hooks.connections == [("www.google.com", True, 0.0)]
+
+    async def test_answers_after_the_lookup_fell_back_leave_a_silent_connection_unanswered(
+        self, harness: Harness, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(udp_relay, "LOOKUP_SECONDS", 0.2)
+        running = await harness.running(vendor_kind=LatestSourceRelay)
+        relay = running.vendor_relay
+        relay.names["www.google.com"] = PINNED
+        relay.held = []
+        client = await harness.peer()
+
+        client.send(_datagram(b"initial", "www.google.com"), running.address)
+        assert (await relay.next())[0] == _datagram(b"initial", "www.google.com")
+        relay.release()
+        await until(lambda: harness.relay.dropped[DropReason.REPLY_PORT] == 2)
+        running.client_control.feed_eof()
+        await asyncio.wait_for(running.task, 5)
+
+        assert client.received.empty()
+        assert harness.relay.lookups == {LookupResult.FALLBACK: 1}
+        assert running.hooks.connections == [("www.google.com", False, 0.0)]
+        assert running.hooks.flushes == [{"www.google.com": (7, 0)}]
 
 
 class TestConnectionCounts:

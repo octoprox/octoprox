@@ -15,7 +15,7 @@ from api.geo.models import (
     META_SESSION_GENERATION,
 )
 from api.models.location import LocationTarget
-from api.models.proxy import Proxy, ProxyStatus
+from api.models.proxy import Proxy, ProxyProtocol, ProxyStatus
 from api.providers.registry import build_registry
 from api.providers.sdk.descriptor import ProviderDescriptor, SessionIdSpec
 from api.providers.sdk.provider import DescriptorProvider, SdkRuntime
@@ -24,9 +24,17 @@ from api.providers.sdk.strategies import (
     META_EXIT_SAMPLE_PERCENT,
     META_SESSION_ID,
     META_SESSION_SECONDS,
+    META_TYPE_KEYS,
+    META_TYPE_TAGS,
 )
 from api.providers.sdk.validation import ConfigValidationError
-from tests.providers.sdk.conftest import TEST_POLICY, make_connector, make_credential
+from tests.providers.sdk.conftest import (
+    TEST_POLICY,
+    edited_products,
+    make_connector,
+    make_credential,
+    products,
+)
 
 
 @pytest.fixture
@@ -66,7 +74,7 @@ class TestSessionIdDerivation:
 class TestGatewayRow:
     async def test_sync_creates_exactly_one_gateway(self, builtins: dict[str, ProviderDescriptor], runtime: SdkRuntime) -> None:
         provider = _oxylabs(builtins, runtime, num_proxies=25, country_code=["US", "DE"])
-        assert provider.is_dynamic and provider.is_session_based()
+        assert provider.is_dynamic
         assert not provider.accepts_request_country()
         to_add, to_remove = await provider.sync_proxies([])
         assert to_remove == [] and len(to_add) == 1
@@ -112,6 +120,41 @@ class TestGatewayRow:
         ]
         to_add, to_remove = await provider.sync_proxies(rows)
         assert to_add == [] and set(to_remove) == {"sick", "slot"}
+
+    async def test_a_product_switch_rewrites_the_stored_gateway_under_its_id(self, runtime: SdkRuntime) -> None:
+        """Another protocol, host and port: the row, and so every request rendered from it, follows the new product."""
+        (gateway,), _ = await products(runtime, "web", session_mode="dynamic").sync_proxies([])
+        gateway.metadata["operator_note"] = "kept"
+        session_id, gateway_id = gateway.metadata[META_SESSION_ID], gateway.id
+        switched = products(runtime, "socks", session_mode="dynamic")
+
+        changed, removed = await switched.refresh_ips([gateway])
+
+        assert changed == [gateway] and removed == []
+        assert (gateway.id, gateway.protocol, gateway.host, gateway.port) == (gateway_id, ProxyProtocol.SOCKS5, "socks.example", 1080)
+        assert (gateway.username, gateway.password, gateway.tags) == (f"alice-socks-{session_id}", "{password}", ["socks"])
+        assert gateway.metadata == {
+            "provider": "products", "proxy_type": "socks", "tier": "socks", META_SESSION_ID: session_id,
+            META_DYNAMIC_SESSIONS: "true", "operator_note": "kept", META_TYPE_KEYS: ["tier"], META_TYPE_TAGS: ["socks"],
+        }
+        # Kept by the reconcile, settled for the next refresh, and requests go out over SOCKS5 to the new port.
+        assert await switched.sync_proxies([gateway]) == ([], [])
+        assert await switched.refresh_ips([gateway]) == ([], [])
+        rendered = switched.render_request(gateway, sessid="s", location=None, scope="p")
+        assert (rendered.protocol, rendered.host, rendered.port) == (ProxyProtocol.SOCKS5, "socks.example", 1080)
+
+    async def test_a_yaml_edit_takes_back_the_metadata_key_and_tag_it_removes(self, runtime: SdkRuntime) -> None:
+        beta = edited_products("web", tags=["web", "beta"], metadata={"plan": "web", "channel": "beta"})
+        (gateway,), _ = await products(runtime, "web", beta, session_mode="dynamic").sync_proxies([])
+        gateway.tags.append("ops")
+        edited = products(runtime, "web", session_mode="dynamic")
+
+        changed, removed = await edited.refresh_ips([gateway])
+
+        assert changed == [gateway] and removed == [] and gateway.tags == ["web", "ops"]
+        assert "channel" not in gateway.metadata and gateway.metadata[META_DYNAMIC_SESSIONS] == "true"
+        assert (gateway.metadata[META_TYPE_KEYS], gateway.metadata[META_TYPE_TAGS]) == (["plan"], ["web"])
+        assert await edited.refresh_ips([gateway]) == ([], [])
 
     def test_target_is_one_dynamic_row(self, builtins: dict[str, ProviderDescriptor], runtime: SdkRuntime) -> None:
         provider = _oxylabs(builtins, runtime, num_proxies=25, country_code=["US", "DE"])
@@ -315,7 +358,7 @@ class TestReviewFindings:
                 {"key": "num_proxies", "label": "N", "type": "number", "default": 1},
             ],
             "proxy_types": [{
-                "key": "res", "label": "Res", "mode": "session",
+                "key": "res", "label": "Res", "mode": "session", "protocol": "socks5",
                 "host": "{geo.country|lower|or:any}.gw.example", "port": "{geo.country|or:9000}",
                 "username": "{credential.username}-{session_id}", "password": "{credential.password}",
             }],
@@ -329,6 +372,10 @@ class TestReviewFindings:
         assert gateway.host == "any.gw.example"
         rendered = provider.render_request(gateway, sessid="s", location=LocationTarget(country="DE"), scope="p")
         assert rendered.host == "de.gw.example" and rendered.port == 9000
+        # The protocol is the type's, also on a row stored before the type took SOCKS5 and not synced since.
+        assert rendered.protocol == ProxyProtocol.SOCKS5
+        stale = gateway.model_copy(update={"protocol": ProxyProtocol.HTTP})
+        assert provider.render_request(stale, sessid="s", location=None, scope="p").protocol == ProxyProtocol.SOCKS5
 
     def test_long_derived_ids_have_no_fixed_padding(self) -> None:
         generator = SessionIdGenerator(SessionIdSpec(length=64, alphabet="alnum"))
