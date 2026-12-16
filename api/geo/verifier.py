@@ -91,6 +91,9 @@ class ExitDecision:
     upstream_error: BaseException | None = None
     # What preflight saw of the exit it lets the request through on; None when no echo answered.
     exit_ip: ExitIp | None = None
+    # Whether an association's HTTP/3 echo went out through the vendor association it was checked on, rather than a
+    # cached verdict answering or no check being due.
+    relay_echoed: bool = False
 
     @property
     def rejected(self) -> bool:
@@ -193,10 +196,11 @@ class ExitVerifier:
             return ExitDecision(proxy)
         rules = project.location_rules
         allowed = self._router.declared_countries(proxy.connector_id)
+        path = RelayEcho(vendor, authority)
         try:
             verdict = await self._preflight_checker.check(
                 project, proxy, session_id=session_id, requested=location, allowed=allowed, timeout=timeout,
-                path=RelayEcho(vendor, authority),
+                path=path,
             )
         except UPSTREAM_ERRORS as exc:
             logger.debug(
@@ -215,7 +219,7 @@ class ExitVerifier:
             # The slot left the pool while it was being checked, as :meth:`verify` sees it.
             return ExitDecision(proxy, "Proxy replaced while it was being checked")
         if verdict.acceptable(rules, allowed):
-            return ExitDecision(proxy, exit_ip=ExitIp.of_verdict(verdict))
+            return ExitDecision(proxy, exit_ip=ExitIp.of_verdict(verdict), relay_echoed=path.fetched)
         logger.debug(
             "Request refused for its exit location",
             proxy_id=proxy.id,

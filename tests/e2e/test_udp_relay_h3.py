@@ -202,9 +202,9 @@ async def test_each_http3_connection_through_an_association_counts_on_the_host_r
     )
     client = relay_echo.RelayEchoClient()
 
-    # Two connections, each its own client port: one sends to the echo's address, so its handshake names the site; the
-    # other names a site in its header, which wins over the one its handshake asks for, and is looked up once near the
-    # exit, its datagrams pinned to that address.
+    # Two connections, each its own client port and so its own vendor association: one sends to the echo's address, so
+    # its handshake names the site; the other names a site in its header, which wins over the one its handshake asks
+    # for, and is looked up once near the exit, its datagrams pinned to that address.
     for host in (LOOPBACK, HEADER_SITE):
         answer = await client.get(
             association,
@@ -230,6 +230,9 @@ async def test_each_http3_connection_through_an_association_counts_on_the_host_r
     destinations = {datagram.destination for datagram in socks_upstream.datagrams}
     assert socks5.host_port(HEADER_SITE_ADDRESS, QUIC_PORT) in destinations
     assert socks5.host_port(HEADER_SITE, QUIC_PORT) not in destinations
+    # Both vendor associations are in the session's one vendor session.
+    first, second = socks_upstream.associations
+    assert first.username == second.username
 
 
 @LAYOUTS
@@ -265,6 +268,9 @@ async def test_an_association_is_checked_over_http3_through_the_vendors_relay_on
     }
     await relays(client, quic_site, b"checked over http/3")
     await client.close()
+    # The client's datagrams went through a vendor association of their own in the same vendor session: the one the echo
+    # went through carried none of them.
+    assert socks_upstream.associations[2].username == second.username
 
     # No TCP echo ran for it, and the gateway counted its check.
     assert len(quic_echo.tcp_echoes) == 1

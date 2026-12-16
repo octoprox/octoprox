@@ -84,7 +84,7 @@ proxy:
   # ASSOCIATE so clients use TCP. Empty, replies name the address the client
   # reached and a port the kernel picks; Docker installs name the host's IPv4
   # address and a published range instead. max_sockets caps the relay's UDP
-  # sockets on one gateway (12000 by default).
+  # sockets and vendor control connections on one gateway (12000 by default).
   # udp_relay:
   #   enabled: true
   #   advertise_host: 203.0.113.10

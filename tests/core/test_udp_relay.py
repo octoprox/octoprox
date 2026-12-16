@@ -54,6 +54,8 @@ from api.core.udp_relay import (
     REFUSALS,
     RESOLVER,
     UPSTREAM_IDLE_SECONDS,
+    UPSTREAM_REPLACE_SECONDS,
+    VENDOR_DATAGRAMS,
     AssociateRefusal,
     AssociationEnd,
     Direction,
@@ -68,7 +70,7 @@ from api.core.udp_relay import (
     UdpRelayOff,
     raise_open_file_limit,
 )
-from api.core.vendor_udp import VendorAssociation
+from api.core.vendor_udp import SocksRefusedError, VendorAssociation
 from api.geo.relay_echo import RelayEchoClient
 from tests.geo.test_echo import write_certificate
 
@@ -79,6 +81,8 @@ GOOGLE = ("142.250.70.78", 443)
 # test calls the client-facing callback itself.
 SITE = "www.google.com.au"
 CLIENT = (LOCAL, 50000)
+# Another source port of the same client.
+OTHER_CLIENT = (LOCAL, 50001)
 # The server address a real aioquic client is told it connects to, and the client address its server is told it hears.
 SERVER = ("192.0.2.1", 443)
 CLIENT_ADDRESS = ("198.51.100.1", 50000)
@@ -167,27 +171,34 @@ class Peer(asyncio.DatagramProtocol):
 
 
 class VendorRelay(Peer):
-    """The vendor's relay: keeps the datagrams it receives, but answers the relay's lookups of site names at the
-    resolver itself, with the address ``names`` gives a name (or its addresses, in order), or no such name.
+    """The vendor's relay, answering the gateway socket each answered datagram came from: keeps the datagrams it
+    receives, but answers the relay's lookups of site names at the resolver itself, with the address ``names`` gives a
+    name (or its addresses, in order), or no such name.
 
-    ``lookups`` lists the names asked for, a query sent again among them. While ``silent`` it never answers; while
-    ``held`` is a list, its answers wait there until :meth:`release`.
+    ``lookups`` lists the names asked for, a query sent again among them, and ``queried_from`` the gateway socket each
+    came from; ``sources`` lists every gateway socket it heard from. While ``silent`` it never answers; while ``held``
+    is a list, its answers wait there until :meth:`release`.
     """
 
     def __init__(self) -> None:
         super().__init__()
         self.names: dict[str, str | list[str]] = {}
         self.lookups: list[str] = []
+        self.queried_from: list[tuple[str, int]] = []
+        self.sources: list[tuple[str, int]] = []
         self.silent = False
         self.held: list[tuple[bytes, tuple[str, int]]] | None = None
 
     def datagram_received(self, data: bytes, addr: tuple[str, int]) -> None:  # type: ignore[override]
+        if addr not in self.sources:
+            self.sources.append(addr)
         if not data.startswith(RESOLVER_HEADER):
             super().datagram_received(data, addr)
             return
         query = data[len(RESOLVER_HEADER) :]
         name = _query_name(query)
         self.lookups.append(name)
+        self.queried_from.append(addr)
         if self.silent:
             return
         answer = RESOLVER_HEADER + dns_answer(query, self.names.get(name))
@@ -205,7 +216,7 @@ class VendorRelay(Peer):
 
 class LatestSourceRelay(VendorRelay):
     """A vendor's relay that sends every datagram to the gateway socket it last heard from, whatever it answers, as
-    some vendors' relays do: a lookup's answer can reach a QUIC connection's socket."""
+    some vendors' relays do."""
 
     def __init__(self) -> None:
         super().__init__()
@@ -218,6 +229,21 @@ class LatestSourceRelay(VendorRelay):
     def send(self, data: bytes, to: tuple[str, int]) -> None:
         assert self.latest is not None
         super().send(data, self.latest)
+
+
+class CopyingRelay(VendorRelay):
+    """A vendor's relay that sends a copy of every datagram to each gateway socket it heard from, whatever it answers,
+    as some vendors' relays do."""
+
+    def send(self, data: bytes, to: tuple[str, int]) -> None:
+        for source in self.sources:
+            super().send(data, source)
+
+
+# The ways a vendor's relay picks the gateway socket an answer goes to.
+REPLY_BEHAVIOURS = pytest.mark.parametrize(
+    "kind", [VendorRelay, LatestSourceRelay, CopyingRelay], ids=["per_source", "last_sender", "copy_to_all"]
+)
 
 
 def _query_name(query: bytes) -> str:
@@ -252,24 +278,98 @@ def dns_answer(query: bytes, address: str | list[str] | None) -> bytes:
 
 
 @dataclass
+class VendorEnd:
+    """One vendor association a running association holds, as the vendor sees it."""
+
+    relay: VendorRelay
+    # The vendor's end of its control connection: closing the writer closes it from the vendor's side; the reader sees
+    # the gateway close it.
+    reader: asyncio.StreamReader
+    writer: asyncio.StreamWriter
+    # The association as the gateway holds it.
+    association: VendorAssociation
+
+    async def closed_by_the_gateway(self) -> bool:
+        return await asyncio.wait_for(self.reader.read(), 5) == b""
+
+
+class FakeVendor:
+    """The vendor's SOCKS5 port, as a running association's opener reaches it: every vendor association it opens, the
+    association's first among them, gets a relay of ``kind`` of its own, or with ``shared`` the first one's, as a vendor
+    relaying every association on one socket does.
+
+    Every relay answers lookups from the one ``names``. While ``gate`` is set an open waits for it; ``refusal`` then
+    fails the open. ``opened`` counts the opens the relay asked for.
+    """
+
+    def __init__(
+        self, harness: "Harness", kind: Callable[[], VendorRelay], *, shared: bool
+    ) -> None:
+        self._harness = harness
+        self._kind = kind
+        self._shared = shared
+        self.names: dict[str, str | list[str]] = {}
+        self.ends: list[VendorEnd] = []
+        self.gate: asyncio.Event | None = None
+        self.refusal: Exception | None = None
+        self.opened = 0
+
+    async def open(self) -> VendorAssociation:
+        """Another vendor association, as the relay's opener gives it."""
+        self.opened += 1
+        if self.gate is not None:
+            await self.gate.wait()
+        if self.refusal is not None:
+            raise self.refusal
+        return (await self.end()).association
+
+    async def end(self, relay_address: tuple[str, int] | None = None) -> VendorEnd:
+        """A vendor association, its relay taking datagrams at ``relay_address`` when given."""
+        if self._shared and self.ends:
+            relay = self.ends[0].relay
+        else:
+            relay = await self._harness.peer(self._kind)
+            relay.names = self.names
+        reader, writer, vendor_reader, vendor_writer = await self._harness.control()
+        end = VendorEnd(
+            relay,
+            vendor_reader,
+            vendor_writer,
+            VendorAssociation(reader, writer, relay_address or relay.address),
+        )
+        self.ends.append(end)
+        return end
+
+
+@dataclass
 class Running:
     """An association relaying, with every end of it the test can reach."""
 
     association: UdpAssociation
     hooks: Hooks
-    vendor_relay: VendorRelay
+    vendor: FakeVendor
     # The client's control connection, ended with feed_eof.
     client_control: asyncio.StreamReader
-    # The vendor's end of its control connection: closing the writer ends the association; the reader sees the
-    # gateway close it.
-    vendor_reader: asyncio.StreamReader
-    vendor_writer: asyncio.StreamWriter
     task: asyncio.Task[AssociationEnd]
 
     @property
     def address(self) -> tuple[str, int]:
         """Where the client sends its datagrams."""
         return LOCAL, self.association.port
+
+    @property
+    def vendor_relay(self) -> VendorRelay:
+        """The relay of the vendor association the association was set up with."""
+        return self.vendor.ends[0].relay
+
+    @property
+    def vendor_reader(self) -> asyncio.StreamReader:
+        return self.vendor.ends[0].reader
+
+    @property
+    def vendor_writer(self) -> asyncio.StreamWriter:
+        """Closing it ends the association."""
+        return self.vendor.ends[0].writer
 
 
 class Harness:
@@ -287,6 +387,18 @@ class Harness:
         self._transports.append(transport)
         return peer
 
+    async def control(
+        self,
+    ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter, asyncio.StreamReader, asyncio.StreamWriter]:
+        """A TCP pair on loopback: the gateway's end of a control connection, then the vendor's."""
+        accepted: asyncio.Queue[tuple[asyncio.StreamReader, asyncio.StreamWriter]] = asyncio.Queue()
+        server = await asyncio.start_server(lambda r, w: accepted.put_nowait((r, w)), LOCAL, 0)
+        reader, writer = await asyncio.open_connection(LOCAL, server.sockets[0].getsockname()[1])
+        vendor_reader, vendor_writer = await accepted.get()
+        server.close()
+        self._writers += [writer, vendor_writer]
+        return reader, writer, vendor_reader, vendor_writer
+
     async def running(
         self,
         *,
@@ -294,23 +406,19 @@ class Harness:
         client_port: int = 0,
         relay_address: tuple[str, int] | None = None,
         vendor_kind: Callable[[], VendorRelay] = VendorRelay,
+        shared: bool = True,
+        echoed: bool = False,
     ) -> Running:
         association = await self.relay.associate(LOCAL, client_host, client_port)
-        vendor_relay = await self.peer(vendor_kind)
-        accepted: asyncio.Queue[tuple[asyncio.StreamReader, asyncio.StreamWriter]] = asyncio.Queue()
-        server = await asyncio.start_server(lambda r, w: accepted.put_nowait((r, w)), LOCAL, 0)
-        reader, writer = await asyncio.open_connection(LOCAL, server.sockets[0].getsockname()[1])
-        vendor_reader, vendor_writer = await accepted.get()
-        server.close()
-        self._writers += [writer, vendor_writer]
-        vendor = VendorAssociation(reader, writer, relay_address or vendor_relay.address)
+        vendor = FakeVendor(self, vendor_kind, shared=shared)
+        first = await vendor.end(relay_address)
         hooks = Hooks()
         client_control = asyncio.StreamReader()
-        task = asyncio.create_task(association.run(client_control, vendor, hooks))
-        await asyncio.sleep(0)
-        return Running(
-            association, hooks, vendor_relay, client_control, vendor_reader, vendor_writer, task
+        task = asyncio.create_task(
+            association.run(client_control, first.association, vendor.open, hooks, echoed=echoed)
         )
+        await asyncio.sleep(0)
+        return Running(association, hooks, vendor, client_control, task)
 
     async def close(self) -> None:
         await self.relay.stop()
@@ -753,6 +861,419 @@ class TestUpstreamSockets:
             await harness.close()
 
 
+def _waiting_for_vendor(running: Running, port: int) -> list[bytes]:
+    """The datagrams of the client source ``port`` waiting while its vendor association opens."""
+    upstream = running.association._upstreams.get(port)
+    return (upstream.waiting or []) if upstream is not None else []
+
+
+class TestVendorAssociationPerPort:
+    """Each client source port reaches the vendor through a vendor association of its own, all in the association's one
+    vendor session: the first port takes the one the location check went through, every other opens its own while its
+    datagrams wait. Each vendor association hears from one gateway socket alone, so however a vendor's relay picks the
+    socket an answer goes to, a port gets its own answers only."""
+
+    @REPLY_BEHAVIOURS
+    async def test_two_ports_each_get_only_their_own_answers(
+        self, harness: Harness, kind: Callable[[], VendorRelay]
+    ) -> None:
+        running = await harness.running(vendor_kind=kind, shared=False)
+        first, second = await harness.peer(), await harness.peer()
+        first.send(_datagram(b"a"), running.address)
+        _, first_upstream = await running.vendor_relay.next()
+        second.send(_datagram(b"b"), running.address)
+        await until(lambda: len(running.vendor.ends) == 2)
+        second_relay = running.vendor.ends[1].relay
+        _, second_upstream = await second_relay.next()
+        # The first port sends last, as a relay keeping one socket per association would send every answer to it.
+        first.send(_datagram(b"a again"), running.address)
+        await running.vendor_relay.next()
+
+        second_relay.send(_datagram(b"for b"), second_upstream)
+        running.vendor_relay.send(_datagram(b"for a"), first_upstream)
+
+        assert (await first.next())[0] == _datagram(b"for a")
+        assert (await second.next())[0] == _datagram(b"for b")
+        await asyncio.sleep(0.05)
+        assert first.received.empty() and second.received.empty()
+        assert running.vendor_relay.sources == [first_upstream]
+        assert second_relay.sources == [second_upstream]
+        # The first port took the vendor association the association was set up with; the second opened one.
+        upstreams = running.association._upstreams
+        assert upstreams[first.address[1]].vendor is running.vendor.ends[0].association
+        assert upstreams[second.address[1]].vendor is running.vendor.ends[1].association
+        assert running.vendor.opened == 1
+        harness.relay.sweep()
+        assert running.hooks.flushes == [{None: (9, 10)}]
+        assert harness.relay.dropped == {}
+
+    @REPLY_BEHAVIOURS
+    async def test_a_lookup_from_another_port_during_live_traffic_loses_no_answer(
+        self, harness: Harness, kind: Callable[[], VendorRelay]
+    ) -> None:
+        running = await harness.running(vendor_kind=kind, shared=False)
+        running.vendor.names["b.example"] = PINNED
+        first, second = await harness.peer(), await harness.peer()
+        first.send(_datagram(b"live"), running.address)
+        _, first_upstream = await running.vendor_relay.next()
+
+        for index in range(5):
+            running.vendor_relay.send(_datagram(b"answer %d" % index), first_upstream)
+        second.send(_datagram(b"named", "b.example"), running.address)
+        for index in range(5, 10):
+            running.vendor_relay.send(_datagram(b"answer %d" % index), first_upstream)
+        await until(lambda: len(running.vendor.ends) == 2)
+        second_relay = running.vendor.ends[1].relay
+        data, second_upstream = await second_relay.next()
+
+        assert data == _datagram(b"named", PINNED)
+        assert [(await first.next())[0] for _ in range(10)] == [
+            _datagram(b"answer %d" % index) for index in range(10)
+        ]
+        assert second_relay.queried_from == [second_upstream]
+        assert running.vendor_relay.lookups == []
+        assert harness.relay.lookups == {LookupResult.PINNED: 1}
+        assert harness.relay.dropped == {}
+        assert second.received.empty()
+
+    @REPLY_BEHAVIOURS
+    async def test_a_lookup_from_a_port_carrying_live_traffic_loses_none_of_its_answers(
+        self, harness: Harness, kind: Callable[[], VendorRelay]
+    ) -> None:
+        running = await harness.running(vendor_kind=kind)
+        relay = running.vendor_relay
+        relay.names["b.example"] = PINNED
+        client = await harness.peer()
+        client.send(_datagram(b"live"), running.address)
+        _, upstream = await relay.next()
+
+        for index in range(5):
+            relay.send(_datagram(b"answer %d" % index), upstream)
+        client.send(_datagram(b"named", "b.example"), running.address)
+        for index in range(5, 10):
+            relay.send(_datagram(b"answer %d" % index), upstream)
+
+        assert (await relay.next())[0] == _datagram(b"named", PINNED)
+        assert [(await client.next())[0] for _ in range(10)] == [
+            _datagram(b"answer %d" % index) for index in range(10)
+        ]
+        assert relay.queried_from == [upstream]
+        assert harness.relay.lookups == {LookupResult.PINNED: 1}
+        assert harness.relay.dropped == {}
+        harness.relay.sweep()
+        # The resolver's answer is neither relayed nor metered.
+        assert running.hooks.flushes == [{None: (9, 10 * len(b"answer 0"))}]
+        assert harness.relay.datagrams == {Direction.SENT: 2, Direction.RECEIVED: 10}
+
+    async def test_a_new_ports_datagrams_wait_while_its_vendor_association_opens_then_go_in_order(
+        self, harness: Harness
+    ) -> None:
+        running = await harness.running()
+        gate = running.vendor.gate = asyncio.Event()
+        first, second = await harness.peer(), await harness.peer()
+        first.send(_datagram(b"first"), running.address)
+        await running.vendor_relay.next()
+
+        for index in range(3):
+            second.send(_datagram(b"%d" % index), running.address)
+        await until(lambda: len(_waiting_for_vendor(running, second.address[1])) == 3)
+        assert running.vendor_relay.received.empty()
+        # Its control connection counts from the start of the open, beside its upstream socket.
+        assert harness.relay.sockets == 5
+        gate.set()
+
+        assert [(await running.vendor_relay.next())[0] for _ in range(3)] == [
+            _datagram(b"%d" % index) for index in range(3)
+        ]
+        assert running.association._upstreams[second.address[1]].waiting is None
+        assert harness.relay.dropped == {} and harness.relay.sockets == 5
+
+    async def test_past_the_most_that_wait_for_a_vendor_association_datagrams_are_dropped(
+        self, harness: Harness
+    ) -> None:
+        running = await harness.running()
+        side = running.association._client_side
+        side.datagram_received(_datagram(b"first"), CLIENT)
+        gate = running.vendor.gate = asyncio.Event()
+
+        for index in range(VENDOR_DATAGRAMS + 2):
+            side.datagram_received(_datagram(b"%d" % index), OTHER_CLIENT)
+        assert harness.relay.dropped == {DropReason.VENDOR: 2}
+        gate.set()
+
+        received = [(await running.vendor_relay.next())[0] for _ in range(VENDOR_DATAGRAMS + 1)]
+        assert received == [_datagram(b"first")] + [
+            _datagram(b"%d" % index) for index in range(VENDOR_DATAGRAMS)
+        ]
+
+    @pytest.mark.parametrize("failure", ["refused", "too slow"])
+    async def test_a_vendor_association_that_does_not_open_drops_what_waited_and_the_next_datagram_tries_again(
+        self, harness: Harness, monkeypatch: pytest.MonkeyPatch, failure: str
+    ) -> None:
+        monkeypatch.setattr(udp_relay, "VENDOR_SECONDS", 0.1)
+        running = await harness.running()
+        side = running.association._client_side
+        side.datagram_received(_datagram(b"first"), CLIENT)
+        await running.vendor_relay.next()
+        if failure == "refused":
+            running.vendor.refusal = SocksRefusedError("Connection not allowed by ruleset", 2)
+        else:
+            running.vendor.gate = asyncio.Event()
+
+        for payload in (b"a", b"b"):
+            side.datagram_received(_datagram(payload), OTHER_CLIENT)
+        upstream = running.association._upstreams[OTHER_CLIENT[1]]
+        await until(lambda: upstream.task is None)
+
+        assert harness.relay.dropped == {DropReason.VENDOR: 2}
+        # The port stays, with its upstream socket and the room for its control connection.
+        assert running.association._upstreams[OTHER_CLIENT[1]] is upstream
+        assert upstream.waiting is None and harness.relay.sockets == 5
+        running.vendor.refusal = running.vendor.gate = None
+        side.datagram_received(_datagram(b"again"), OTHER_CLIENT)
+        assert (await running.vendor_relay.next())[0] == _datagram(b"again")
+        assert running.vendor.opened == 2
+        running.client_control.feed_eof()
+        await asyncio.wait_for(running.task, 5)
+        # Still one QUIC connection for the port that tried again.
+        assert running.hooks.connections == [(None, False, 0.0), (None, False, 0.0)]
+        assert harness.relay.connections == {NameSource.UNKNOWN: 2}
+
+    async def test_the_sweep_closes_an_idle_ports_own_vendor_association_and_keeps_the_first(
+        self, harness: Harness, clock: Clock
+    ) -> None:
+        running = await harness.running()
+        first, second = await harness.peer(), await harness.peer()
+        for client in (first, second):
+            client.send(_datagram(b"x"), running.address)
+            await running.vendor_relay.next()
+
+        clock.now += UPSTREAM_IDLE_SECONDS
+        harness.relay.sweep()
+
+        assert running.association._upstreams == {}
+        assert await running.vendor.ends[1].closed_by_the_gateway()
+        assert not running.vendor.ends[0].association.writer.is_closing()
+        assert not running.association.closed and harness.relay.sockets == 2
+        # The first vendor association carries no other port: the first port's next datagram opens one of its own.
+        first.send(_datagram(b"again"), running.address)
+        await running.vendor_relay.next()
+        assert running.vendor.opened == 2
+        assert running.association._upstreams[first.address[1]].vendor is (
+            running.vendor.ends[2].association
+        )
+
+    async def test_a_port_past_the_upstream_limit_closes_the_vendor_association_of_the_one_it_replaces(
+        self, harness: Harness, clock: Clock
+    ) -> None:
+        running = await harness.running()
+        clients = [await harness.peer() for _ in range(MAX_UPSTREAMS + 1)]
+        for client in clients[:MAX_UPSTREAMS]:
+            clock.now += 1
+            client.send(_datagram(b"x"), running.address)
+            await running.vendor_relay.next()
+        clock.now += 1
+        # The first port used again: the second is the least recently used.
+        clients[0].send(_datagram(b"x"), running.address)
+        await running.vendor_relay.next()
+
+        clock.now += 1
+        clients[MAX_UPSTREAMS].send(_datagram(b"x"), running.address)
+        await running.vendor_relay.next()
+
+        assert await running.vendor.ends[1].closed_by_the_gateway()
+        assert clients[1].address[1] not in running.association._upstreams
+        assert harness.relay.sockets == 3 + 2 * (MAX_UPSTREAMS - 1)
+
+    async def test_an_association_that_ends_closes_every_vendor_control_connection(
+        self, harness: Harness
+    ) -> None:
+        running = await harness.running()
+        clients = [await harness.peer() for _ in range(3)]
+        for client in clients:
+            client.send(_datagram(b"x"), running.address)
+            await running.vendor_relay.next()
+        gate = running.vendor.gate = asyncio.Event()
+        opening = await harness.peer()
+        opening.send(_datagram(b"waits"), running.address)
+        await until(lambda: running.vendor.opened == 3)
+
+        running.client_control.feed_eof()
+
+        assert await asyncio.wait_for(running.task, 5) is AssociationEnd.CLIENT_CLOSED
+        for end in running.vendor.ends:
+            assert await end.closed_by_the_gateway()
+        assert harness.relay.sockets == 0
+        # The open under way stopped with it; what waited for it reached nothing, counts no request and is dropped.
+        gate.set()
+        await asyncio.sleep(0.05)
+        assert len(running.vendor.ends) == 3
+        assert len(running.hooks.connections) == 3
+        assert harness.relay.dropped == {DropReason.VENDOR: 1}
+
+    async def test_the_vendor_closing_a_ports_own_vendor_association_closes_that_port_alone(
+        self, harness: Harness
+    ) -> None:
+        running = await harness.running()
+        first, second = await harness.peer(), await harness.peer()
+        for client in (first, second):
+            client.send(_datagram(b"x"), running.address)
+            await running.vendor_relay.next()
+        upstream = running.association._upstreams[second.address[1]]
+
+        running.vendor.ends[1].writer.close()
+
+        await until(lambda: upstream.closed)
+        assert second.address[1] not in running.association._upstreams
+        assert not running.association.closed and harness.relay.sockets == 3
+        assert running.hooks.connections == [(None, False, 0.0)]
+        # Its next datagram opens another; the first port goes on as it was.
+        second.send(_datagram(b"again"), running.address)
+        assert (await running.vendor_relay.next())[0] == _datagram(b"again")
+        first.send(_datagram(b"on"), running.address)
+        assert (await running.vendor_relay.next())[0] == _datagram(b"on")
+        assert running.vendor.opened == 2
+
+    async def test_after_an_echo_through_the_first_vendor_association_the_first_port_opens_its_own(
+        self, harness: Harness
+    ) -> None:
+        running = await harness.running(shared=False, echoed=True)
+        client = await harness.peer()
+
+        client.send(_datagram(b"x"), running.address)
+
+        await until(lambda: len(running.vendor.ends) == 2)
+        assert (await running.vendor.ends[1].relay.next())[0] == _datagram(b"x")
+        assert running.vendor_relay.sources == []
+        assert harness.relay.sockets == 4
+        # The first one, which the location check went through, still ends the association once the vendor closes it.
+        running.vendor_writer.close()
+        assert await asyncio.wait_for(running.task, 5) is AssociationEnd.VENDOR_CLOSED
+        assert await running.vendor.ends[1].closed_by_the_gateway()
+        assert harness.relay.sockets == 0
+
+    @pytest.mark.parametrize("vendor", ["opening", "refused"])
+    async def test_a_blacklisted_site_on_a_new_port_is_refused_at_once_whatever_its_vendor_association_does(
+        self, harness: Harness, vendor: str
+    ) -> None:
+        """The blacklist judges a port's datagrams before any waits for its vendor association, and only a datagram it
+        lets through opens one."""
+        running = await harness.running()
+        running.hooks.blacklist = {"blocked.example"}
+        running.association._client_side.datagram_received(_datagram(b"first"), CLIENT)
+        await running.vendor_relay.next()
+        client = await harness.peer()
+        connection, (initial, _) = _client("blocked.example")
+        header = socks5.udp_header("blocked.example", 443)
+
+        client.send(_datagram(initial, "blocked.example"), running.address)
+        data, _ = await client.next()
+        assert _refuses(connection, data[len(header) :]) and running.vendor.opened == 0
+
+        if vendor == "opening":
+            running.vendor.gate = asyncio.Event()
+        else:
+            running.vendor.refusal = SocksRefusedError("Connection not allowed by ruleset", 2)
+        client.send(_datagram(b"allowed"), running.address)
+        await until(lambda: running.vendor.opened == 1)
+        client.send(_datagram(initial, "blocked.example"), running.address)
+        data, _ = await client.next()
+
+        assert data.startswith(header)
+        assert harness.relay.dropped[DropReason.DOMAIN] == 2
+        assert running.vendor_relay.received.empty()
+
+    async def test_past_the_upstream_limit_a_new_port_waits_for_a_quiet_one_rather_than_cutting_a_busy_one(
+        self, harness: Harness, clock: Clock
+    ) -> None:
+        running = await harness.running()
+        clients = [await harness.peer() for _ in range(MAX_UPSTREAMS + 1)]
+        for client in clients[:MAX_UPSTREAMS]:
+            client.send(_datagram(b"x"), running.address)
+            await running.vendor_relay.next()
+        clock.now += UPSTREAM_REPLACE_SECONDS - 1
+        newcomer = clients[MAX_UPSTREAMS]
+
+        with structlog.testing.capture_logs() as logs:
+            for _ in range(3):
+                newcomer.send(_datagram(b"new"), running.address)
+            await until(lambda: harness.relay.dropped[DropReason.AT_CAPACITY] == 3)
+
+        # No vendor association opened for it, none cut, and the relay's socket cap is not what dropped it.
+        assert running.vendor.opened == MAX_UPSTREAMS - 1 and _warnings(logs) == []
+        assert newcomer.address[1] not in running.association._upstreams
+        clients[0].send(_datagram(b"on"), running.address)
+        assert (await running.vendor_relay.next())[0] == _datagram(b"on")
+        # The least recently used one quiet for long enough, the new port takes its place.
+        clock.now += 1
+        newcomer.send(_datagram(b"new"), running.address)
+        assert (await running.vendor_relay.next())[0] == _datagram(b"new")
+        assert clients[1].address[1] not in running.association._upstreams
+        assert await running.vendor.ends[1].closed_by_the_gateway()
+        assert running.vendor.opened == MAX_UPSTREAMS
+
+    async def test_at_the_socket_cap_a_new_port_takes_the_place_only_of_one_that_frees_room_for_it(
+        self, clock: Clock
+    ) -> None:
+        """Sixteen ports fill a cap of 33: two sockets for the association, one for the port on the first vendor
+        association and two for each other. A new port needs two, which the first port would not free."""
+        harness = Harness(UdpRelay(max_sockets=33, clock=clock))
+        try:
+            running = await harness.running()
+            clients = [await harness.peer() for _ in range(MAX_UPSTREAMS + 1)]
+            for client in clients[:MAX_UPSTREAMS]:
+                client.send(_datagram(b"x"), running.address)
+                await running.vendor_relay.next()
+            assert harness.relay.sockets == 33
+            clock.now += UPSTREAM_REPLACE_SECONDS
+            newcomer = clients[MAX_UPSTREAMS]
+
+            newcomer.send(_datagram(b"new"), running.address)
+            await until(lambda: harness.relay.dropped[DropReason.AT_CAPACITY] == 1)
+            assert set(running.association._upstreams) == {
+                client.address[1] for client in clients[:MAX_UPSTREAMS]
+            }
+
+            # The first port busy again, the least recently used has a vendor association of its own to free.
+            clients[0].send(_datagram(b"x"), running.address)
+            await running.vendor_relay.next()
+            newcomer.send(_datagram(b"new"), running.address)
+            assert (await running.vendor_relay.next())[0] == _datagram(b"new")
+            assert clients[1].address[1] not in running.association._upstreams
+            assert harness.relay.sockets == 33
+        finally:
+            await harness.close()
+
+    async def test_a_lookup_whose_port_closed_first_is_asked_again_from_the_next_port_to_send_the_name(
+        self, harness: Harness
+    ) -> None:
+        running = await harness.running(shared=False)
+        running.vendor.names["x.example"] = PINNED
+        first, second = await harness.peer(), await harness.peer()
+        first.send(_datagram(b"live"), running.address)
+        await running.vendor_relay.next()
+        second.send(_datagram(b"live"), running.address)
+        await until(lambda: len(running.vendor.ends) == 2)
+        second_relay = running.vendor.ends[1].relay
+        await second_relay.next()
+        second_relay.silent = True
+        second.send(_datagram(b"asks", "x.example"), running.address)
+        first.send(_datagram(b"waits", "x.example"), running.address)
+        pins = running.association._pins
+        await until(lambda: b"x.example" in pins and len(pins[b"x.example"].waiting or []) == 2)
+
+        # The vendor closes the port that asked: what waited goes by name once.
+        running.vendor.ends[1].writer.close()
+        assert (await running.vendor_relay.next())[0] == _datagram(b"waits", "x.example")
+        assert harness.relay.lookups == {LookupResult.FALLBACK: 1}
+        assert b"x.example" not in pins
+
+        first.send(_datagram(b"again", "x.example"), running.address)
+        assert (await running.vendor_relay.next())[0] == _datagram(b"again", PINNED)
+        assert running.vendor_relay.lookups == ["x.example"]
+        assert harness.relay.lookups == {LookupResult.FALLBACK: 1, LookupResult.PINNED: 1}
+
+
 class TestSocketCount:
     """Every socket the relay holds counts from its bind until it is closed, whichever way it closes; the relay's ends
     are in TestEnding."""
@@ -761,20 +1282,23 @@ class TestSocketCount:
         self, harness: Harness, clock: Clock
     ) -> None:
         running = await harness.running()
-        assert harness.relay.sockets == 1
+        # Its client-facing socket and its first vendor association's control connection.
+        assert harness.relay.sockets == 2
         first, second = await harness.peer(), await harness.peer()
         first.send(_datagram(b"x"), running.address)
         await running.vendor_relay.next()
         clock.now += 60
         second.send(_datagram(b"x"), running.address)
         await running.vendor_relay.next()
-        assert harness.relay.sockets == 3
+        # The first port's upstream socket, on the first vendor association; the second's, with the control connection
+        # of a vendor association of its own.
+        assert harness.relay.sockets == 5
 
-        # The first upstream socket idle for 2 minutes, the second for one.
+        # The first upstream socket idle for 2 minutes, the second for one; the first vendor association stays.
         clock.now += UPSTREAM_IDLE_SECONDS - 60
         harness.relay.sweep()
         assert set(running.association._upstreams) == {second.address[1]}
-        assert harness.relay.sockets == 2
+        assert harness.relay.sockets == 4
 
         running.association.close()
         assert harness.relay.sockets == 0
@@ -788,8 +1312,9 @@ class TestSocketCount:
             client.send(_datagram(b"x"), running.address)
             await running.vendor_relay.next()
 
+        # The first port, on the first vendor association, was the least recently used: each one left has its own.
         assert len(running.association._upstreams) == MAX_UPSTREAMS
-        assert harness.relay.sockets == 1 + MAX_UPSTREAMS
+        assert harness.relay.sockets == 2 + 2 * MAX_UPSTREAMS
 
     async def test_a_socket_that_cannot_be_bound_counts_nothing(
         self, harness: Harness, monkeypatch: pytest.MonkeyPatch
@@ -808,7 +1333,7 @@ class TestSocketCount:
         monkeypatch.undo()
 
         assert harness.relay.dropped == {DropReason.SOCKET: 1}
-        assert running.association._upstreams == {} and harness.relay.sockets == 1
+        assert running.association._upstreams == {} and harness.relay.sockets == 2
 
     async def test_a_socket_no_transport_could_take_is_closed_and_counted_closed(
         self, harness: Harness, monkeypatch: pytest.MonkeyPatch
@@ -822,11 +1347,11 @@ class TestSocketCount:
         monkeypatch.setattr(asyncio.get_running_loop(), "create_datagram_endpoint", refuse)
         association._client_side.datagram_received(_datagram(b"x"), CLIENT)
         upstream = association._upstreams[CLIENT[1]]
-        assert harness.relay.sockets == 2
+        assert harness.relay.sockets == 3
 
         await until(lambda: upstream.closed)
         assert association._upstreams == {} and upstream.sock.fileno() == -1
-        assert harness.relay.sockets == 1
+        assert harness.relay.sockets == 2
 
     async def test_a_socket_closed_while_a_transport_was_being_made_for_it_is_counted_once(
         self, harness: Harness, monkeypatch: pytest.MonkeyPatch
@@ -858,7 +1383,8 @@ class TestSocketCap:
     a minute."""
 
     async def test_an_associate_is_refused_counted_and_warned_of(self, clock: Clock) -> None:
-        relay = UdpRelay(max_sockets=2, clock=clock)
+        """The first association holds two sockets, leaving three, one short of what the next may need."""
+        relay = UdpRelay(max_sockets=5, clock=clock)
         try:
             held = await relay.associate(LOCAL, LOCAL)
             with structlog.testing.capture_logs() as logs:
@@ -873,42 +1399,45 @@ class TestSocketCap:
             assert [
                 (entry["event"], entry["setting"], entry["max_sockets"])
                 for entry in _warnings(logs)
-            ] == [(AT_CAPACITY_WARNING, "OCTOPROX_UDP_RELAY_MAX_SOCKETS", 2)]
-            assert (relay.sockets, relay.associations) == (1, 1) and not again.closed
+            ] == [(AT_CAPACITY_WARNING, "OCTOPROX_UDP_RELAY_MAX_SOCKETS", 5)]
+            assert (relay.sockets, relay.associations) == (2, 1) and not again.closed
         finally:
             await relay.stop()
 
     async def test_an_associate_is_refused_without_room_for_its_first_quic_connection(
         self, clock: Clock
     ) -> None:
-        """One socket left would take only the client-facing socket, and the association's first datagram would be
-        dropped: refused instead."""
-        harness = Harness(UdpRelay(max_sockets=3, clock=clock))
+        """Three sockets left would take the client-facing socket, the first vendor association's control connection
+        and the first upstream socket, but not the vendor association of its own the first port needs after an HTTP/3
+        echo, whose first datagram would be dropped: refused instead."""
+        harness = Harness(UdpRelay(max_sockets=6, clock=clock))
         try:
             running = await harness.running()
             client = await harness.peer()
             client.send(_datagram(b"x"), running.address)
             await running.vendor_relay.next()
-            assert harness.relay.sockets == 2
+            assert harness.relay.sockets == 3
 
             with pytest.raises(RelayUnavailableError) as refused:
                 await harness.relay.associate(LOCAL, LOCAL)
             assert (
-                refused.value.reason is AssociateRefusal.AT_CAPACITY and harness.relay.sockets == 2
+                refused.value.reason is AssociateRefusal.AT_CAPACITY and harness.relay.sockets == 3
             )
 
-            # The upstream socket reaped, two are left: room for one more association.
+            # The upstream socket reaped, four are left: room for one more association.
             clock.now += UPSTREAM_IDLE_SECONDS
             harness.relay.sweep()
             admitted = await harness.relay.associate(LOCAL, LOCAL)
-            assert harness.relay.sockets == 2 and not admitted.closed
+            assert harness.relay.sockets == 4 and not admitted.closed
         finally:
             await harness.close()
 
     async def test_a_new_quic_connection_is_dropped_and_the_open_ones_go_on(
         self, clock: Clock
     ) -> None:
-        harness = Harness(UdpRelay(max_sockets=2, clock=clock))
+        """The second port needs two sockets, its upstream one and its own vendor association's control connection,
+        with one left."""
+        harness = Harness(UdpRelay(max_sockets=4, clock=clock))
         try:
             running = await harness.running()
             first, second = await harness.peer(), await harness.peer()
@@ -922,13 +1451,13 @@ class TestSocketCap:
             assert (await running.vendor_relay.next())[0] == _datagram(b"again")
             assert [entry["event"] for entry in _warnings(logs)] == [AT_CAPACITY_WARNING]
 
-            # The first connection's socket reaped, the second gets one.
+            # The first connection's socket reaped, the second gets one, and a vendor association.
             clock.now += UPSTREAM_IDLE_SECONDS
             harness.relay.sweep()
             second.send(_datagram(b"second"), running.address)
             assert (await running.vendor_relay.next())[0] == _datagram(b"second")
             assert harness.relay.dropped == {DropReason.AT_CAPACITY: 1}
-            assert harness.relay.sockets == 2
+            assert harness.relay.sockets == 4
         finally:
             await harness.close()
 
@@ -1017,7 +1546,7 @@ class TestOpenFileLimit:
         relay = UdpRelay(max_sockets=12_000, clock=clock)
         try:
             with structlog.testing.capture_logs() as logs:
-                relay.fit_open_file_limit(4)
+                relay.fit_open_file_limit(10)
                 held = await relay.associate(LOCAL, LOCAL)
                 with pytest.raises(RelayUnavailableError):
                     await relay.associate(LOCAL, LOCAL)
@@ -1031,10 +1560,10 @@ class TestOpenFileLimit:
                 )
                 for entry in _warnings(logs)
             ] == [
-                (LOWERED_WARNING, "OCTOPROX_UDP_RELAY_MAX_SOCKETS", 12_000, 2),
-                (AT_CAPACITY_WARNING, "OCTOPROX_UDP_RELAY_MAX_SOCKETS", None, 2),
+                (LOWERED_WARNING, "OCTOPROX_UDP_RELAY_MAX_SOCKETS", 12_000, 5),
+                (AT_CAPACITY_WARNING, "OCTOPROX_UDP_RELAY_MAX_SOCKETS", None, 5),
             ]
-            assert _warnings(logs)[0]["open_file_limit"] == 4
+            assert _warnings(logs)[0]["open_file_limit"] == 10
             assert not held.closed
         finally:
             await relay.stop()
@@ -1097,8 +1626,9 @@ class TestPorts:
 
             assert association.port == last
             assert relay.refused == {}
-            # The squatter's failed bind took no socket from the count.
-            assert relay.sockets == 1
+            # The squatter's failed bind took no socket from the count: the association holds its own and its first
+            # vendor association's control connection.
+            assert relay.sockets == 2
         finally:
             await relay.stop()
 
@@ -1164,6 +1694,8 @@ class TestMetering:
             Direction.RECEIVED: 1500,
         }
         assert harness.relay.datagrams == {Direction.SENT: per_flush + 2, Direction.RECEIVED: 3}
+        # One source port: the vendor association the association was set up with carried it all.
+        assert running.vendor.opened == 0
 
     async def test_a_flush_that_is_not_allowed_ends_the_association(self, harness: Harness) -> None:
         running = await harness.running()
@@ -1292,8 +1824,9 @@ class TestPinningSiteNames:
         assert await client.next() == (_datagram(b"answer", PINNED), running.address)
         assert relay.lookups == ["www.google.com"]
         assert harness.relay.lookups == {LookupResult.PINNED: 1}
-        # The lookup's own socket is closed once it ends.
-        assert harness.relay.sockets == 2
+        # Asked from the connection's own socket, so through its vendor association, and with no socket of its own.
+        assert relay.queried_from == [upstream]
+        assert harness.relay.sockets == 3
 
     async def test_every_connection_to_a_name_shares_its_one_lookup_and_keeps_its_order(
         self, harness: Harness
@@ -1352,7 +1885,7 @@ class TestPinningSiteNames:
         # Asked again halfway, then never again.
         assert relay.lookups == ["www.google.com", "www.google.com"]
         assert harness.relay.lookups == {LookupResult.FALLBACK: 1}
-        assert harness.relay.sockets == 2
+        assert harness.relay.sockets == 3
 
     @pytest.mark.parametrize(
         "address", [None, "10.1.2.3", "127.0.0.1", "100.64.0.1", "224.0.0.251"]
@@ -1384,24 +1917,22 @@ class TestPinningSiteNames:
         assert (await relay.next())[0] == _datagram(b"initial", PINNED)
         assert harness.relay.lookups == {LookupResult.PINNED: 1}
 
-    async def test_at_the_socket_cap_the_name_goes_by_name_without_a_lookup(
-        self, clock: Clock
+    async def test_at_the_socket_cap_a_name_is_still_looked_up_from_its_connections_socket(
+        self, harness: Harness
     ) -> None:
-        harness = Harness(UdpRelay(max_sockets=2, clock=clock))
-        try:
-            running = await harness.running()
-            relay = running.vendor_relay
-            client = await harness.peer()
-            client.send(_datagram(b"first"), running.address)
-            await relay.next()
+        running = await harness.running()
+        relay = running.vendor_relay
+        relay.names["www.google.com"] = PINNED
+        client = await harness.peer()
+        client.send(_datagram(b"first"), running.address)
+        await relay.next()
+        harness.relay.max_sockets = harness.relay.sockets
 
-            client.send(_datagram(b"named", "www.google.com"), running.address)
+        client.send(_datagram(b"named", "www.google.com"), running.address)
 
-            assert (await relay.next())[0] == _datagram(b"named", "www.google.com")
-            assert harness.relay.lookups == {LookupResult.FALLBACK: 1}
-            assert relay.lookups == [] and harness.relay.sockets == 2
-        finally:
-            await harness.close()
+        assert (await relay.next())[0] == _datagram(b"named", PINNED)
+        assert harness.relay.lookups == {LookupResult.PINNED: 1}
+        assert harness.relay.dropped == {} and harness.relay.sockets == 3
 
     async def test_a_pinned_connection_counts_under_the_name_its_header_carried(
         self, harness: Harness
@@ -1521,7 +2052,7 @@ class TestPinningSiteNames:
         running.client_control.feed_eof()
         await asyncio.wait_for(running.task, 5)
 
-        # The lookup ends with it: its socket closed at once, and its query never sent again halfway.
+        # The lookup ends with it, its query never sent again halfway.
         assert harness.relay.sockets == 0
         await asyncio.sleep(seconds / 2)
         assert relay.lookups == ["www.google.com"]
@@ -1530,30 +2061,48 @@ class TestPinningSiteNames:
         # Nothing of it reached the exit, so it counts no request.
         assert running.hooks.connections == []
 
-    def test_the_lookups_socket_takes_only_its_own_answer_from_the_vendors_relay(self) -> None:
-        loop = asyncio.new_event_loop()
-        try:
-            answer: asyncio.Future[bytes | None] = loop.create_future()
-            side = udp_relay._LookupSide(LOCAL, "www.google.com", 7, answer)
-            query = dns_query.a_query("www.google.com", 7)
-            other = dns_query.a_query("www.google.com", 8)
-            other_name = dns_query.a_query("other.example", 7)
+    async def test_only_the_answer_to_the_query_asked_from_the_socket_settles_the_lookup(
+        self, harness: Harness
+    ) -> None:
+        """Told by the resolver's address in its header, its query ID and its question; any other datagram from the
+        resolver is dropped as one from a port other than 443. None reaches the client or its counts."""
+        running = await harness.running()
+        relay = running.vendor_relay
+        relay.names["www.google.com"] = PINNED
+        held: list[tuple[bytes, tuple[str, int]]] = []
+        relay.held = held
+        client = await harness.peer()
+        client.send(_datagram(b"initial", "www.google.com"), running.address)
+        await until(lambda: bool(held))
+        answer, upstream = held[0]
+        query_id = int.from_bytes(answer[len(RESOLVER_HEADER) : len(RESOLVER_HEADER) + 2], "big")
 
-            side.datagram_received(RESOLVER_HEADER + dns_answer(query, PINNED), ("10.9.9.9", 9))
-            side.datagram_received(RESOLVER_HEADER + dns_answer(other, PINNED), (LOCAL, 9))
-            side.datagram_received(RESOLVER_HEADER + dns_answer(other_name, PINNED), (LOCAL, 9))
-            side.datagram_received(b"\x00\x00", (LOCAL, 9))
-            assert not answer.done()
-            side.datagram_received(RESOLVER_HEADER + dns_answer(query, PINNED), (LOCAL, 9))
+        for wrong in (
+            RESOLVER_HEADER
+            + dns_answer(dns_query.a_query("www.google.com", query_id ^ 1), PINNED),
+            RESOLVER_HEADER + dns_answer(dns_query.a_query("other.example", query_id), PINNED),
+            RESOLVER_HEADER + b"\x00",
+            socks5.udp_header("8.8.8.8", 53) + answer[len(RESOLVER_HEADER) :],
+        ):
+            relay.send(wrong, upstream)
+        await until(lambda: harness.relay.dropped[DropReason.REPLY_PORT] == 4)
+        assert harness.relay.lookups == {}
+        relay.send(answer, upstream)
 
-            assert answer.result() == socket.inet_aton(PINNED)
-        finally:
-            loop.close()
+        assert (await relay.next())[0] == _datagram(b"initial", PINNED)
+        assert harness.relay.lookups == {LookupResult.PINNED: 1}
+        assert harness.relay.dropped == {DropReason.REPLY_PORT: 4}
+        harness.relay.sweep()
+        assert client.received.empty()
+        assert running.hooks.flushes == [{"www.google.com": (7, 0)}]
+        assert harness.relay.datagrams[Direction.RECEIVED] == 0
+        assert running.hooks.connections == []
 
 
 class TestRelayAnsweringItsLatestSource:
     """A vendor's relay that sends every answer to the gateway socket it last heard from hands a lookup's late answers
-    to a QUIC connection's socket: they never reach the client, and count as neither an answer nor bytes received."""
+    to the QUIC connection's socket it was asked from: they never reach the client, and count as neither an answer nor
+    bytes received."""
 
     async def test_an_answer_to_the_query_sent_again_after_the_name_was_pinned_is_dropped(
         self, harness: Harness, monkeypatch: pytest.MonkeyPatch
@@ -2486,16 +3035,19 @@ def test_a_round_trip_on_uvloop() -> None:
         harness = Harness(UdpRelay())
         try:
             running = await harness.running()
-            client = await harness.peer()
-            for payload in (b"first", b"second"):
-                client.send(_datagram(payload), running.address)
-                data, upstream = await running.vendor_relay.next()
-                assert data == _datagram(payload)
-                running.vendor_relay.send(_datagram(payload.upper()), upstream)
-                assert (await client.next())[0] == _datagram(payload.upper())
+            # The second source port opens a vendor association of its own.
+            for client in (await harness.peer(), await harness.peer()):
+                for payload in (b"first", b"second"):
+                    client.send(_datagram(payload), running.address)
+                    data, upstream = await running.vendor_relay.next()
+                    assert data == _datagram(payload)
+                    running.vendor_relay.send(_datagram(payload.upper()), upstream)
+                    assert (await client.next())[0] == _datagram(payload.upper())
+            assert running.vendor.opened == 1
             running.client_control.feed_eof()
             assert await asyncio.wait_for(running.task, 5) is AssociationEnd.CLIENT_CLOSED
-            assert running.hooks.flushes == [{None: (11, 11)}]
+            assert running.hooks.flushes == [{None: (22, 22)}]
+            assert await running.vendor.ends[1].closed_by_the_gateway()
         finally:
             await harness.close()
 

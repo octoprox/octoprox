@@ -354,9 +354,9 @@ class GatewayFamilies(RoleFamilies[GatewaySnapshot]):
         refused = _counter(
             "gateway_udp_associate_refused_total",
             "UDP ASSOCIATE requests refused without a failure-log entry, by reason: no_port and no_socket (no relay "
-            "port or socket free on this gateway), at_capacity (the relay has fewer than the two sockets an "
-            "association needs left under udp_relay_max_sockets), no_udp_connector, held_without_udp (the session is "
-            "held to a connector that takes no UDP), intercepting (the project intercepts TLS), relay_off (this "
+            "port or socket free on this gateway), at_capacity (the relay has fewer than the four sockets an "
+            "association may need left under udp_relay_max_sockets), no_udp_connector, held_without_udp (the session "
+            "is held to a connector that takes no UDP), intercepting (the project intercepts TLS), relay_off (this "
             "gateway's relay is off, so the request is answered as not supported)",
             "reason",
         )
@@ -395,8 +395,8 @@ class GatewayFamilies(RoleFamilies[GatewaySnapshot]):
             "Site names this gateway's UDP relay looked up near the exit, once per association and name while it stays "
             "among the 256 used most recently, at a public resolver through the vendor's relay, by result: pinned (the "
             "name's datagrams leave for one address it "
-            "gave), fallback (no usable answer in time, no socket free, or too many lookups under way, so they go by "
-            "name)",
+            "gave), fallback (no usable answer in time, the port it was asked from closed first, or too many lookups "
+            "under way, so they go by name)",
             "result",
         )
         for result, count in _counted_from_zero(LookupResult, gateway.udp_lookups).items():
@@ -407,10 +407,13 @@ class GatewayFamilies(RoleFamilies[GatewaySnapshot]):
             "Datagrams this gateway's UDP relay dropped, by reason: source (not from the client or the vendor's relay), "
             "header (a SOCKS5 header it cannot relay), port (a destination other than 443), write_pressure (the "
             "socket it would leave on was full), socket (no upstream socket could be made or sent on), at_capacity (a "
-            "new QUIC connection while the relay held as many sockets as udp_relay_max_sockets allows), domain (a QUIC "
+            "new QUIC connection without room under udp_relay_max_sockets for its sockets, or while every one its "
+            "association may carry was busy), domain (a QUIC "
             "connection to a site the connector's domain blacklist lists), lookup (it came while the most datagrams "
-            "already waited for its site name's lookup), reply_port (a reply from the vendor's relay whose header names "
-            "a source port other than 443, such as a late answer to the gateway's own site name lookup)",
+            "already waited for its site name's lookup), reply_port (a reply from the vendor's relay whose header "
+            "names a source port other than 443, such as a late answer to the gateway's own site name lookup), vendor "
+            "(it waited for its QUIC connection's own vendor association, which failed to open or took too long, or "
+            "whose connection closed first, or came while the most datagrams already waited for it)",
             "reason",
         )
         for reason, count in _counted_from_zero(UdpDropReason, gateway.udp_dropped).items():

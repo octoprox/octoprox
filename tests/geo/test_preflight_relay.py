@@ -280,6 +280,26 @@ class TestVerifyRelay:
         assert not decision.rejected and decision.upstream_error is None
         assert decision.exit_ip is not None and decision.exit_ip.ip == GB_IP
         assert echoes.relay_calls == [(VENDOR, AUTHORITY, RELAY_ECHO_SECONDS)]
+        assert decision.relay_echoed
+
+    async def test_a_cached_verdict_goes_through_without_an_echo_through_the_vendors_relay(
+        self, geo_service: GeoService, redis_client: RedisClient
+    ) -> None:
+        echoes = _echoes(geo_service)
+        checker = _checker(geo_service, redis_client)
+        verifier = ExitVerifier(checker, _router())
+
+        echoed = await verifier.verify_relay(
+            _project(), _gateway(), VENDOR, AUTHORITY, session_id="s", location=GB
+        )
+        await checker.settle()
+        cached = await verifier.verify_relay(
+            _project(), _gateway(), VENDOR, AUTHORITY, session_id="s", location=GB
+        )
+
+        assert echoed.relay_echoed and not echoed.refuses
+        assert not cached.relay_echoed and not cached.refuses
+        assert cached.exit_ip is not None and len(echoes.relay_calls) == 1
 
     async def test_a_mismatch_refuses_with_no_retry_and_no_move(
         self, geo_service: GeoService, refusals: Refusals

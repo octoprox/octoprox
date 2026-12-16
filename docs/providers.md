@@ -294,7 +294,7 @@ A connector with a [domain whitelist]({{ site.baseurl }}/domain-filtering) keeps
 | Vendor | UDP |
 |--------|-----|
 | Plainproxies | SOCKS5 on port 1080 of the same host, with the same username: `udp: { port: 1080 }`, no suffix. A session keeps one exit on its HTTP port and on 1080. US exits often refuse UDP; a US session that starts with HTTP/3 gets one that carries it |
-| Geonode | Unlimited Residential relays UDP on the account's SOCKS5 port (shown in its dashboard), with the same username and no flag. Its HTTP ports take no SOCKS5. A session has one exit per port, so a type keeps one exit for TCP and UDP only when its TCP goes to the SOCKS5 port too: `protocol: socks5`, with `udp.port` the same template as the type's `port`. Some exits relay no UDP. Its relay sends each answer to whichever gateway socket last sent to it, so keep one QUIC connection per SOCKS5 association: several at once in one association get each other's answers |
+| Geonode | Unlimited Residential relays UDP on the account's SOCKS5 port (shown in its dashboard), with the same username and no flag. Its HTTP ports take no SOCKS5. A session has one exit per port, so a type keeps one exit for TCP and UDP only when its TCP goes to the SOCKS5 port too: `protocol: socks5`, with `udp.port` the same template as the type's `port`. Some exits relay no UDP |
 | Oxylabs | Refuses UDP |
 | Bright Data, Decodo, IPRoyal, NetNut | Unknown |
 

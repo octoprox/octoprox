@@ -366,10 +366,10 @@ class TestUdpRelay:
         assert settings.udp_relay_ports == (40000, 40000)
         assert settings.udp_relay_max_sockets == 20_000
 
-    def test_a_socket_cap_below_two_is_refused_naming_the_setting(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """An association needs two sockets to start, so a cap of one would admit none."""
-        monkeypatch.setenv("OCTOPROX_UDP_RELAY_MAX_SOCKETS", "1")
-        with pytest.raises(ValidationError, match="udp_relay_max_sockets\n  Input should be greater than or equal to 2"):
+    def test_a_socket_cap_below_four_is_refused_naming_the_setting(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """An association may need four sockets to carry its first QUIC connection: a cap of three would admit none."""
+        monkeypatch.setenv("OCTOPROX_UDP_RELAY_MAX_SOCKETS", "3")
+        with pytest.raises(ValidationError, match="udp_relay_max_sockets\n  Input should be greater than or equal to 4"):
             _settings()
 
     @pytest.mark.parametrize("advertise", ["relay.example.com", "2001:db8::1", "203.0.113.300"])

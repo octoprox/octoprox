@@ -15,7 +15,7 @@ import ssl
 import time
 from collections import Counter
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -796,11 +796,15 @@ class _UdpSetup:
         reader, writer, reply = await _socks_connect(
             self.server, "0.0.0.0", 0, username=username, cmd=Command.UDP_ASSOCIATE
         )
+        return _Association(reader, writer, reply, await self.client())
+
+    async def client(self) -> _Datagrams:
+        """Another UDP socket of the client, on a source port of its own."""
         transport, client = await asyncio.get_running_loop().create_datagram_endpoint(
             _Datagrams, local_addr=("127.0.0.1", 0)
         )
         self._transports.append(transport)
-        return _Association(reader, writer, reply, client)
+        return client
 
     async def refused_with(self, username: str = USERNAME) -> int:
         return await _refused_with(
@@ -936,6 +940,31 @@ class TestAssociate:
         assert (setup.relay.setups, setup.relay.associations) == (1, 0)
         await asyncio.wait_for(_until(lambda: setup.vendor.ended), 5)
 
+    async def test_each_client_source_port_has_a_vendor_association_in_the_one_vendor_session(
+        self, udp: Any, publish: _Published
+    ) -> None:
+        setup = await udp()
+        association = await setup.associate()
+        await setup.relayed(association)
+
+        second = replace(association, client=await setup.client())
+        second.send(b"ping")
+        await setup.vendor_relay.next()
+        await second.client.next()
+
+        # The endpoint was rendered once, and the second port's vendor association opened to it with the same
+        # credentials, so in the same vendor session; nothing was routed again.
+        assert [(username, password, request.cmd) for username, password, request in setup.vendor.seen] == [
+            ("vendor-user-udp", "vendor-secret", Command.UDP_ASSOCIATE)
+        ] * 2
+        setup.router.udp_endpoint.assert_called_once()
+        assert setup.router.select_proxy_for_project.await_count == 1
+        await _closed(association.writer)
+        # Still one request, with a QUIC connection per port on the host rows; both vendor associations closed with it.
+        assert (await _completed(publish))["success"] is True
+        assert [connection.success for connection in setup.meters.host_requests] == [True, True]
+        await asyncio.wait_for(_until(lambda: setup.vendor.ended == 2), 5)
+
     async def test_the_advertise_host_is_named_instead(self, udp: Any) -> None:
         setup = await udp(relay=UdpRelay("203.0.113.10"))
         association = await setup.associate()
@@ -957,11 +986,11 @@ class TestAssociate:
     async def test_a_relay_at_its_socket_cap_refuses_before_routing(
         self, udp: Any, publish: _Published
     ) -> None:
-        """The first association leaves one socket, too few for another's client-facing and first upstream socket: the
-        next is refused unrouted."""
-        setup = await udp(relay=UdpRelay(max_sockets=2))
+        """The first association holds two sockets, its own and its vendor association's control connection, leaving
+        three, too few for the four another may need for its first QUIC connection: the next is refused unrouted."""
+        setup = await udp(relay=UdpRelay(max_sockets=5))
         held = await setup.associate()
-        assert held.reply.rep == Rep.SUCCEEDED and setup.relay.sockets == 1
+        assert held.reply.rep == Rep.SUCCEEDED and setup.relay.sockets == 2
 
         assert await setup.refused_with(username="proj-sessid-s2-cc-us") == Rep.GENERAL_FAILURE
 
@@ -1286,13 +1315,14 @@ ECHO_H3 = ("echo.example", 8443)
 
 
 def _relay_verifier(
-    decide: Callable[[Proxy], ExitDecision] = ExitDecision,
+    decide: Callable[[Proxy], ExitDecision] = lambda proxy: ExitDecision(proxy, relay_echoed=True),
     *,
     applies: bool = True,
     follow: Callable[[Proxy], Proxy] = lambda proxy: proxy,
 ) -> MagicMock:
     """An exit verifier whose echo advertises HTTP/3 at ``ECHO_H3``: an association's check through its vendor's relay
-    decides as ``decide`` says for the proxy it is given, and its session is followed to the proxy ``follow`` gives."""
+    decides as ``decide`` says for the proxy it is given, by default after an echo through it, and its session is
+    followed to the proxy ``follow`` gives."""
     verifier = MagicMock()
     verifier.applies.return_value = applies
     verifier.h3_authority.return_value = ECHO_H3
@@ -1313,7 +1343,7 @@ class TestAssociateCheckedOverHttp3:
     """While the echo advertises HTTP/3, an association's check is one HTTP/3 echo through its own vendor association,
     once that is up; any failure of it, or a verdict the rules refuse, refuses the association (control step 7)."""
 
-    async def test_the_echo_runs_through_the_vendor_association_the_client_gets(
+    async def test_the_echo_runs_through_the_vendor_association_and_the_client_gets_another_in_its_session(
         self, udp: Any, publish: _Published
     ) -> None:
         verifier = _relay_verifier()
@@ -1324,20 +1354,43 @@ class TestAssociateCheckedOverHttp3:
         assert association.reply.rep == Rep.SUCCEEDED
         project, proxy, vendor, authority = verifier.verify_relay.await_args.args
         assert (project, proxy, authority) == (PROJECT, setup.row, ECHO_H3)
-        # The vendor association was up: its relay is the one the client's datagrams then go through.
+        # The vendor association was up when the echo went through its relay.
         assert vendor.relay == ("127.0.0.1", setup.vendor_relay.port)
         check = verifier.verify_relay.await_args.kwargs
         assert (check["session_id"], check["location"].key) == ("s1", "US")
         assert 0 < check["timeout"] <= RELAY_ECHO_SECONDS
         # No TCP echo before the vendor association.
         verifier.verify.assert_not_called()
+        assert len(setup.vendor.seen) == 1
         await setup.relayed(association)
+        # The client's first datagram opened a vendor association of its own, in the same vendor session: the one the
+        # echo went through carries no client datagram.
+        assert [(username, password) for username, password, _ in setup.vendor.seen] == [
+            ("vendor-user-udp", "vendor-secret")
+        ] * 2
+        setup.router.udp_endpoint.assert_called_once()
         await _closed(association.writer)
         completed = await _completed(publish)
         assert (completed["success"], completed["demand"]) == (True, False)
         assert set(completed["steps"]) == {Step.ROUTE, Step.CONNECT, Step.HANDSHAKE, Step.PREFLIGHT}
         assert publish.failures == []
         assert setup.relay.setups == 1
+
+    async def test_a_check_answered_without_an_echo_leaves_the_client_the_vendor_association_it_checked(
+        self, udp: Any
+    ) -> None:
+        """A cached verdict, or a check not due, sends nothing through the vendor's relay: the client's first source
+        port goes on the vendor association the check was asked on, as after a TCP check."""
+        verifier = _relay_verifier(ExitDecision)
+        setup = await udp(exit_verifier=verifier)
+
+        association = await setup.associate()
+        await setup.relayed(association)
+
+        assert association.reply.rep == Rep.SUCCEEDED
+        verifier.verify_relay.assert_awaited_once()
+        assert len(setup.vendor.seen) == 1
+        await _closed(association.writer)
 
     async def test_the_vendor_association_opens_in_the_vendor_session_the_tcp_verdict_is_on(
         self, udp: Any

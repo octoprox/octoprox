@@ -285,7 +285,8 @@ class TcpEcho(EchoPath):
 class RelayEcho(EchoPath):
     """The echo over HTTP/3 through a vendor's UDP relay, at the authority the echo advertised: a UDP association's check.
 
-    Its verdicts are cached apart, and answer only for the vendor session the association has open.
+    Its verdicts are cached apart, and answer only for the vendor session the association has open. ``fetched`` says
+    whether the echo went out through the vendor's relay, rather than a cached verdict answering or no check being due.
     """
 
     cache_suffix = ":udp"
@@ -293,10 +294,12 @@ class RelayEcho(EchoPath):
     def __init__(self, vendor: VendorAssociation, authority: tuple[str, int]) -> None:
         self.vendor = vendor
         self.authority = authority
+        self.fetched = False
 
     async def fetch(
         self, discoverer: IpDiscoverer, timeout: float | None, *, log_context: dict[str, Any]
     ) -> tuple[str | None, LocationTarget | None]:
+        self.fetched = True
         return await discoverer.discover_through_relay(
             self.vendor, self.authority, timeout=timeout, log_context=log_context, raise_upstream=True
         )

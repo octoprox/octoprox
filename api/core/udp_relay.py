@@ -9,24 +9,32 @@ and one integer add. Byte counts reach the request's meter in batches, every ``F
 ``SWEEP_SECONDS`` sweep. Datagrams go only to the vendor's relay and back to the client's address, never to the
 destination a header names, so the relay cannot reach the pod network.
 
-Each client source port counts as one QUIC connection: its bytes and its one request go under the site its header
-names, or else the one the ClientHello in its first datagrams asks for (:mod:`api.core.quic_sni`). A connector's domain
-blacklist judges each QUIC connection on its own instead, so a client running several over one socket gets each judged
-by its site: a datagram whose header names a site by that name, any other by its connection, told apart by the
-Destination Connection ID of its handshake packets, whose first datagrams wait for its name. A connection the blacklist
-drops is refused (:mod:`api.core.quic_refusal`), so its client falls back to TCP at once.
+Each client source port counts as one QUIC connection, with an upstream socket and a vendor association of its own, all
+in the association's one vendor session: the first port takes the vendor association the location check opened, unless
+an HTTP/3 echo ran through it, and every other port opens its own once its first datagram is to leave, past the domain
+blacklist, that datagram and the next waiting for it. So each vendor association hears from one gateway socket only:
+some vendors' relays send every answer to the socket that sent to them last, others a copy to every socket that sent,
+and neither can then hand a port another's answers.
 
-A site name a header carries is looked up once per association, at a public resolver through the vendor's relay so the
-answer is the one near the exit, and the name's datagrams leave for that one address under an IPv4 header: some vendors
-look a name up again for every datagram, which spreads one QUIC connection over a site's several servers and breaks it.
-Such a datagram waits while the lookup is under way, and costs one more dict lookup and a new header after it; the site
-it counts under stays the header's name. Only datagrams from port 443 go back to the client: some vendors' relays send
-every answer to the socket that sent to them last, so a lookup's late answer can reach a QUIC connection's socket.
+A port's bytes and its one request go under the site its header names, or else the one the ClientHello in its first
+datagrams asks for (:mod:`api.core.quic_sni`). A connector's domain blacklist judges each QUIC connection on its own
+instead, so a client running several over one socket gets each judged by its site: a datagram whose header names a site
+by that name, any other by its connection, told apart by the Destination Connection ID of its handshake packets, whose
+first datagrams wait for its name. A connection the blacklist drops is refused (:mod:`api.core.quic_refusal`), so its
+client falls back to TCP at once.
 
-The relay counts every UDP socket it holds, client-facing, upstream and lookups', against ``udp_relay_max_sockets``, so
-clients cannot take the kernel's ephemeral ports from the rest of the gateway. It bounds the relay's file descriptors
-too, and the gateway keeps the cap within half its open-file limit (:func:`raise_open_file_limit`), so TCP keeps the
-rest.
+A site name a header carries is looked up once per association, at a public resolver, from the upstream socket of the
+port that sent it, so through that port's vendor association and near the exit; the answer is told from QUIC by the
+resolver's address in its header and by its query ID. The name's datagrams leave for that one address under an IPv4
+header: some vendors look a name up again for every datagram, which spreads one QUIC connection over a site's several
+servers and breaks it. Such a datagram waits while the lookup is under way, and costs one more dict lookup and a new
+header after it; the site it counts under stays the header's name. Only datagrams from port 443 go back to the client,
+so a lookup's late answer never does.
+
+The relay counts every socket it holds, its UDP sockets client-facing and upstream and its vendor associations' control
+connections, against ``udp_relay_max_sockets``, so clients cannot take the kernel's ephemeral ports from the rest of the
+gateway. It bounds the relay's file descriptors too, and the gateway keeps the cap within half its open-file limit
+(:func:`raise_open_file_limit`), so TCP keeps the rest.
 """
 
 from __future__ import annotations
@@ -42,13 +50,14 @@ import socket
 import time
 from abc import ABC, abstractmethod
 from collections import Counter, OrderedDict
-from collections.abc import Callable, Coroutine, Iterator
+from collections.abc import Awaitable, Callable, Coroutine, Iterator
 from enum import StrEnum
 from operator import attrgetter
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, cast
 
 import structlog
+from python_socks import ProxyConnectionError, ProxyError
 
 from api.core.dns_query import a_answers, a_query
 from api.core.logging import RareWarning, error_text
@@ -71,14 +80,26 @@ PORT_REST_SECONDS = 60.0
 # How long an upstream socket may carry no datagram before the sweep closes it: past quic-go's 30 s default idle
 # timeout, so a live QUIC connection never changes source port on the vendor's side.
 UPSTREAM_IDLE_SECONDS = 120.0
-# Upstream sockets one association may hold, one per client source port (a client typically uses 2-3); a new one past it closes
-# the least recently used.
+# Upstream sockets one association may hold, one per client source port (a client typically uses 2-3), each with its
+# own vendor association; a new one past it takes the place of the least recently used, or is dropped (below).
 MAX_UPSTREAMS = 16
-# The UDP sockets one relay may hold at once unless told otherwise: the default of ``udp_relay_max_sockets``.
+# How long the least recently used client source port must have carried nothing before a new port past MAX_UPSTREAMS
+# takes its place; while every port is busier the new one is dropped, and QUIC sends again. A port in use is never cut,
+# which would only bring it straight back for another vendor association, its datagrams waiting meanwhile.
+UPSTREAM_REPLACE_SECONDS = 5.0
+# The sockets one relay may hold at once unless told otherwise: the default of ``udp_relay_max_sockets``.
 MAX_SOCKETS = 12_000
-# The sockets an association needs to carry anything, its client-facing one and one upstream: an ASSOCIATE is taken
-# only with that many left under the cap, so none is answered with success only to have its first datagram dropped.
-ASSOCIATION_SOCKETS = 2
+# The sockets an association needs to carry anything: its client-facing one and the control connection of the vendor
+# association its location check went through, both counted from its bind, then its first upstream socket and, after an
+# HTTP/3 echo, that port's own vendor control connection. An ASSOCIATE is taken only with that many left under the cap,
+# so none is answered with success only to have its first datagram dropped.
+ASSOCIATION_SOCKETS = 4
+# How long a client source port's own vendor association may take to open, in seconds: the time a TCP-checked
+# association leaves its first one. The datagrams that waited for it are dropped past it.
+VENDOR_SECONDS = 3.0
+# The datagrams of one client source port that may wait while its vendor association opens; later ones are dropped, and
+# QUIC sends them again.
+VENDOR_DATAGRAMS = 16
 # Payload bytes an association counts before handing them to its meter between sweeps.
 FLUSH_BYTES = 64 * 1024
 # Bytes a transport may hold unsent before datagrams for it are dropped: QUIC recovers from loss, an unbounded queue
@@ -106,8 +127,8 @@ MAX_CONNECTIONS = 8
 # How long a connection's blacklist decision is kept once none of its Initial or 0-RTT packets came: a client sends those
 # only while its handshake is under way. A later one is read again.
 CONNECTION_IDLE_SECONDS = 30.0
-# The public resolver a site name a datagram header carries is looked up at, through the vendor's relay, so the answer
-# is the one near the exit.
+# The public resolver a site name a datagram header carries is looked up at, from the upstream socket of the port that
+# sent it, so through that port's vendor association and near the exit.
 RESOLVER = ("1.1.1.1", 53)
 # How long a site name's lookup may take before its datagrams go by name, in seconds: a vendor's relay answered in
 # 0.1-0.5 s from US, GB and AU exits. The query is sent again halfway, in case the first was lost.
@@ -143,6 +164,8 @@ type SiteCounts = dict[str | None, tuple[int, int]]
 # On a connector with a domain blacklist, a datagram's site name and the header bytes it came from (None for none): the
 # port's name once that datagram is the first of it to reach the vendor.
 _Naming = tuple[str | None, bytes | None]
+# Opens another vendor association in the association's own vendor session, as the proxy server rendered it.
+type VendorOpener = Callable[[], Awaitable[VendorAssociation]]
 
 
 class Direction(StrEnum):
@@ -167,8 +190,10 @@ class DropReason(StrEnum):
     WRITE_PRESSURE = "write_pressure"
     # No upstream socket could be made for the client's source port, or sending on it failed.
     SOCKET = "socket"
-    # It needed a new upstream socket while the relay held ``max_sockets``: apart from SOCKET, since raising the setting
-    # or adding gateways cures it, not the kernel.
+    # It opened a new QUIC connection without room under ``max_sockets`` for its sockets, its upstream socket and, when
+    # it needs a vendor association of its own, that one's control connection: apart from SOCKET, since raising the
+    # setting or adding gateways cures it, not the kernel. Or it opened one while each of its association's
+    # MAX_UPSTREAMS ports carried a datagram within UPSTREAM_REPLACE_SECONDS.
     AT_CAPACITY = "at_capacity"
     # From a QUIC connection to a site the connector's domain blacklist lists; its first Initial packets are answered
     # with a refusal.
@@ -178,6 +203,9 @@ class DropReason(StrEnum):
     # From the vendor's relay with a source port other than QUIC_PORT in its header, such as a late answer to a site
     # name's lookup.
     REPLY_PORT = "reply_port"
+    # It waited for its client source port's own vendor association, which failed to open or took past VENDOR_SECONDS,
+    # or whose port closed first, or came while VENDOR_DATAGRAMS already waited; QUIC sends it again.
+    VENDOR = "vendor"
 
 
 class NameSource(StrEnum):
@@ -196,8 +224,8 @@ class LookupResult(StrEnum):
 
     # The resolver answered near the exit: the name's datagrams leave for its first global unicast IPv4 address.
     PINNED = "pinned"
-    # No such answer within ``LOOKUP_SECONDS``, no socket free for the lookup, or ``MAX_LOOKUPS`` under way: the name's
-    # datagrams go by name, for the vendor to look up.
+    # No such answer within ``LOOKUP_SECONDS``, the port it was asked from closed first, or ``MAX_LOOKUPS`` under way:
+    # the name's datagrams go by name, for the vendor to look up.
     FALLBACK = "fallback"
 
 
@@ -225,7 +253,8 @@ class AssociationEnd(StrEnum):
 
     # The client closed its control connection, or it failed.
     CLIENT_CLOSED = "client_closed"
-    # The vendor closed its control connection, or keepalive gave it up.
+    # The vendor closed the control connection of the vendor association the location check went through, or keepalive
+    # gave it up.
     VENDOR_CLOSED = "vendor_closed"
     # A flush its meter refused: a traffic cap with the interrupt action.
     NOT_ALLOWED = "not_allowed"
@@ -363,8 +392,10 @@ class UdpRelay(BaseUdpRelay):
     Args:
         advertise_host: The IPv4 address ASSOCIATE replies name; empty for the control connection's local address.
         port_range: The first and last client-facing port, handed out in turn; None for the kernel's choice.
-        max_sockets: The UDP sockets it may hold at once, client-facing, upstream and lookups' together: up to 25 per
-            association, its client-facing one, ``MAX_UPSTREAMS`` upstream and ``MAX_LOOKUPS`` short-lived lookups'.
+        max_sockets: The sockets it may hold at once, its UDP sockets and its vendor associations' control connections
+            together: up to 34 per association, its client-facing socket and its verified vendor association's control
+            connection, and for each of up to ``MAX_UPSTREAMS`` client source ports an upstream socket and the control
+            connection of the port's own vendor association.
         clock: Monotonic seconds, for idle sockets and resting ports; tests pass their own.
     """
 
@@ -379,8 +410,8 @@ class UdpRelay(BaseUdpRelay):
         super().__init__(advertise_host)
         self.clock = clock
         self.max_sockets = max_sockets
-        # Sockets held now: counted from their bind until the relay closes them, or hands them to their transport to
-        # close, which it does within a loop turn.
+        # Sockets held now: a UDP socket counted from its bind until the relay closes it, or hands it to its transport
+        # to close, which it does within a loop turn; a vendor control connection from before it opens until closed.
         self.sockets = 0
         self._at_capacity = RareWarning(
             "UDP relay at its socket cap: new UDP ASSOCIATEs are refused and new QUIC connections dropped",
@@ -408,7 +439,7 @@ class UdpRelay(BaseUdpRelay):
         self, local_host: str, client_host: str, client_port: int = 0
     ) -> UdpAssociation:
         local_host, client_host = plain_ip(local_host), plain_ip(client_host)
-        if self.sockets + ASSOCIATION_SOCKETS > self.max_sockets:
+        if not self.has_room(ASSOCIATION_SOCKETS):
             self.refused[AssociateRefusal.AT_CAPACITY] += 1
             self.warn_at_capacity()
             raise RelayUnavailableError(AssociateRefusal.AT_CAPACITY)
@@ -469,10 +500,9 @@ class UdpRelay(BaseUdpRelay):
         if self._tasks:
             await asyncio.gather(*self._tasks, return_exceptions=True)
 
-    @property
-    def full(self) -> bool:
-        """Whether the relay holds as many sockets as it may."""
-        return self.sockets >= self.max_sockets
+    def has_room(self, sockets: int) -> bool:
+        """Whether the relay may hold ``sockets`` more."""
+        return self.sockets + sockets <= self.max_sockets
 
     def bound_socket(self, host: str, port: int) -> socket.socket:
         """A non-blocking UDP socket bound on ``host`` and ``port`` (0 for the kernel's choice), with the largest receive
@@ -494,9 +524,14 @@ class UdpRelay(BaseUdpRelay):
         self.sockets += 1
         return sock
 
-    def socket_closed(self) -> None:
-        """Count one socket :meth:`bound_socket` made as closed; its holder calls it once."""
-        self.sockets -= 1
+    def take_socket(self) -> None:
+        """Count a vendor control connection, from before it opens, until :meth:`socket_closed`."""
+        self.sockets += 1
+
+    def socket_closed(self, count: int = 1) -> None:
+        """Count ``count`` sockets :meth:`bound_socket` made or :meth:`take_socket` counted as closed; their holder
+        calls it once for each."""
+        self.sockets -= count
 
     def warn_at_capacity(self) -> None:
         """Warn, at most once a minute, that the relay holds as many sockets as it may."""
@@ -607,8 +642,9 @@ class UdpRelayOff(BaseUdpRelay):
 
 
 class UdpAssociation:
-    """One client's UDP ASSOCIATE on this gateway: its client-facing socket, its vendor association, and an upstream
-    socket per client source port, each counted as one QUIC connection.
+    """One client's UDP ASSOCIATE on this gateway: its client-facing socket, and an upstream socket per client source
+    port, each counted as one QUIC connection and with a vendor association of its own in the association's vendor
+    session.
 
     ``open`` binds, ``run`` relays until the first end event, and ``close`` tears everything down, once, whoever calls it.
     """
@@ -623,11 +659,16 @@ class UdpAssociation:
         self.port = 0
         self.advertised = False
         self.closed = False
-        # Whether the client-facing socket is bound, so counted by the relay, and not yet closed.
+        # Whether the client-facing socket is bound and not yet closed; the relay counts it, and the control connection
+        # of the vendor association the proxy server opens for it, until close.
         self._socket_open = False
         self._client_side = _ClientSide(self)
-        # Set by run: the vendor association, where datagrams to it go, and the request's hooks.
+        # Set by run: the vendor association the location check went through, and that one again until a client source
+        # port takes it (None from the start when the echo ran through it); what opens one for each other port, in the
+        # same vendor session; where the first one's relay takes datagrams; and the request's hooks.
         self._vendor: VendorAssociation | None = None
+        self._unused: VendorAssociation | None = None
+        self._open_vendor: VendorOpener | None = None
         self._relay: tuple[str, int] | None = None
         self._hooks: AssociationHooks | None = None
         # An upstream socket per client source port.
@@ -650,6 +691,8 @@ class UdpAssociation:
         Bound here rather than by the event loop, which on uvloop words a port in use without its errno.
         """
         sock = self._owner.bound_socket(local_host, port)
+        # The control connection of its first vendor association counts from here, before the proxy server opens it.
+        self._owner.take_socket()
         self._socket_open = True
         self.port = sock.getsockname()[1]
         await asyncio.get_running_loop().create_datagram_endpoint(
@@ -661,12 +704,24 @@ class UdpAssociation:
         self,
         client_reader: asyncio.StreamReader,
         vendor: VendorAssociation,
+        open_vendor: VendorOpener,
         hooks: AssociationHooks,
+        *,
+        echoed: bool = False,
     ) -> AssociationEnd:
-        """Relay between the client and ``vendor``'s relay until the client or the vendor closes its control connection,
-        a flush ends the association, or the relay closes it; closed when it returns or is cancelled.
+        """Relay between the client and the vendor until the client closes its control connection or the vendor closes
+        ``vendor``'s, a flush ends the association, or the relay closes it; closed when it returns or is cancelled.
+
+        ``vendor`` is the vendor association the location check went through. The first client source port takes it,
+        unless ``echoed`` says the HTTP/3 echo ran through it from a socket of its own; every other port opens its own
+        with ``open_vendor``, in the same vendor session.
         """
         self._vendor = vendor
+        # After an echo, a relay that answers the socket that sent last, or copies every answer to each socket that
+        # sent, would hand the port the echo's late datagrams, and keep sending to the echo's closed socket, whose port
+        # another socket of the gateway may hold by then.
+        self._unused = None if echoed else vendor
+        self._open_vendor = open_vendor
         self._hooks = hooks
         self._relay = vendor.relay
         watchers = (
@@ -695,7 +750,7 @@ class UdpAssociation:
             hooks.hold()
 
     def close(self) -> None:
-        """Close every socket and the vendor's control connection, counting each QUIC connection not counted yet, then
+        """Close every socket and every vendor control connection, counting each QUIC connection not counted yet, then
         hand the counts not yet flushed to the hooks; once."""
         if self.closed:
             return
@@ -704,9 +759,10 @@ class UdpAssociation:
         if self._client_side.transport is not None:
             self._client_side.transport.close()
         if self._socket_open:
-            # Its transport closes it, or closes it as it arrives (_ClientSide.connection_made).
+            # Its transport closes it, or closes it as it arrives (_ClientSide.connection_made); the first vendor
+            # association, closed below or by the proxy server, counted with it.
             self._socket_open = False
-            self._owner.socket_closed()
+            self._owner.socket_closed(2)
         for upstream in self._upstreams.values():
             self._retire(upstream)
         self._upstreams.clear()
@@ -899,13 +955,17 @@ class UdpAssociation:
     ) -> None:
         """Send a client datagram on to the vendor's relay and count it; one whose header names a site leaves for the
         address looked up for it near the exit, once that lookup ends, or by name without one. ``naming`` names the
-        port if the datagram is the first of it to reach the vendor."""
+        port if the datagram is the first of it to reach the vendor. Until the port's own vendor association is open
+        the datagram waits for it, so a lookup is only ever asked through an open one."""
+        if upstream.relay is None:
+            self._wait(upstream, data, length, naming)
+            return
         if data[3] == _DOMAIN:
             raw = data[5 : length - 2]
             pins = self._pins
             pin = pins.get(raw)
             if pin is None:
-                pin = self._look_up(raw)
+                pin = self._look_up(raw, upstream)
             else:
                 # Least recently used first, so a name still in use is never the one forgotten.
                 pins.move_to_end(raw)
@@ -941,8 +1001,8 @@ class UdpAssociation:
         if self._unflushed >= FLUSH_BYTES:
             self._flush()
 
-    def _look_up(self, raw: bytes) -> _Pin:
-        """The lookup of the site name a header carries as ``raw``, started through the vendor's relay; settled at once,
+    def _look_up(self, raw: bytes, upstream: _Upstream) -> _Pin:
+        """The lookup of the site name a header carries as ``raw``, started from ``upstream``'s socket; settled at once,
         to go by name, for a name that is no host name or with ``MAX_LOOKUPS`` under way."""
         pins = self._pins
         if len(pins) >= MAX_PINS:
@@ -965,16 +1025,17 @@ class UdpAssociation:
             pin.settle(None)
         else:
             self._lookups += 1
-            pin.task = self._owner.spawn(self._resolve(pin, name))
+            pin.task = self._owner.spawn(self._resolve(raw, pin, name, upstream))
         return pin
 
-    async def _resolve(self, pin: _Pin, name: str) -> None:
-        """Look ``name`` up near the exit, then send the datagrams that waited for it: to its address, or by name
-        without one."""
+    async def _resolve(self, raw: bytes, pin: _Pin, name: str, upstream: _Upstream) -> None:
+        """Look ``name`` up near the exit from ``upstream``'s socket, then send the datagrams that waited for it: to its
+        address, or by name without one. When that port closed first, the name is looked up again on its next
+        datagram, from that one's port."""
         address: bytes | None = None
         reason = "lookup failed"
         try:
-            address, reason = await self._query(name)
+            address, reason = await self._query(name, upstream)
         except Exception as exc:
             logger.warning("UDP relay lookup failed", name=name, error=error_text(exc))
         finally:
@@ -988,48 +1049,37 @@ class UdpAssociation:
             )
         else:
             logger.debug("UDP relay lookup pinned", name=name, address=socket.inet_ntoa(address))
-        for upstream, data, length, naming in pin.settle(address):
+        closed_first = address is None and upstream.closed
+        for waiter, data, length, naming in pin.settle(address):
             if self.closed:
                 break
-            if not upstream.closed:
-                self._send(upstream, data, length, naming)
+            if not waiter.closed:
+                self._send(waiter, data, length, naming)
+        if closed_first and self._pins.get(raw) is pin:
+            del self._pins[raw]
 
-    async def _query(self, name: str) -> tuple[bytes | None, str]:
-        """The first global unicast IPv4 address of ``name``, asked of ``RESOLVER`` through the vendor's relay from a
-        socket of its own, and why it may be None: no such answer within ``LOOKUP_SECONDS``, or no socket free."""
-        relay = self._relay
-        assert relay is not None  # lookups start with datagrams, relayed only once run set it
-        owner = self._owner
-        if owner.full:
-            return None, "no socket free"
-        try:
-            sock = owner.bound_socket("::" if ":" in relay[0] else "0.0.0.0", 0)
-        except OSError:
-            return None, "no socket free"
+    async def _query(self, name: str, upstream: _Upstream) -> tuple[bytes | None, str]:
+        """The first global unicast IPv4 address of ``name``, asked of ``RESOLVER`` from ``upstream``'s socket, so
+        through its vendor association, and why it may be None: no such answer within ``LOOKUP_SECONDS``, or the port
+        closed first."""
+        if upstream.closed:
+            return None, "its port closed first"
         loop = asyncio.get_running_loop()
-        query_id = secrets.randbits(16)
-        side = _LookupSide(relay[0], name, query_id, loop.create_future())
-        try:
-            transport, _ = await loop.create_datagram_endpoint(lambda: side, sock=sock)
-        except BaseException as exc:
-            sock.close()
-            owner.socket_closed()
-            if isinstance(exc, OSError):
-                logger.debug("UDP relay lookup socket not wrapped", error=error_text(exc))
-                return None, "socket not wrapped"
-            raise
+        answer: asyncio.Future[bytes | None] = loop.create_future()
+        query_id = upstream.ask(name, answer)
         query = _RESOLVER_HEADER + a_query(name, query_id)
-        again = loop.call_later(LOOKUP_SECONDS / 2, transport.sendto, query, relay)
+        again = loop.call_later(LOOKUP_SECONDS / 2, upstream.send_query, query)
         try:
-            transport.sendto(query, relay)
-            address = await asyncio.wait_for(side.answer, LOOKUP_SECONDS)
-            return address, "an error answer or no global unicast IPv4 address"
+            upstream.send_query(query)
+            address = await asyncio.wait_for(answer, LOOKUP_SECONDS)
         except TimeoutError:
             return None, "no answer in time"
         finally:
             again.cancel()
-            transport.close()
-            owner.socket_closed()
+            upstream.drop_query(query_id)
+        if address is None and upstream.closed:
+            return None, "its port closed first"
+        return address, "an error answer or no global unicast IPv4 address"
 
     def _refuse(
         self, upstream: _Upstream, connection: _Connection | None, data: bytes, length: int
@@ -1084,30 +1134,100 @@ class UdpAssociation:
             hooks.count_connection(upstream.name, True, latency_ms)
 
     def _open_upstream(self, port: int, relay: tuple[str, int]) -> _Upstream | None:
-        """A new upstream socket for the client's source ``port``, the least recently used closed when there are
-        ``MAX_UPSTREAMS``; None, the datagram counted as dropped, when the relay holds as many sockets as it may or no
-        socket could be made.
+        """A new upstream socket for the client's source ``port``, with the first vendor association while no port has
+        taken it, else room for one of its own, opened once a datagram of it is to leave. With ``MAX_UPSTREAMS`` it
+        takes the place of the least recently used, once that carried nothing for ``UPSTREAM_REPLACE_SECONDS``. None,
+        the datagram counted as dropped, while every port is busier, without room under the cap for its sockets, or when
+        no socket could be made.
         """
-        if len(self._upstreams) >= MAX_UPSTREAMS:
-            self._close_upstream(min(self._upstreams.values(), key=attrgetter("last_used")))
         owner = self._owner
-        if owner.full:
+        now = self._clock()
+        replaced: _Upstream | None = None
+        if len(self._upstreams) >= MAX_UPSTREAMS:
+            replaced = min(self._upstreams.values(), key=attrgetter("last_used"))
+            if now - replaced.last_used < UPSTREAM_REPLACE_SECONDS:
+                self._drop(DropReason.AT_CAPACITY)
+                return None
+        vendor = self._unused
+        # The sockets of the port it replaces count as room.
+        needed = (1 if vendor is not None else 2) - (0 if replaced is None else replaced.sockets)
+        if not owner.has_room(needed):
             self._drop(DropReason.AT_CAPACITY)
             owner.warn_at_capacity()
             return None
+        if replaced is not None:
+            self._close_upstream(replaced)
         try:
+            # Of the first vendor association's relay's family: the others open to the same vendor host.
             sock = owner.bound_socket("::" if ":" in relay[0] else "0.0.0.0", 0)
         except OSError:
             self._drop(DropReason.SOCKET)
             return None
-        upstream = _Upstream(port, sock, relay, self._clock())
+        upstream = _Upstream(port, sock, now)
         self._upstreams[port] = upstream
+        if vendor is not None:
+            self._unused = None
+            upstream.take(vendor)
+        else:
+            # Its own vendor association's control connection counts from here, so its open always has room.
+            owner.take_socket()
+            upstream.own_vendor = True
         client = self._client_side.transport
         assert client is not None  # its datagrams are what make upstream sockets
-        self._owner.spawn(
+        owner.spawn(
             self._wrap(upstream, _VendorSide(self, upstream, client, (self.client_host, port)))
         )
         return upstream
+
+    def _wait(
+        self, upstream: _Upstream, data: bytes, length: int, naming: _Naming | None
+    ) -> None:
+        """Keep a client datagram while its port's own vendor association opens, starting the open unless it is under
+        way; past ``VENDOR_DATAGRAMS`` drop it."""
+        waiting = upstream.waiting
+        if waiting is None:
+            waiting = upstream.waiting = []
+            upstream.task = self._owner.spawn(self._connect(upstream))
+        if len(waiting) >= VENDOR_DATAGRAMS:
+            self._drop(DropReason.VENDOR)
+        else:
+            waiting.append((data, length, naming))
+
+    async def _connect(self, upstream: _Upstream) -> None:
+        """Open ``upstream``'s own vendor association in the association's vendor session and send on what waited for
+        it, then watch its control connection: the vendor closing it closes the port, whose next datagram opens another.
+        A failed or slow open drops what waited, and the port's next datagram to leave tries again."""
+        open_vendor = self._open_vendor
+        assert open_vendor is not None  # upstream sockets are made only once run set it
+        vendor: VendorAssociation | None = None
+        try:
+            async with asyncio.timeout(VENDOR_SECONDS):
+                vendor = await open_vendor()
+        except (ProxyError, ProxyConnectionError, OSError) as exc:
+            logger.debug("UDP relay vendor association not opened", error=error_text(exc))
+        except Exception as exc:
+            logger.warning(
+                "UDP relay vendor association failed", error=error_text(exc), exc_info=True
+            )
+        if vendor is None:
+            upstream.task = None
+            waiting, upstream.waiting = upstream.waiting, None
+            if waiting:
+                self._owner.dropped[DropReason.VENDOR] += len(waiting)
+            return
+        upstream.take(vendor)
+        waiting, upstream.waiting = upstream.waiting or [], None
+        for data, length, naming in waiting:
+            if self.closed or upstream.closed:
+                break
+            self._send(upstream, data, length, naming)
+        with contextlib.suppress(OSError):
+            while await vendor.reader.read(CONTROL_READ_BYTES):
+                pass
+        upstream.task = None
+        if not upstream.closed:
+            logger.debug("UDP relay vendor association closed by the vendor", port=upstream.port)
+            self._close_upstream(upstream)
 
     async def _wrap(self, upstream: _Upstream, side: _VendorSide) -> None:
         """Hand ``upstream``'s socket to a transport, which receives the relay's datagrams from now on."""
@@ -1133,8 +1253,11 @@ class UdpAssociation:
             del self._upstreams[upstream.port]
 
     def _retire(self, upstream: _Upstream) -> None:
-        """Close a connection's socket, dropping what waited for its name, and count it if it was not yet; its bytes
-        wait for the next flush."""
+        """Close a connection's socket and its own vendor association, dropping what waited, and count it if it was not
+        yet; its bytes wait for the next flush."""
+        if upstream.waiting:
+            self._owner.dropped[DropReason.VENDOR] += len(upstream.waiting)
+        self._release_vendor(upstream)
         if upstream.close():
             self._owner.socket_closed()
         if not upstream.settled:
@@ -1145,14 +1268,32 @@ class UdpAssociation:
             _add(self._retired, upstream.name, upstream.sent, upstream.received)
             upstream.sent = upstream.received = 0
 
+    def _release_vendor(self, upstream: _Upstream) -> None:
+        """Close ``upstream``'s own vendor association, or stop opening it, its control connection counted closed; once.
+        The first vendor association, which a port only borrows, stays open while the association lives: not handed
+        on, so it hears from no other socket."""
+        if not upstream.own_vendor:
+            return
+        upstream.own_vendor = False
+        task, upstream.task = upstream.task, None
+        if task is not None:
+            # Cancelled while opening, the open aborts its own connection.
+            task.cancel()
+        if upstream.vendor is not None:
+            upstream.vendor.close()
+        self._owner.socket_closed()
+
 
 class _Upstream:
-    """One client source port, counted as one QUIC connection: the socket its datagrams reach the vendor's relay on and
-    the relay's answers come back on, the site name it is counted under, what it counted since the last flush, and on
-    a connector with a domain blacklist the QUIC connections judged on it.
+    """One client source port, counted as one QUIC connection: its vendor association, the socket its datagrams and its
+    lookups' queries reach that association's relay on and the relay's answers come back on, the site name it is
+    counted under, what it counted since the last flush, and on a connector with a domain blacklist the QUIC connections
+    judged on it.
 
-    Made inside the datagram callback that first needs it and sent on at once, so a QUIC Initial never waits unless a
-    domain blacklist has it wait for its name; a transport takes the socket over once the event loop gets to it.
+    Made inside the datagram callback that first needs it and sent on at once with the first vendor association, so a
+    QUIC Initial never waits unless a domain blacklist has it wait for its name; with a vendor association of its own,
+    the datagrams the blacklist lets through wait while that opens. A transport takes the socket over once the event
+    loop gets to it.
     """
 
     __slots__ = (
@@ -1164,7 +1305,9 @@ class _Upstream:
         "last_used",
         "latency_ms",
         "name",
+        "own_vendor",
         "port",
+        "queries",
         "reader",
         "reads",
         "received",
@@ -1173,15 +1316,29 @@ class _Upstream:
         "settled",
         "sock",
         "started",
+        "task",
         "transport",
+        "vendor",
+        "waiting",
         "wrapping",
     )
 
-    def __init__(self, port: int, sock: socket.socket, relay: tuple[str, int], now: float) -> None:
+    def __init__(self, port: int, sock: socket.socket, now: float) -> None:
         # The client's source port it serves.
         self.port = port
         self.sock = sock
-        self.relay = relay
+        # Its vendor association and where that one's relay takes datagrams, once it has one; whether that is its own,
+        # counted for it from the start, closed with it and watched by ``task``, which opens it first; and the client
+        # datagrams waiting while it opens, with their header lengths and what names the port, None while no open is
+        # under way.
+        self.vendor: VendorAssociation | None = None
+        self.relay: tuple[str, int] | None = None
+        self.own_vendor = False
+        self.task: asyncio.Task[None] | None = None
+        self.waiting: list[tuple[bytes, int, _Naming | None]] | None = None
+        # The lookups asked from its socket and not yet answered, by query ID: the name asked and where its first global
+        # unicast address goes.
+        self.queries: dict[int, tuple[str, asyncio.Future[bytes | None]]] | None = None
         # When its first datagram came, and when it last carried one.
         self.started = now
         self.last_used = now
@@ -1256,22 +1413,74 @@ class _Upstream:
                 del self.connections[key]
                 connection.stop_waiting()
 
+    @property
+    def sockets(self) -> int:
+        """The sockets the relay counts for it: its own, and its own vendor association's control connection."""
+        return 2 if self.own_vendor else 1
+
+    def take(self, vendor: VendorAssociation) -> None:
+        """Send to ``vendor``'s relay from now on."""
+        self.vendor, self.relay = vendor, vendor.relay
+
     def send(self, data: bytes) -> DropReason | None:
         """Send ``data`` to the relay; why it was dropped instead, if it was."""
+        relay = self.relay
+        assert relay is not None  # datagrams are sent only once its vendor association is open
         transport = self.transport
         if transport is not None:
             # asyncio's and uvloop's datagram transports both report it; typeshed leaves it out.
             if transport.get_write_buffer_size() > WRITE_PRESSURE_BYTES:  # type: ignore[attr-defined]
                 return DropReason.WRITE_PRESSURE
-            transport.sendto(data, self.relay)
+            transport.sendto(data, relay)
             return None
         try:
-            self.sock.sendto(data, self.relay)
+            self.sock.sendto(data, relay)
         except BlockingIOError:
             return DropReason.WRITE_PRESSURE
         except OSError:
             return DropReason.SOCKET
         return None
+
+    def ask(self, name: str, answer: asyncio.Future[bytes | None]) -> int:
+        """Note a lookup of ``name`` to be asked from this socket, its first global unicast address to go to ``answer``
+        (None for none, or once the socket closes); the query ID to ask it under."""
+        queries = self.queries
+        if queries is None:
+            queries = self.queries = {}
+        query_id = secrets.randbits(16)
+        while query_id in queries:
+            query_id = secrets.randbits(16)
+        queries[query_id] = (name, answer)
+        return query_id
+
+    def send_query(self, query: bytes) -> None:
+        """Send a lookup's query to the relay, unless the socket closed meanwhile."""
+        if not self.closed:
+            self.send(query)
+
+    def answered(self, message: bytes) -> bool:
+        """Settle the lookup a DNS message from the resolver answers, by its query ID and question; whether it answered
+        one asked from this socket and still waiting."""
+        queries = self.queries
+        if not queries or len(message) < 2:
+            return False
+        query_id = int.from_bytes(message[:2], "big")
+        query = queries.get(query_id)
+        if query is None:
+            return False
+        name, answer = query
+        addresses = a_answers(message, name, query_id)
+        if addresses is None:
+            return False
+        del queries[query_id]
+        if not answer.done():
+            answer.set_result(next((address for address in addresses if _global(address)), None))
+        return True
+
+    def drop_query(self, query_id: int) -> None:
+        """Forget a lookup that ended: a later answer to it is a late one."""
+        if self.queries is not None:
+            self.queries.pop(query_id, None)
 
     def wrapped(self, transport: asyncio.DatagramTransport) -> None:
         """Take the transport made for the socket, or close it when the socket was closed meanwhile."""
@@ -1281,11 +1490,18 @@ class _Upstream:
             self.transport = transport
 
     def close(self) -> bool:
-        """Close the socket, through its transport once it has one, and drop what waited for a connection's name; a
-        transport still being made is closed as it arrives. True the first time, when the socket counts as closed."""
+        """Close the socket, through its transport once it has one, drop what waited for a connection's name or for the
+        vendor association, and end the lookups asked from it without an address; a transport still being made is closed
+        as it arrives. True the first time, when the socket counts as closed."""
         if self.closed:
             return False
         self.closed = True
+        self.waiting = None
+        if self.queries:
+            for _, answer in self.queries.values():
+                if not answer.done():
+                    answer.set_result(None)
+            self.queries.clear()
         for connection in self.connections.values():
             connection.stop_waiting()
         self.connections.clear()
@@ -1378,31 +1594,6 @@ class _Pin:
         return waiting or []
 
 
-class _LookupSide(asyncio.DatagramProtocol):
-    """A lookup's socket: the resolver's answer from the vendor's relay to the query for ``name``, read for its first
-    global unicast IPv4 address."""
-
-    def __init__(
-        self, relay_ip: str, name: str, query_id: int, answer: asyncio.Future[bytes | None]
-    ) -> None:
-        self._relay_ip = relay_ip
-        self._name = name
-        self._query_id = query_id
-        self.answer = answer
-
-    def datagram_received(self, data: bytes, addr: _Address) -> None:
-        if addr[0] != self._relay_ip or self.answer.done():
-            return
-        length = header_length(data)
-        if length is None:
-            return
-        addresses = a_answers(data[length:], self._name, self._query_id)
-        if addresses is not None:
-            self.answer.set_result(
-                next((address for address in addresses if _global(address)), None)
-            )
-
-
 class _ClientSide(asyncio.DatagramProtocol):
     """The client-facing socket: the client's datagrams, checked and sent on to the vendor's relay."""
 
@@ -1463,14 +1654,15 @@ class _VendorSide(asyncio.DatagramProtocol):
         self._upstream = upstream
         self._client = client
         self._client_address = client_address
-        self._relay_ip = upstream.relay[0]
 
     def connection_made(self, transport: asyncio.BaseTransport) -> None:
         self._upstream.wrapped(cast(asyncio.DatagramTransport, transport))
 
     def datagram_received(self, data: bytes, addr: _Address) -> None:
         association = self._association
-        if addr[0] != self._relay_ip:
+        upstream = self._upstream
+        relay = upstream.relay
+        if relay is None or addr[0] != relay[0]:
             association._drop(DropReason.SOURCE)
             return
         length = header_length(data)
@@ -1478,16 +1670,16 @@ class _VendorSide(asyncio.DatagramProtocol):
             association._drop(DropReason.HEADER)
             return
         if data[length - 2 : length] != _QUIC_PORT_BYTES:
-            # Not from a QUIC server: a lookup's late answer, say, from a relay that sends each answer to the socket
-            # that sent to it last.
-            association._drop(DropReason.REPLY_PORT)
+            # The resolver answering a lookup asked from this socket, which is neither relayed nor metered; anything
+            # else is not from a QUIC server: a lookup's late answer, say.
+            if not (data.startswith(_RESOLVER_HEADER) and upstream.answered(data[length:])):
+                association._drop(DropReason.REPLY_PORT)
             return
         client = self._client
         if client.get_write_buffer_size() > WRITE_PRESSURE_BYTES:  # type: ignore[attr-defined]
             association._drop(DropReason.WRITE_PRESSURE)
             return
         client.sendto(data, self._client_address)
-        upstream = self._upstream
         now = association._clock()
         upstream.last_used = now
         if upstream.latency_ms is None:

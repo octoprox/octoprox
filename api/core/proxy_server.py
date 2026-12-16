@@ -13,6 +13,7 @@ import base64
 import errno
 import hmac
 from collections.abc import Callable, Sequence
+from functools import partial
 from typing import TYPE_CHECKING, cast
 
 import structlog
@@ -61,7 +62,7 @@ from api.tunnel.sniff import peek, sniff, take_buffered
 if TYPE_CHECKING:
     from api.core.mitm import MitmHandler
     from api.core.traffic_limiter import TrafficMeter
-    from api.core.udp_relay import BaseUdpRelay, UdpAssociation
+    from api.core.udp_relay import BaseUdpRelay, UdpAssociation, VendorOpener
     from api.gateway.metering import RequestMetering
     from api.gateway.tag_notes import TagNotes
     from api.geo.verifier import ExitVerifier
@@ -1017,16 +1018,19 @@ class ProxyServer:
 
         Routed to a row that takes UDP, checked, and associated with the vendor in the row's own vendor session, it is
         answered with the address the client sends its datagrams to. While the echo advertises HTTP/3 the check is an
-        HTTP/3 echo through the vendor association once it is up, else a TCP echo before it opens. The association is
-        then one request: metered from its vendor association on, its latency its setup time, and completed once it
-        ends (:class:`~api.core.udp_relay.AssociationEnd`). Only the traffic limit ending it is a failure; the client
-        sees its control connection close.
+        HTTP/3 echo through the vendor association once it is up, which then carries no client datagrams if the echo
+        went out rather than a cached verdict answering, else a TCP echo before it opens. The relay opens a vendor
+        association of its own for each other client source port, in the same vendor session. The association is then
+        one request: metered from its vendor association on, its latency its setup time, and completed once it ends
+        (:class:`~api.core.udp_relay.AssociationEnd`). Only the traffic limit ending it is a failure; the client sees
+        its control connection close.
         """
         project, location = auth.project, auth.location
         verifier = self._exit_verifier
         proxy: Proxy | None = None
         meter: TrafficMeter | None = None
         vendor: VendorAssociation | None = None
+        open_vendor: VendorOpener | None = None
         failure: RequestFailure | None = None
         success = False
         try:
@@ -1048,12 +1052,12 @@ class ProxyServer:
                             return
                         proxy = decision.proxy
                         meter = self._meters.meter(proxy, project.id)
-                        vendor = await self._open_vendor_association(proxy, timer)
+                        vendor, open_vendor = await self._open_vendor_association(proxy, timer)
                     else:
                         # Its vendor association opens in the vendor session the client session's TCP verdict is on.
                         proxy = await verifier.follow_session(project, proxy, session_id=auth.sessid, location=location)
                         meter = self._meters.meter(proxy, project.id)
-                        vendor = await self._open_vendor_association(proxy, timer)
+                        vendor, open_vendor = await self._open_vendor_association(proxy, timer)
                         timer.enter(Step.PREFLIGHT)
                         decision = await verifier.verify_relay(
                             project, proxy, vendor, authority,
@@ -1087,7 +1091,9 @@ class ProxyServer:
                 failure = await self._association_failed(e, answer, project.id, proxy, timer)
                 return
             end = await association.run(
-                client_reader, vendor, _AssociationRequest(self._router, self._meters, meter, auth, proxy)
+                client_reader, vendor, open_vendor,
+                _AssociationRequest(self._router, self._meters, meter, auth, proxy),
+                echoed=decision.relay_echoed,
             )
             if end is AssociationEnd.NOT_ALLOWED:
                 success = False
@@ -1162,19 +1168,24 @@ class ProxyServer:
             demand=False,
         )
 
-    async def _open_vendor_association(self, proxy: Proxy, timer: RequestTimer) -> VendorAssociation:
-        """The vendor's UDP association for ``proxy``'s vendor session, on the connector's SOCKS5 port.
+    async def _open_vendor_association(
+        self, proxy: Proxy, timer: RequestTimer
+    ) -> tuple[VendorAssociation, VendorOpener]:
+        """The vendor's UDP association for ``proxy``'s vendor session, on the connector's SOCKS5 port, and what opens
+        more of them for the relay: to the endpoint rendered here once, so each reaches the same vendor session and none
+        is routed again.
 
         Raises:
             ValueError: the connector no longer takes UDP, or the vendor username is too long for SOCKS5.
             The errors of :func:`~api.core.vendor_udp.open_udp_association`.
         """
         endpoint = self._router.udp_endpoint(proxy)
-        timer.enter(Step.CONNECT)
-        return await open_udp_association(
-            endpoint.host, endpoint.port, endpoint.username, endpoint.password,
-            on_connected=lambda: timer.enter(Step.HANDSHAKE),
+        open_vendor = partial(
+            open_udp_association, endpoint.host, endpoint.port, endpoint.username, endpoint.password
         )
+        timer.enter(Step.CONNECT)
+        vendor = await open_vendor(on_connected=lambda: timer.enter(Step.HANDSHAKE))
+        return vendor, open_vendor
 
     async def _association_failed(
         self, error: Exception, answer: Socks5Answer, project_id: str, proxy: Proxy, timer: RequestTimer

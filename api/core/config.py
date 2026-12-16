@@ -698,16 +698,17 @@ class Settings(BaseSettings):
             "its size caps the associations one gateway holds; empty means ports the kernel picks"
         ),
     )
-    # A safety bound, not a throughput limit: an association takes 2-3 sockets (at most 17, plus up to 8 short-lived
-    # ones while site names are looked up), so the default allows some 4,000 associations, past what one gateway
-    # relays, while leaving more than half of Linux's default ephemeral range (32768-60999, 28,232 ports) to the
-    # gateway's DNS lookups and its HTTP/3 echo checks.
+    # A safety bound, not a throughput limit: an association takes 3-8 sockets, its UDP sockets and its vendor
+    # associations' TCP control connections (at most 34), so the default allows some 1,500-4,000 associations, while
+    # leaving more than half of Linux's default ephemeral range (32768-60999, 28,232 ports) to the gateway's DNS lookups
+    # and its HTTP/3 echo checks. At least the 4 an association may need to carry its first QUIC connection.
     udp_relay_max_sockets: int = Field(
         default=12_000,
-        ge=2,
+        ge=4,
         description=(
-            "The UDP sockets this gateway's relay may hold at once, client-facing, upstream and lookups' together; at "
-            "the cap a new UDP ASSOCIATE is refused and a datagram that needs a new upstream socket is dropped"
+            "The sockets this gateway's relay may hold at once, its UDP sockets client-facing and upstream and its "
+            "vendor associations' control connections together; at the cap a new UDP ASSOCIATE is refused and a "
+            "datagram that needs a new upstream socket is dropped"
         ),
     )
 
