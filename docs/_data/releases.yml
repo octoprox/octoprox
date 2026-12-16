@@ -10,6 +10,19 @@
 #   changes  what changed, for the people who use Octoprox; `docs` is a page
 #            on octoprox.com that explains it, such as connecting#exit-headers
 
+- version: 7.1.3
+  date: 2026-12-16
+  title: Own vendor association per HTTP/3 connection
+  changes:
+    - text: "Each QUIC connection in an HTTP/3 association now gets its own association with the vendor, in the same vendor session. Clients that run several QUIC connections at once, as browsers do, no longer get each other's answers on vendors such as Geonode."
+      docs: connecting#http3-over-socks5-udp
+    - text: "A QUIC connection after the first now waits briefly while its own vendor association opens, typically a few round trips to the vendor. If the vendor refuses it or takes more than 3 seconds, its datagrams are dropped and counted under the new `vendor` reason in `octoprox_gateway_udp_dropped_total`, and QUIC sends them again."
+      docs: metrics#the-udp-relay
+    - text: "An association still carries up to 16 QUIC connections. A new one now replaces the connection idle longest only once that one has been quiet for 5 seconds, and is dropped while all 16 are busier."
+      docs: connecting#http3-over-socks5-udp
+    - text: "Upgrade note: `proxy.udp_relay.max_sockets` (`OCTOPROX_UDP_RELAY_MAX_SOCKETS`) now also counts the relay's control connections to vendors, so an association takes three to eight sockets for most clients and up to 34. The minimum is now 4, so a gateway set lower does not start, and a cap you sized tightly may need raising."
+      docs: configuration
+
 - version: 7.1.2
   date: 2026-12-16
   title: Proxies follow edits, stricter provider checks, HTTP/3 fixes
