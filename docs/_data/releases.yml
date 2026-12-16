@@ -10,6 +10,21 @@
 #   changes  what changed, for the people who use Octoprox; `docs` is a page
 #            on octoprox.com that explains it, such as connecting#exit-headers
 
+- version: 7.1.2
+  date: 2026-12-16
+  title: Proxies follow edits, stricter provider checks, HTTP/3 fixes
+  changes:
+    - text: "Editing a connector, its credential or its custom provider now updates the connector's stored proxies within seconds. Proxies keep their IDs, sticky sessions, metric history and hand-added tags, and port proxies keep their pinned exit IP."
+      docs: api#update-connector
+    - text: "A tag or metadata key you remove from a proxy type in a provider's YAML is now removed from that type's proxies at the next sync."
+      docs: providers#templates
+    - text: "Saving or testing a provider now fails with a clear error when a session proxy type uses `{index}`, or when a type's metadata reuses a key Octoprox sets itself, such as `provider` or `country`. Providers you saved earlier keep working, and the error shows the next time you save one."
+      docs: providers#templates
+    - text: "HTTP/3 is more reliable. Site name lookups now accept only answers for the name they asked, and stray replies from the vendor's relay, such as a late lookup answer, no longer reach your QUIC connections."
+      docs: metrics#the-udp-relay
+    - text: "The HTTP/3 guide now shows how to set up Geonode Unlimited Residential and Plainproxies so TCP and UDP share one exit."
+      docs: providers#http3-udp
+
 - version: 7.1.1
   date: 2026-12-16
   title: SOCKS5 address and HTTP/3 marks on Connect page
