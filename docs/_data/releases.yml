@@ -10,6 +10,22 @@
 #   changes  what changed, for the people who use Octoprox; `docs` is a page
 #            on octoprox.com that explains it, such as connecting#exit-headers
 
+- version: 7.1.1
+  date: 2026-12-16
+  title: SOCKS5 address and HTTP/3 marks on Connect page
+  changes:
+    - text: "The Connect page shows a ready SOCKS5 URL, which HTTP/3 needs. While the proxy URL is `http://`, the SOCKS5 URL uses the same host and port."
+      docs: connecting#endpoint
+    - text: "A new `OCTOPROX_PROXY_SOCKS_URL` setting on the api sets the SOCKS5 address. Set it when `OCTOPROX_PROXY_PUBLIC_URL` is `https://`, because a load balancer that terminates TLS does not carry SOCKS5. Also set it when SOCKS5 clients use a different address from HTTP clients."
+      docs: configuration#environment-variables
+    - text: "In projects that do not intercept TLS, the Connect and Countries pages mark the connectors that take HTTP/3."
+      docs: connecting#where-a-username-goes
+    - text: "The connect preview in the API returns the SOCKS5 address and marks each route that takes HTTP/3. Routes from the countries endpoint have the same mark."
+      docs: api#connect
+    - text: "AI assistants also get the SOCKS5 address and can see which routes take HTTP/3."
+      docs: mcp
+    - text: "On phones and tablets, info icons are easier to tap."
+
 - version: 7.1.0
   date: 2026-12-15
   title: SOCKS5 and HTTP/3 through the proxy
