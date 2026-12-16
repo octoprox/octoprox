@@ -287,14 +287,14 @@ A connector with a [domain whitelist]({{ site.baseurl }}/domain-filtering) keeps
 
 **Add `udp` only once every node runs 7.1.** A release before 7.1 does not know the key: a node on one logs a provider YAML that has it as invalid and leaves the provider out, so that node stops serving the provider's connectors. Upgrade every node first, then add the block to the YAML, by importing it again or in the provider builder.
 
-**What vendors document.** Check the vendor before adding `udp` to its YAML: the block only tells Octoprox where to send UDP.
+**What vendors do.** Check the vendor before adding `udp` to its YAML: the block only tells Octoprox where to send UDP.
 
 | Vendor | UDP |
 |--------|-----|
-| Plainproxies | "HTTP/3 is supported only when using the SOCKS5 protocol": SOCKS5 on port 1080 of the same host, with the same username. `udp: { port: 1080 }`, no suffix. One session gave the same exit on its HTTP port and on 1080 when checked; UDP was refused for US exits and relayed for others |
-| Geonode | Documents port 12000 and `-requireUdp-true` in the username (`port: 12000`, `username_suffix: -requireUdp-true`). Not checked; the suffix may give UDP another vendor session than TCP, so another exit |
-| Oxylabs | Refused UDP on the account checked |
-| Bright Data, Decodo, IPRoyal, NetNut | Not checked |
+| Plainproxies | SOCKS5 on port 1080 of the same host, with the same username: `udp: { port: 1080 }`, no suffix. A session keeps one exit on its HTTP port and on 1080. US exits often refuse UDP; a US session that starts with HTTP/3 gets one that carries it |
+| Geonode | Unlimited Residential relays UDP on the account's SOCKS5 port (shown in its dashboard), with the same username and no flag. Its HTTP ports take no SOCKS5. A session has one exit per port, so a type keeps one exit for TCP and UDP only when its TCP goes to the SOCKS5 port too: `protocol: socks5`, with `udp.port` the same template as the type's `port`. Some exits relay no UDP |
+| Oxylabs | Refuses UDP |
+| Bright Data, Decodo, IPRoyal, NetNut | Unknown |
 
 To check a vendor yourself, fetch an IP echo through its HTTP port and through its SOCKS5 port with one session username, twice on each, and compare the exits. Use a session id the vendor accepts: some take digits only and rotate the exit on every request for any other id, which looks like a mismatch.
 
