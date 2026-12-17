@@ -310,7 +310,7 @@ class TestCounters:
             await MetricsRepository(session).upsert_totals(PROJECT_WINDOWS, {project.id: flushed})
             await session.commit()
         window = MetricDelta(request_count=2, success_count=2, latency_sum_ms=200.0, bytes_sent=5)
-        await write_window(redis_client, PROJECT_METRICS_KEY.format(project_id=project.id), window)
+        await write_window(redis_client, PROJECT_METRICS_KEY.format(id=project.id), window)
 
         counters = await view.counters(PROJECT_WINDOWS, [project.id, "never-counted"])
 
@@ -328,7 +328,7 @@ class TestCounters:
             await MetricsRepository(session).upsert_totals(TUNNEL_PEER_WINDOWS, {"device-1": flushed})
             await session.commit()
         window = TunnelPeerMetricDelta(request_count=1, encrypted_dns_blocked=4)
-        await write_window(redis_client, TUNNEL_PEER_METRICS_KEY.format(peer_id="device-1"), window)
+        await write_window(redis_client, TUNNEL_PEER_METRICS_KEY.format(id="device-1"), window)
 
         devices = await view.device_counters(["device-1", "device-2"])
 
@@ -347,7 +347,7 @@ class TestProxies:
             await MetricsRepository(session).upsert_totals(PROXY_WINDOWS, {world.healthy.id: flushed})
             await session.commit()
         window = MetricDelta(request_count=1, failure_count=1, latency_sum_ms=100.0, bytes_received=7)
-        await write_window(redis_client, PROXY_METRICS_KEY.format(proxy_id=world.healthy.id), window)
+        await write_window(redis_client, PROXY_METRICS_KEY.format(id=world.healthy.id), window)
         soft = HealthSoft(failures=1, latency_ms=153.5, checked_at=datetime(2026, 10, 17, 12, 0, 1))
         health_key = PROXY_HEALTH_KEY.format(proxy_id=world.healthy.id)
         await redis_client.client.hset(health_key, mapping=soft.model_dump(mode="json"))
@@ -383,7 +383,7 @@ class TestConnectors:
         self, view: RuntimeView, world: World, redis_client: RedisClient
     ) -> None:
         window = MetricDelta(bytes_sent=30, bytes_received=12)
-        await write_window(redis_client, CONNECTOR_METRICS_KEY.format(connector_id=world.isp.id), window)
+        await write_window(redis_client, CONNECTOR_METRICS_KEY.format(id=world.isp.id), window)
 
         connectors = await view.connectors(world.project.id)
 

@@ -1,7 +1,7 @@
 # Copyright 2026 Octoprox Authors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Metric batches for proxies, projects, connectors, hosts and tunnel devices."""
+"""Metric batches for proxies, projects, connectors, hosts, tags and tunnel devices."""
 
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, fields
@@ -48,9 +48,10 @@ class FailureExample:
     latency_n: int = 0
 
 
-# What one host row is counted under (the Hosts page): project, connector,
-# and the host as ``normalize_host`` gives it (or ``HOST_OVERFLOW``).
-type HostKey = tuple[str, str, str]
+# What one host row (the Hosts page) or tag row (stats by tag) is counted
+# under: project, connector, and the host as ``normalize_host`` gives it (or
+# ``HOST_OVERFLOW``), or the proxy tag.
+type BreakdownKey = tuple[str, str, str]
 
 # What exit reputation counts a dynamic connector's requests, and the reports
 # on any connector, under: project, connector, site and the requested place (a
@@ -337,7 +338,7 @@ class RequestCount(WindowCounts):
         self.good += other.good
 
 
-def fold_host_tail(host_deltas: dict[HostKey, MetricDelta], max_hosts: int) -> dict[HostKey, MetricDelta]:
+def fold_host_tail(host_deltas: dict[BreakdownKey, MetricDelta], max_hosts: int) -> dict[BreakdownKey, MetricDelta]:
     """Keep each project's busiest ``max_hosts`` hosts named, by requests then bytes; fold the rest per connector.
 
     The rest count under ``HOST_OVERFLOW``, and with no ceiling (0) the window comes back as it is, every delta
@@ -359,7 +360,7 @@ def fold_host_tail(host_deltas: dict[HostKey, MetricDelta], max_hosts: int) -> d
         if len(hosts) > max_hosts:
             hosts.sort(key=lambda entry: entry[1], reverse=True)
         named.update((project_id, host) for host, _rank in hosts[:max_hosts])
-    folded: dict[HostKey, MetricDelta] = {}
+    folded: dict[BreakdownKey, MetricDelta] = {}
     for (project_id, connector_id, host), delta in host_deltas.items():
         key = (project_id, connector_id, host if (project_id, host) in named else HOST_OVERFLOW)
         folded.setdefault(key, MetricDelta()).merge(delta)

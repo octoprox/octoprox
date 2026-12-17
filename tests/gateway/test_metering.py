@@ -168,11 +168,19 @@ class Harness:
         self._swap()
 
     def add(
-        self, connector: Connector | None = None, *, proxy_id: str = "proxy-1", metadata: dict[str, Any] | None = None
+        self,
+        connector: Connector | None = None,
+        *,
+        proxy_id: str = "proxy-1",
+        metadata: dict[str, Any] | None = None,
+        tags: list[str] | None = None,
     ) -> Proxy:
         """A proxy of ``connector`` (a fresh default one when None), now in the snapshot."""
         connector = connector or make_connector()
-        proxy = Proxy(id=proxy_id, host="10.0.0.1", port=8080, connector_id=connector.id, metadata=metadata or {})
+        proxy = Proxy(
+            id=proxy_id, host="10.0.0.1", port=8080, connector_id=connector.id, metadata=metadata or {},
+            tags=tags or [],
+        )
         held = self.sections.get(connector.id)
         self.sections[connector.id] = ConnectorSection(
             connector=connector, proxies=[*(held.proxies if held else []), proxy]
@@ -287,7 +295,7 @@ class TestCounting:
         harness.complete(proxy, success=False, latency_ms=30.0, bytes_sent=1, bytes_received=1)
 
         # Nothing reaches Redis before the flush.
-        assert await read_hash(redis_client, PROXY_METRICS_KEY.format(proxy_id=proxy.id)) == {}
+        assert await read_hash(redis_client, PROXY_METRICS_KEY.format(id=proxy.id)) == {}
         # Proxy, connector, project, one host row, one device, one demand minute.
         assert harness.metering.pending == 6
 
@@ -324,7 +332,7 @@ class TestCounting:
         assert await window(redis_client, PROJECT_WINDOWS, PROJECT) == steps
         assert await window(redis_client, CONNECTOR_WINDOWS, proxy.connector_id) == steps
         # The proxy's and host's windows keep no steps: they would only grow the busiest windows.
-        proxy_window = await read_hash(redis_client, PROXY_METRICS_KEY.format(proxy_id=proxy.id))
+        proxy_window = await read_hash(redis_client, PROXY_METRICS_KEY.format(id=proxy.id))
         assert not {name for name in proxy_window if name.endswith("_sum_ms") and name != "latency_sum_ms"}
 
         histograms = {(h.success, h.step): h for h in harness.metering.latencies.snapshot()}
@@ -358,6 +366,23 @@ class TestCounting:
         )
         assert (harness.metering.totals.request_count, harness.metering.totals.bytes_received) == (1, 8)
 
+    async def test_a_request_and_its_bytes_count_on_each_tag_of_its_proxy_as_the_api_keeps_tags(
+        self, harness: Harness, redis_client: RedisClient
+    ) -> None:
+        # Stored before tags were trimmed: " kameleon " is "kameleon", and "" is no tag.
+        tagged = harness.add(proxy_id="proxy-1", tags=["kameleon", "team:ops", " kameleon ", ""])
+        untagged = harness.add(proxy_id="proxy-2")
+        harness.metering.progress(tagged.id, PROJECT, tagged.connector_id, None, 5, 7)
+        harness.complete(tagged, bytes_sent=10, bytes_received=20)
+        harness.complete(untagged)
+        await harness.metering.flush()
+
+        counted = MetricDelta(request_count=1, success_count=1, latency_sum_ms=10.0, bytes_sent=15, bytes_received=27)
+        assert (await live_windows(redis_client)).tags == {
+            (PROJECT, tagged.connector_id, "kameleon"): counted,
+            (PROJECT, tagged.connector_id, "team:ops"): counted,
+        }
+
     async def test_a_proxy_gone_from_the_snapshot_counts_on_its_project_and_device_only(
         self, harness: Harness, redis_client: RedisClient
     ) -> None:
@@ -387,7 +412,7 @@ class TestCounting:
         )
 
         await harness.metering.flush()
-        data = await read_hash(redis_client, TUNNEL_PEER_METRICS_KEY.format(peer_id="device-1"))
+        data = await read_hash(redis_client, TUNNEL_PEER_METRICS_KEY.format(id="device-1"))
         assert (int(data["by_address"]), int(data["encrypted_dns_blocked"]), int(data["bytes_sent"])) == (1, 2, 15)
         assert await window(redis_client, TUNNEL_PEER_WINDOWS, "device-1") == expected
 
@@ -1150,10 +1175,10 @@ class TestRedisKeys:
         harness.complete(proxy, target_host="a.example.com")
         await harness.metering.flush()
         for key in (
-            PROXY_METRICS_KEY.format(proxy_id=proxy.id),
-            CONNECTOR_METRICS_KEY.format(connector_id=proxy.connector_id),
-            PROJECT_METRICS_KEY.format(project_id=PROJECT),
-            HOST_METRICS_KEY.format(project_id=PROJECT, connector_id=proxy.connector_id, host="a.example.com"),
+            PROXY_METRICS_KEY.format(id=proxy.id),
+            CONNECTOR_METRICS_KEY.format(id=proxy.connector_id),
+            PROJECT_METRICS_KEY.format(id=PROJECT),
+            HOST_METRICS_KEY.format(project_id=PROJECT, connector_id=proxy.connector_id, name="a.example.com"),
             DEMAND_KEY.format(project_id=PROJECT, minute=MINUTE),
         ):
             assert await redis_client.client.exists(key) == 1, key

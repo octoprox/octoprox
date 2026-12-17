@@ -295,6 +295,12 @@ class Proxy(Audited):
         ) or None
 
 
+def clean_tags(tags: Sequence[str]) -> list[str]:
+    """``tags`` trimmed, without empty or repeated ones, in the order given and case kept: tags key stats, so "ops" and
+    "ops " must be one tag."""
+    return list(dict.fromkeys(tag.strip() for tag in tags if tag.strip()))
+
+
 class ProxyCreate(BaseModel):
     """Schema for creating a new proxy."""
     host: str
@@ -311,6 +317,11 @@ class ProxyCreate(BaseModel):
     # for -st- and -city- routing when the databases place the IP wrongly.
     state: str | None = None
     city: str | None = None
+
+    @field_validator("tags")
+    @classmethod
+    def _tags(cls, value: list[str]) -> list[str]:
+        return clean_tags(value)
 
     @field_validator("country")
     @classmethod
@@ -344,6 +355,11 @@ class ProxyUpdate(BaseModel):
     # Exit state code and city pinned by hand; an empty string clears each.
     state: str | None = None
     city: str | None = None
+
+    @field_validator("tags")
+    @classmethod
+    def _tags(cls, value: list[str] | None) -> list[str] | None:
+        return None if value is None else clean_tags(value)
 
     @field_validator("country")
     @classmethod

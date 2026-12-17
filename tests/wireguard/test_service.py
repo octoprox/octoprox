@@ -338,7 +338,7 @@ class TestDevices:
     ) -> None:
         service = _service(db_session_factory, redis_client)
         tv = await service.add_peer(project.id, WireGuardPeerCreate(name="tv"), ACTOR)
-        key = TUNNEL_PEER_METRICS_KEY.format(peer_id=tv.id)
+        key = TUNNEL_PEER_METRICS_KEY.format(id=tv.id)
         await redis_client.client.hset(key, mapping={"request_count": "3"})
         await service.remove_peer(project.id, tv.id, ACTOR)
         with pytest.raises(NotFoundError, match="Peer not found"):

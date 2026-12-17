@@ -46,6 +46,7 @@ from api.core.workers import WorkerName
 from api.db.redis import MetricWindows
 from api.gateway.latency import RequestLatencies
 from api.models.connector import DEFAULT_TRAFFIC_LIMIT_STATUS, TrafficLimitAction
+from api.models.proxy import clean_tags
 from api.reputation.site import counted_site
 
 if TYPE_CHECKING:
@@ -324,8 +325,9 @@ class RequestMetering(BatchPublisher):
     ) -> list[MetricDelta]:
         """The pending deltas one request or transfer counts on: its project, and its tunnel device when it came through one.
 
-        Its proxy, connector and destination host only while the proxy is in the routing snapshot, since a proxy
-        deleted meanwhile has nothing to count on. The project's and connector's keep the latency by step.
+        Its proxy, connector, destination host and each of the proxy's tags only while the proxy is in the routing
+        snapshot, since a proxy deleted meanwhile has nothing to count on. The project's and connector's keep the
+        latency by step.
         """
         window = self._windows
         deltas: list[MetricDelta] = [window.projects.setdefault(project_id, StepMetricDelta())]
@@ -336,6 +338,11 @@ class RequestMetering(BatchPublisher):
             host = normalize_host(target_host) if self._host_metrics else None
             if host is not None:
                 deltas.append(window.hosts.setdefault((project_id, connector_id, host), MetricDelta()))
+            proxy = self._router.snapshot.proxy(proxy_id)
+            if proxy is not None and proxy.tags:
+                # As the API keeps tags since they key stats: a row stored before that may hold "ops " or "".
+                for tag in clean_tags(proxy.tags):
+                    deltas.append(window.tags.setdefault((project_id, connector_id, tag), MetricDelta()))
         if peer_id is not None:
             deltas.append(window.tunnel_peers.setdefault(peer_id, TunnelPeerMetricDelta()))
         return deltas
@@ -404,7 +411,7 @@ class RequestMetering(BatchPublisher):
     # --- Publishing ---------------------------------------------------------------------
 
     def _windowed(self) -> int:
-        """Entries the window holds: one per entity, host row and demand count."""
+        """Entries the window holds: one per entity, host and tag row, and demand count."""
         return len(self._windows) + len(self._demand)
 
     def _cut(self, redis_client: RedisClient) -> Sequence[BatchPart]:

@@ -62,7 +62,7 @@ def _count_device(
         async with runtime.session_factory() as session:
             await MetricsRepository(session).upsert_totals(TUNNEL_PEER_WINDOWS, {peer_id: flushed})
             await session.commit()
-        key = TUNNEL_PEER_METRICS_KEY.format(peer_id=peer_id)
+        key = TUNNEL_PEER_METRICS_KEY.format(id=peer_id)
         await runtime.redis_client.client.hset(key, mapping=window.to_dict())
 
     on_app_loop(client, count)

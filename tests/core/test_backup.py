@@ -93,6 +93,7 @@ def _sample_payload() -> dict:
         "proxy_metrics": [],
         "project_metrics": [],
         "host_metrics": [{"project_id": "p1", "connector_id": "c1", "host": "example.com", "request_count": 2}],
+        "tag_metrics": [{"project_id": "p1", "connector_id": "c1", "tag": "eu", "request_count": 2}],
         "failure_metrics": [{"project_id": "p1", "kind": "upstream_timeout", "failure_count": 3}],
         "openvpn_settings": [{"id": "default", "ca_cert": "-----BEGIN CERTIFICATE-----"}],
         "openvpn_peers": [{"id": "o1", "project_id": "p1", "name": "laptop"}],
@@ -123,6 +124,7 @@ class TestCryptoRoundTrip:
         assert out.projects == payload["projects"]
         # A collection the payload model does not name would be dropped here, silently.
         assert out.host_metrics == payload["host_metrics"]
+        assert out.tag_metrics == payload["tag_metrics"]
         assert out.failure_metrics == payload["failure_metrics"]
         assert out.openvpn_settings == payload["openvpn_settings"]
         assert out.openvpn_peers == payload["openvpn_peers"]

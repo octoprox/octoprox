@@ -33,7 +33,7 @@ from api.db.redis import (
     QUARANTINE_KEY,
     RedisClient,
 )
-from api.db.repository import MetricsRepository
+from api.db.repository import HostMetricsRepository, MetricsRepository, TagMetricsRepository
 from api.db.session import SessionFactory
 from api.models.proxy import Proxy, ProxyProtocol, ProxyStatus
 from api.strategies import STRATEGY_NAMES
@@ -799,6 +799,58 @@ class TestHostMetricsEndpoints:
         assert viewer_client.get("/api/v1/projects/nope/metrics/hosts/history").status_code == 404
 
 
+class TestTagMetricsEndpoints:
+    """Stats by tag: a project's traffic by proxy tag and connector."""
+
+    def test_empty_project(self, authenticated_client: TestClient, created_project: dict[str, Any]) -> None:
+        metrics = f"/api/v1/projects/{created_project['id']}/metrics"
+
+        data = authenticated_client.get(f"{metrics}/tags").json()
+        history = authenticated_client.get(f"{metrics}/tags/history").json()
+
+        assert (data["tags"], data["totals"]["tag_count"], data["range"]) == ([], 0, "24h")
+        assert (history["series"], history["bucket_seconds"], history["overflow_tag"]) == ([], 900, "")
+
+    def test_tags_with_totals_shares_split_and_history(
+        self, authenticated_client: TestClient, created_project: dict[str, Any], created_connector: dict[str, Any],
+    ) -> None:
+        project_id, connector_id = created_project["id"], created_connector["id"]
+        on_app_loop(authenticated_client, _save_tag_history, api_runtime(authenticated_client).session_factory,
+                    project_id, connector_id)
+        metrics = f"/api/v1/projects/{project_id}/metrics"
+
+        data = authenticated_client.get(f"{metrics}/tags", params={"range": "1h"}).json()
+        searched = authenticated_client.get(f"{metrics}/tags", params={"range": "1h", "search": "OPS"}).json()
+        top = authenticated_client.get(f"{metrics}/tags/history", params={"range": "1h", "top": 1}).json()
+        named = authenticated_client.get(
+            f"{metrics}/tags/history", params=[("range", "1h"), ("tag", " team:ops "), ("tag", "quiet")],
+        ).json()
+
+        assert [(t["tag"], t["request_count"], t["request_share"]) for t in data["tags"]] == [
+            ("kameleon", 6, 75.0), ("team:ops", 2, 25.0),
+        ]
+        assert data["tags"][0]["connectors"][0]["connector_id"] == connector_id
+        assert (data["totals"]["tag_count"], data["totals"]["request_count"]) == (2, 8)
+        assert [t["tag"] for t in searched["tags"]] == ["team:ops"]
+        # The rest is folded into the empty tag, which no tag is.
+        assert [(s["tag"], s["points"][0]["request_count"]) for s in top["series"]] == [("kameleon", 6), ("", 2)]
+        assert [(s["tag"], s["points"][0]["request_count"]) for s in named["series"]] == [
+            ("team:ops", 2), ("quiet", 0), ("", 6),
+        ]
+
+    def test_errors(self, authenticated_client: TestClient, created_project: dict[str, Any]) -> None:
+        for path in ("tags", "tags/history"):
+            assert authenticated_client.get(f"/api/v1/projects/nope/metrics/{path}").status_code == 404
+            assert authenticated_client.get(
+                f"/api/v1/projects/{created_project['id']}/metrics/{path}", params={"connector_id": "nope"},
+            ).status_code == 404
+
+    def test_viewer_can_read(self, viewer_client: TestClient) -> None:
+        # Read-only, so a viewer gets past the role check (and then a 404 for a project that is not there).
+        for path in ("tags", "tags/history"):
+            assert viewer_client.get(f"/api/v1/projects/nope/metrics/{path}").status_code == 404
+
+
 class TestHostMetricsSetting:
     """The Hosts page tells whether per-host counting is on, as this install was started with it."""
 
@@ -894,7 +946,7 @@ async def _flush_project_totals(session_factory: SessionFactory, project_id: str
 
 async def _write_project_window(redis_client: RedisClient, project_id: str, delta: MetricDelta) -> None:
     """The project's metrics window as gateways leave it in Redis, not flushed yet."""
-    await redis_client.client.hset(PROJECT_METRICS_KEY.format(project_id=project_id), mapping=delta.to_dict())
+    await redis_client.client.hset(PROJECT_METRICS_KEY.format(id=project_id), mapping=delta.to_dict())
 
 
 async def _save_project_history(session_factory: SessionFactory, project_id: str, delta: MetricDelta) -> None:
@@ -929,11 +981,20 @@ async def _save_aged_project_history(session_factory: SessionFactory, project_id
         await session.commit()
 
 
+async def _save_tag_history(session_factory: SessionFactory, project_id: str, connector_id: str) -> None:
+    """Tag history rows for two tags this hour, as a worker's metrics flush writes them."""
+    async with session_factory() as session:
+        await TagMetricsRepository(session).save_snapshots({
+            (project_id, connector_id, "kameleon"): MetricDelta(request_count=6, success_count=6, bytes_received=600),
+            (project_id, connector_id, "team:ops"): MetricDelta(request_count=2, success_count=2, bytes_received=200),
+        })
+        await session.commit()
+
+
 async def _save_host_history(session_factory: SessionFactory, project_id: str, connector_id: str) -> None:
     """Host history rows for two hosts this hour, one row for a connector that is gone, and one ten days old."""
     async with session_factory() as session:
-        repo = MetricsRepository(session)
-        dropped = await repo.save_host_metrics_snapshots({
+        dropped = await HostMetricsRepository(session).save_snapshots({
             (project_id, connector_id, "shop.example.com"): MetricDelta(
                 request_count=6, success_count=5, failure_count=1, latency_sum_ms=500, bytes_sent=100, bytes_received=900,
             ),

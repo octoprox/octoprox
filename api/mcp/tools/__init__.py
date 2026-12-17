@@ -14,6 +14,7 @@ from api.mcp.tools.overview import OVERVIEW
 from api.mcp.tools.proxies import PROXIES, UNQUARANTINE
 from api.mcp.tools.site import SITE
 from api.mcp.tools.spec import ToolSpec
+from api.mcp.tools.tags import TAGS
 from api.mcp.tools.targets import TARGETS
 from api.models.mcp_catalogue import MCP_TOOLS
 
@@ -27,6 +28,7 @@ _BY_TOOL = {
         IP,
         OVERVIEW,
         SITE,
+        TAGS,
         TARGETS,
         REPORT_EXITS,
         MUTE,

@@ -2427,6 +2427,60 @@ export const fetchProjectHostHistory = async (
   return response.data
 }
 
+// Stats by tag: a project's traffic by proxy tag and connector. A request through a proxy counts on each of its tags.
+
+export interface TagMetrics extends Omit<HostMetrics, 'host'> {
+  tag: string
+}
+
+export interface TagsTotals extends Omit<HostsTotals, 'host_count'> {
+  tag_count: number
+}
+
+export interface TagsResponse {
+  range: HostsRange
+  since: string
+  /** How many tags the response holds at most; totals.tag_count says how many matched. */
+  limit: number
+  totals: TagsTotals
+  connectors: HostsConnector[]
+  tags: TagMetrics[]
+}
+
+export interface TagSeries {
+  tag: string
+  points: HostSeriesPoint[]
+}
+
+export interface TagsHistoryResponse {
+  range: HostsRange
+  since: string
+  bucket_seconds: number
+  /** The series every other tag is folded into: empty, which no tag is. */
+  overflow_tag: string
+  /** Busiest first; the remainder of the tags last under overflow_tag. Every series has every bucket. */
+  series: TagSeries[]
+}
+
+export const fetchProjectTagMetrics = async (projectId: string, query: HostsQuery): Promise<TagsResponse> => {
+  const params: Record<string, string | number> = { range: query.range }
+  if (query.connectorId) params.connector_id = query.connectorId
+  if (query.search) params.search = query.search
+  if (query.limit) params.limit = query.limit
+  const response = await api.get(`/projects/${projectId}/metrics/tags`, { params })
+  return response.data
+}
+
+export const fetchProjectTagHistory = async (
+  projectId: string, query: { range: HostsRange; connectorId?: string | null; top?: number },
+): Promise<TagsHistoryResponse> => {
+  const params: Record<string, string | number> = { range: query.range }
+  if (query.connectorId) params.connector_id = query.connectorId
+  if (query.top) params.top = query.top
+  const response = await api.get(`/projects/${projectId}/metrics/tags/history`, { params })
+  return response.data
+}
+
 // Project-scoped Credential API functions
 export const fetchProjectCredentials = async (projectId: string): Promise<CredentialListResponse> => {
   const response = await api.get(`/projects/${projectId}/credentials`)

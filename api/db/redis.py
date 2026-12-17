@@ -31,12 +31,12 @@ from api.core import utc_now
 from api.core.logging import error_text
 from api.core.roles import JobKind
 from api.core.stats import (
+    BreakdownKey,
     DemandCountKey,
     FailureCount,
     FailureCountKey,
     FailureExample,
     FailureKind,
-    HostKey,
     MetricDelta,
     RequestCount,
     SitePlaceKey,
@@ -61,18 +61,23 @@ KEY_PREFIX = "o6:"
 
 # Redis key formats. Keep all of them in this module so the global layout is
 # auditable from one place.
-PROXY_METRICS_KEY = KEY_PREFIX + "proxy:metrics:{proxy_id}"
-PROJECT_METRICS_KEY = KEY_PREFIX + "project:metrics:{project_id}"
-CONNECTOR_METRICS_KEY = KEY_PREFIX + "connector:metrics:{connector_id}"
+PROXY_METRICS_KEY = KEY_PREFIX + "proxy:metrics:{id}"
+PROJECT_METRICS_KEY = KEY_PREFIX + "project:metrics:{id}"
+CONNECTOR_METRICS_KEY = KEY_PREFIX + "connector:metrics:{id}"
 # Per tunnel device (any protocol), the fourth hash in the metrics pipeline;
 # carries the two name-resolution counters as well (TunnelPeerMetricDelta).
-TUNNEL_PEER_METRICS_KEY = KEY_PREFIX + "tunnel_peer:metrics:{peer_id}"
+TUNNEL_PEER_METRICS_KEY = KEY_PREFIX + "tunnel_peer:metrics:{id}"
 # Per destination host under one connector of one project, the fifth hash in
 # the metrics pipeline (the Hosts page). The host is the last segment so a
 # bracketed IPv6 literal's colons do not break the key apart; the two ids
 # before it are UUIDs and never contain a colon.
 HOST_METRICS_PREFIX = KEY_PREFIX + "host:metrics:"
-HOST_METRICS_KEY = HOST_METRICS_PREFIX + "{project_id}:{connector_id}:{host}"
+HOST_METRICS_KEY = HOST_METRICS_PREFIX + "{project_id}:{connector_id}:{name}"
+# Per proxy tag under one connector of one project (stats by tag): a request
+# through a proxy counts on each of its tags. The tag comes last, so a colon in
+# it does not break the key apart.
+TAG_METRICS_PREFIX = KEY_PREFIX + "tag:metrics:"
+TAG_METRICS_KEY = TAG_METRICS_PREFIX + "{project_id}:{connector_id}:{name}"
 # The proxy a sticky session is bound to, per project and session id (the
 # sticky strategy), expiring with the binding.
 STICKY_BINDING_KEY = KEY_PREFIX + "sticky:{project_id}:{session_id}"
@@ -393,6 +398,7 @@ REDIS_KEY_GROUPS: tuple[tuple[str, str], ...] = (
     (_literal_prefix(CONNECTOR_METRICS_KEY), "Connector metrics"),
     (_literal_prefix(TUNNEL_PEER_METRICS_KEY), "Tunnel device metrics"),
     (HOST_METRICS_PREFIX, "Host metrics"),
+    (TAG_METRICS_PREFIX, "Tag metrics"),
     (FAILURE_METRICS_PREFIX, "Failure metrics"),
     (SITE_REQUESTS_PREFIX, "Exit reputation requests"),
     (_literal_prefix(METRICS_INDEX_KEY), "Metrics indexes"),
@@ -957,7 +963,7 @@ class EntityWindows(MetricWindowKind[str, MetricDelta]):
 
     def key(self, entity: str) -> str:
         """The key of the window of the entity with ID ``entity``."""
-        return self.prefix + entity
+        return self.key_format.format(id=entity)
 
     def entity(self, key: str) -> str | None:
         """The ID after the kind's prefix; None for a key without the prefix."""
@@ -968,16 +974,17 @@ class TotalledWindows(EntityWindows):
     """Windows of an entity that also keeps running totals for all time: a proxy, a project or a tunnel device."""
 
 
-class HostWindows(MetricWindowKind[HostKey, MetricDelta]):
-    """Windows keyed by (project_id, connector_id, host): a project's requests to one host through one connector."""
+class BreakdownWindows(MetricWindowKind[BreakdownKey, MetricDelta]):
+    """Windows keyed by (project_id, connector_id, name): a project's requests through one connector to one host, or
+    through proxies carrying one tag."""
 
-    def key(self, entity: HostKey) -> str:
-        """The key of the window of ``entity``."""
-        project_id, connector_id, host = entity
-        return self.key_format.format(project_id=project_id, connector_id=connector_id, host=host)
+    def key(self, entity: BreakdownKey) -> str:
+        """The key of the window of ``entity``: the name last, so a colon in it is kept whole."""
+        project_id, connector_id, name = entity
+        return self.key_format.format(project_id=project_id, connector_id=connector_id, name=name)
 
-    def entity(self, key: str) -> HostKey | None:
-        """(project_id, connector_id, host) from ``key``; None for a key without all three."""
+    def entity(self, key: str) -> BreakdownKey | None:
+        """(project_id, connector_id, name) from ``key``; None for a key without all three."""
         if not key.startswith(self.prefix):
             return None
         parts = key.removeprefix(self.prefix).split(":", 2)
@@ -1056,7 +1063,8 @@ PROXY_WINDOWS = TotalledWindows("proxy", PROXY_METRICS_KEY, MetricDelta)
 PROJECT_WINDOWS = TotalledWindows("project", PROJECT_METRICS_KEY, StepMetricDelta)
 CONNECTOR_WINDOWS = EntityWindows("connector", CONNECTOR_METRICS_KEY, StepMetricDelta)
 TUNNEL_PEER_WINDOWS = TotalledWindows("tunnel_peer", TUNNEL_PEER_METRICS_KEY, TunnelPeerMetricDelta)
-HOST_WINDOWS = HostWindows("host", HOST_METRICS_KEY, MetricDelta)
+HOST_WINDOWS = BreakdownWindows("host", HOST_METRICS_KEY, MetricDelta)
+TAG_WINDOWS = BreakdownWindows("tag", TAG_METRICS_KEY, MetricDelta)
 FAILURE_WINDOWS = FailureWindows("failure", FAILURE_METRICS_KEY, FailureCount)
 SITE_REQUEST_WINDOWS = SiteRequestWindows("site_requests", SITE_REQUESTS_KEY, RequestCount)
 METRIC_WINDOW_KINDS: tuple[MetricWindowKind[Any, Any], ...] = (
@@ -1065,6 +1073,7 @@ METRIC_WINDOW_KINDS: tuple[MetricWindowKind[Any, Any], ...] = (
     CONNECTOR_WINDOWS,
     TUNNEL_PEER_WINDOWS,
     HOST_WINDOWS,
+    TAG_WINDOWS,
     FAILURE_WINDOWS,
     SITE_REQUEST_WINDOWS,
 )
@@ -1085,7 +1094,9 @@ class MetricWindows:
     connectors: dict[str, StepMetricDelta] = field(default_factory=dict)
     tunnel_peers: dict[str, TunnelPeerMetricDelta] = field(default_factory=dict)
     # Keyed by (project_id, connector_id, host).
-    hosts: dict[HostKey, MetricDelta] = field(default_factory=dict)
+    hosts: dict[BreakdownKey, MetricDelta] = field(default_factory=dict)
+    # Keyed by (project_id, connector_id, tag).
+    tags: dict[BreakdownKey, MetricDelta] = field(default_factory=dict)
     failures: dict[FailureCountKey, FailureCount] = field(default_factory=dict)
     # Keyed by (project_id, connector_id, site, place): exit reputation's requests through dynamic connectors, and the
     # reports on every connector.
@@ -1119,6 +1130,7 @@ class MetricWindows:
             (CONNECTOR_WINDOWS, self.connectors),
             (TUNNEL_PEER_WINDOWS, self.tunnel_peers),
             (HOST_WINDOWS, self.hosts),
+            (TAG_WINDOWS, self.tags),
             (FAILURE_WINDOWS, self.failures),
             (SITE_REQUEST_WINDOWS, self.site_requests),
         )

@@ -37,6 +37,7 @@ DIAGNOSE = McpTool("octoprox_diagnose_project", "Diagnose a project", UserRole.V
 FAILURES = McpTool("octoprox_failures", "Failure examples", UserRole.VIEWER)
 CONNECTORS = McpTool("octoprox_connectors", "Connectors and cost", UserRole.VIEWER)
 PROXIES = McpTool("octoprox_proxies", "List proxies", UserRole.VIEWER)
+TAGS = McpTool("octoprox_tags", "Traffic by tag", UserRole.VIEWER)
 SITE = McpTool("octoprox_site", "One site's traffic", UserRole.VIEWER)
 TARGETS = McpTool("octoprox_targets", "Where requests can go", UserRole.VIEWER)
 IP = McpTool("octoprox_ip", "Exit IP lookup", UserRole.VIEWER)
@@ -63,6 +64,7 @@ MCP_TOOLS: tuple[McpTool, ...] = (
     FAILURES,
     CONNECTORS,
     PROXIES,
+    TAGS,
     SITE,
     TARGETS,
     IP,

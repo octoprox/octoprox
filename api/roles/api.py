@@ -66,6 +66,7 @@ from api.services.read_model import RuntimeView
 from api.services.releases import ReleaseService
 from api.services.system import SystemService
 from api.services.system_settings import SystemSettingsService
+from api.services.tags import TagMetricsService
 from api.services.traffic_split import TrafficSplitService
 from api.services.users import UserService
 from api.sso import SsoFlow
@@ -171,12 +172,13 @@ class ApiRuntime(RoleRuntime):
         # Exit reputation: the exit IPs view, and one site across its places for the Reputation tab and the project form.
         self.exit_ip_service = ExitIpService(session_factory)
         self.site_reputation_service = SiteReputationService(session_factory, preview=self.preview)
-        # The metrics pages: the pool and counters, the traffic split, the Hosts page and the failure log.
+        # The metrics pages: the pool and counters, the traffic split, the Hosts page, stats by tag and the failure log.
         self.metrics_service = MetricsService(
             session_factory, views=self.runtime_view, default_strategy=settings.default_strategy
         )
         self.traffic_split_service = TrafficSplitService(session_factory, preview=self.preview)
         self.host_metrics_service = HostMetricsService(session_factory, enabled=settings.host_metrics_enabled)
+        self.tag_metrics_service = TagMetricsService(session_factory)
         self.failure_log_service = FailureLogService(
             session_factory,
             redis_client,

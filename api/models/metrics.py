@@ -49,12 +49,15 @@ HOST_HISTORY_BUCKETS: dict[str, int] = {
     "30d": 3600 * 6,
 }
 
-# Most hosts one page of the Hosts table holds: enough to scroll through, few
-# enough that one answer stays small; search reaches the rest.
-MAX_HOSTS_PER_PAGE = 500
-# Most hosts the chart gives a series of their own; every other host is folded
-# into one more. Past a dozen stacked series no chart stays readable.
-MAX_HOST_SERIES = 12
+# Most hosts or tags one page of their table holds: enough to scroll through,
+# few enough that one answer stays small; search reaches the rest.
+MAX_BREAKDOWN_ROWS = 500
+# Most hosts or tags the chart gives a series of their own; every other one is
+# folded into one more. Past a dozen stacked series no chart stays readable.
+MAX_BREAKDOWN_SERIES = 12
+# The series the tags chart folds every other tag into: empty, since a stored
+# tag never is (clean_tags drops empty ones).
+TAG_OVERFLOW = ""
 
 
 def whole_days(window: MetricsRange) -> int:
@@ -379,57 +382,88 @@ class TrafficSplitResponse(BaseModel):
 # Hosts: where a project's traffic goes, by destination host and connector.
 
 
-class HostConnectorMetrics(BaseModel):
-    """One connector's part of a host's traffic in the window."""
+class TrafficCounts(BaseModel):
+    """Requests, outcomes, latency and bytes over a window, or over one bucket of it."""
+
+    request_count: int
+    success_count: int
+    failure_count: int
+    avg_latency_ms: float
+    bytes_sent: int
+    bytes_received: int
+
+    @staticmethod
+    def fields_of(row: Mapping[str, Any]) -> dict[str, Any]:
+        """The counts of a history row as these fields, the latency rounded to hundredths, zero where the row has none."""
+        return {
+            "request_count": row.get("request_count", 0),
+            "success_count": row.get("success_count", 0),
+            "failure_count": row.get("failure_count", 0),
+            "avg_latency_ms": round(float(row.get("avg_latency_ms", 0.0)), 2),
+            "bytes_sent": row.get("bytes_sent", 0),
+            "bytes_received": row.get("bytes_received", 0),
+        }
+
+
+class ConnectorTraffic(TrafficCounts):
+    """One connector's part of a host's or a tag's traffic in the window."""
 
     connector_id: str
     # None when the connector was deleted after the rows were written (they
     # cascade with it, so this is a flush-window race, not a lasting state).
     name: str | None = None
     credential_type: str | None = None
-    request_count: int
-    success_count: int
-    failure_count: int
-    avg_latency_ms: float
-    bytes_sent: int
-    bytes_received: int
 
 
-class HostMetrics(BaseModel):
-    """A destination host's traffic in the window, in total and per connector."""
+class HostConnectorMetrics(ConnectorTraffic):
+    """One connector's part of a host's traffic in the window."""
 
-    host: str
-    request_count: int
-    success_count: int
-    failure_count: int
-    avg_latency_ms: float
-    bytes_sent: int
-    bytes_received: int
+
+class BreakdownTraffic(TrafficCounts):
+    """A host's or a tag's traffic in the window and its share of the window's."""
+
     # Share of the window's requests and bytes (both directions), 0-100.
     request_share: float
     bytes_share: float
+
+
+class HostMetrics(BreakdownTraffic):
+    """A destination host's traffic in the window, in total and per connector."""
+
+    host: str
     connectors: list[HostConnectorMetrics]
 
 
-class HostsTotals(BaseModel):
+class TagMetrics(BreakdownTraffic):
+    """A proxy tag's traffic in the window, in total and per connector."""
+
+    tag: str
+    connectors: list[ConnectorTraffic]
+
+
+class HostsTotals(TrafficCounts):
     """The window's totals over every host that matched."""
 
     host_count: int
-    request_count: int
-    success_count: int
-    failure_count: int
-    avg_latency_ms: float
-    bytes_sent: int
-    bytes_received: int
 
 
-class HostsConnector(BaseModel):
+class TagsTotals(TrafficCounts):
+    """The window's totals over every tag that matched; a request through a proxy with two tags counts in both."""
+
+    tag_count: int
+
+
+class BreakdownConnector(BaseModel):
     """A connector of the project, for the filter and the legend."""
 
     connector_id: str
     name: str
     credential_type: str
     enabled: bool
+
+
+class HostsConnector(BreakdownConnector):
+    """A connector of the project, for the Hosts filter and legend."""
 
 
 class HostsResponse(BaseModel):
@@ -454,16 +488,27 @@ class HostsResponse(BaseModel):
         return next((host for host in self.hosts if host.host.casefold() == wanted), None)
 
 
-class HostSeriesPoint(BaseModel):
-    """One bucket of one host's series."""
+class TagsResponse(BaseModel):
+    """A project's traffic by proxy tag in the window, busiest first."""
+
+    range: str
+    since: datetime
+    # How many tags the response holds at most; ``totals.tag_count`` says how
+    # many matched. Search to reach the rest.
+    limit: int
+    totals: TagsTotals
+    connectors: list[BreakdownConnector]
+    tags: list[TagMetrics]
+
+
+class BreakdownPoint(TrafficCounts):
+    """One bucket of one host's or tag's series."""
 
     timestamp: datetime
-    request_count: int
-    success_count: int
-    failure_count: int
-    avg_latency_ms: float
-    bytes_sent: int
-    bytes_received: int
+
+
+class HostSeriesPoint(BreakdownPoint):
+    """One bucket of one host's series."""
 
 
 class HostSeries(BaseModel):
@@ -471,6 +516,13 @@ class HostSeries(BaseModel):
 
     host: str
     points: list[HostSeriesPoint]
+
+
+class TagSeries(BaseModel):
+    """One tag's traffic over time."""
+
+    tag: str
+    points: list[BreakdownPoint]
 
 
 class HostsHistoryResponse(BaseModel):
@@ -481,3 +533,14 @@ class HostsHistoryResponse(BaseModel):
     bucket_seconds: int
     overflow_host: str = HOST_OVERFLOW
     series: list[HostSeries]
+
+
+class TagsHistoryResponse(BaseModel):
+    """The busiest tags of the window over time, with the rest folded into one series."""
+
+    range: str
+    since: datetime
+    bucket_seconds: int
+    # The series every other tag is folded into: empty, which no tag is.
+    overflow_tag: str = TAG_OVERFLOW
+    series: list[TagSeries]

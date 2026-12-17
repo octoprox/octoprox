@@ -179,9 +179,9 @@ class TestWindows:
     @pytest.mark.parametrize(
         ("kind", "key"),
         [
-            (PROXY_WINDOWS, PROXY_METRICS_KEY.format(proxy_id="entity-1")),
-            (PROJECT_WINDOWS, PROJECT_METRICS_KEY.format(project_id="entity-1")),
-            (CONNECTOR_WINDOWS, CONNECTOR_METRICS_KEY.format(connector_id="entity-1")),
+            (PROXY_WINDOWS, PROXY_METRICS_KEY.format(id="entity-1")),
+            (PROJECT_WINDOWS, PROJECT_METRICS_KEY.format(id="entity-1")),
+            (CONNECTOR_WINDOWS, CONNECTOR_METRICS_KEY.format(id="entity-1")),
         ],
         ids=["proxy", "project", "connector"],
     )
@@ -200,7 +200,7 @@ class TestWindows:
         self, reader: RuntimeStateReader, redis_client: RedisClient
     ) -> None:
         delta = TunnelPeerMetricDelta(request_count=3, success_count=3, by_address=2, encrypted_dns_blocked=1)
-        await write_window(redis_client, TUNNEL_PEER_METRICS_KEY.format(peer_id="device-1"), delta)
+        await write_window(redis_client, TUNNEL_PEER_METRICS_KEY.format(id="device-1"), delta)
 
         windows = await reader.windows(TUNNEL_PEER_WINDOWS, ["device-1"])
 
@@ -208,6 +208,6 @@ class TestWindows:
         assert isinstance(windows["device-1"], TunnelPeerMetricDelta)
 
     async def test_an_unreadable_window_is_skipped(self, reader: RuntimeStateReader, redis_client: RedisClient) -> None:
-        await redis_client.client.hset(PROXY_METRICS_KEY.format(proxy_id="proxy-a"), mapping={"request_count": "lots"})
+        await redis_client.client.hset(PROXY_METRICS_KEY.format(id="proxy-a"), mapping={"request_count": "lots"})
 
         assert await reader.windows(PROXY_WINDOWS, ["proxy-a"]) == {}

@@ -69,6 +69,7 @@ from api.db.models import (
     ProxyMetricsModel,
     ProxyModel,
     SystemSettingsModel,
+    TagMetricsModel,
     TunnelPeerMetricsModel,
     UserModel,
     WireGuardPeerModel,
@@ -238,6 +239,7 @@ _ENTITY_SPECS: tuple[_EntitySpec, ...] = (
     _EntitySpec("project_metrics", ProjectMetricsModel, is_metric=True, preserve_id=False),
     _EntitySpec("connector_metrics", ConnectorMetricsModel, is_metric=True, preserve_id=False),
     _EntitySpec("host_metrics", HostMetricsModel, is_metric=True, preserve_id=False),
+    _EntitySpec("tag_metrics", TagMetricsModel, is_metric=True, preserve_id=False),
     _EntitySpec("failure_metrics", FailureMetricsModel, is_metric=True, preserve_id=False),
     # A project's alerts are history: they ride the metrics flag, and the wipe takes them with their projects. Their
     # ids are uuids that clash with nothing once wiped; an open one is refreshed or resolved by the next check.

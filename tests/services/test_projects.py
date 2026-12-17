@@ -372,7 +372,7 @@ class TestDelete:
         ]
         for key in owned:
             await redis_client.client.set(key, "x")
-        window = PROJECT_METRICS_KEY.format(project_id=project.id)
+        window = PROJECT_METRICS_KEY.format(id=project.id)
         await redis_client.client.hset(window, mapping=MetricDelta(request_count=1).to_dict())
 
         await project_service.delete(project.id, actor)

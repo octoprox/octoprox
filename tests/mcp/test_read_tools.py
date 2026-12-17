@@ -25,7 +25,12 @@ from api.core.roles import Role
 from api.core.stats import MetricDelta
 from api.db.models import FailureMetricsModel, ProjectMetricsModel
 from api.db.redis import QUARANTINE_KEY
-from api.db.repository import MetricsRepository, ProxyRepository
+from api.db.repository import (
+    HostMetricsRepository,
+    MetricsRepository,
+    ProxyRepository,
+    TagMetricsRepository,
+)
 from api.db.session import SessionFactory
 from api.models.proxy import Proxy, ProxyStatus
 from api.reputation.record import ExitIpKey, ReportCounts
@@ -631,6 +636,26 @@ class TestProxiesTool:
                 proxy.id for proxy in alphas + betas
             }
 
+    def test_tags_list_only_the_proxies_carrying_every_one(
+        self, async_client: TestClient, auth_headers: dict[str, str], tokens: Tokens
+    ) -> None:
+        project = _project(async_client, auth_headers, "shop")
+        pool = _connector(async_client, project["id"], "Pool")
+        both, ops, other = (
+            Proxy(host=f"10.0.2.{n}", port=8080, connector_id=pool.id, tags=tags)
+            for n, tags in enumerate((["ops", "eu"], ["ops"], ["Ops"]))
+        )
+        _add(async_client, both, ops, other)
+        mcp = McpClient(async_client, tokens.viewer)
+
+        tagged = _answer(mcp, "octoprox_proxies", {"project": "shop", "tags": [" ops "]})
+        every = _answer(mcp, "octoprox_proxies", {"project": "shop", "tags": ["ops", "eu"]})
+        paged = _answer(mcp, "octoprox_proxies", {"project": "shop", "tags": ["ops"], "page_size": 1})
+
+        assert (tagged["total"], {row["id"] for row in tagged["proxies"]}) == (2, {both.id, ops.id})
+        assert [(row["id"], row["tags"]) for row in every["proxies"]] == [(both.id, ["ops", "eu"])]
+        assert (paged["total"], paged["listed"], paged["next_after"] is not None) == (2, 1, True)
+
     def test_withholds_credentials_and_the_location_record(
         self, asking: Asking, pools: tuple[list[Proxy], list[Proxy]]
     ) -> None:
@@ -656,7 +681,7 @@ class TestSiteTool:
 
         async def write(sessions: SessionFactory) -> None:
             async with sessions() as session:
-                await MetricsRepository(session).save_host_metrics_snapshots(
+                await HostMetricsRepository(session).save_snapshots(
                     {
                         (project["id"], pool.id, "shop.example"): MetricDelta(
                             request_count=6, success_count=4, failure_count=2
@@ -726,6 +751,72 @@ class TestSiteTool:
             ["reputation_sites", "sites", "places", "proxy", "steps"],
             ["brd.superproxy.io"],
         )
+
+
+class TestTagsTool:
+    @pytest.fixture
+    def tagged(self, async_client: TestClient, auth_headers: dict[str, str]) -> dict[str, Any]:
+        """Traffic through two connectors by tag: ops on both, eu on Alpha only, and a tag a user wrote over lines."""
+        project = _project(async_client, auth_headers, "shop")
+        alpha = _connector(async_client, project["id"], "Alpha")
+        beta = _connector(async_client, project["id"], "Beta")
+
+        async def write(sessions: SessionFactory) -> None:
+            async with sessions() as session:
+                await TagMetricsRepository(session).save_snapshots(
+                    {
+                        (project["id"], alpha.id, "ops"): MetricDelta(
+                            request_count=6, success_count=5, failure_count=1
+                        ),
+                        (project["id"], beta.id, "ops"): MetricDelta(
+                            request_count=4, success_count=4
+                        ),
+                        (project["id"], alpha.id, "eu"): MetricDelta(
+                            request_count=3, success_count=3
+                        ),
+                        (project["id"], alpha.id, VENDOR_ERROR): MetricDelta(
+                            request_count=1, success_count=1
+                        ),
+                    }
+                )
+                await session.commit()
+
+        _seed(async_client, write)
+        return project
+
+    def test_the_tags_busiest_first_with_each_connector_s_part(
+        self, async_client: TestClient, tokens: Tokens, tagged: dict[str, Any]
+    ) -> None:
+        mcp = McpClient(async_client, tokens.viewer, MODERN)
+
+        found = _answer(mcp, "octoprox_tags", {"project": "shop"})
+
+        assert (found["range"], found["totals"]["tag_count"], found["totals"]["request_count"]) == (
+            "24h",
+            3,
+            14,
+        )
+        ops, eu, written = found["tags"]
+        assert (ops["tag"], ops["request_count"], ops["failure_count"]) == ("ops", 10, 1)
+        assert sorted((part["name"], part["request_count"]) for part in ops["connectors"]) == [
+            ("Alpha", 6),
+            ("Beta", 4),
+        ]
+        assert (eu["tag"], [part["name"] for part in eu["connectors"]]) == ("eu", ["Alpha"])
+        _assert_third_party(written["tag"])
+
+    def test_search_a_connector_and_a_limit_narrow_it(
+        self, async_client: TestClient, tokens: Tokens, tagged: dict[str, Any]
+    ) -> None:
+        mcp = McpClient(async_client, tokens.viewer)
+
+        searched = _answer(mcp, "octoprox_tags", {"project": "shop", "search": "EU"})
+        beta = _answer(mcp, "octoprox_tags", {"project": "shop", "connector": "beta"})
+        first = _answer(mcp, "octoprox_tags", {"project": "shop", "limit": 1})
+
+        assert [tag["tag"] for tag in searched["tags"]] == ["eu"]
+        assert [(tag["tag"], tag["request_count"]) for tag in beta["tags"]] == [("ops", 4)]
+        assert ([tag["tag"] for tag in first["tags"]], first["totals"]["tag_count"]) == (["ops"], 3)
 
 
 class TestTargetsTool:

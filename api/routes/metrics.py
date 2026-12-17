@@ -1,7 +1,7 @@
 # Copyright 2026 Octoprox Authors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Project metrics endpoints on the api role: pool, counters, scaling, history, the traffic split and hosts.
+"""Project metrics endpoints on the api role: pool, counters, scaling, history, the traffic split, hosts and tags.
 
 Every number is read when asked for, the live parts from Redis: losing it shows the pool without quarantines or traffic
 blocks, the counters without the window not flushed yet and demand as none, while losing Postgres fails every route.
@@ -13,19 +13,22 @@ from fastapi import APIRouter, Query, Request, Response
 
 from api.core.telemetry import CONTENT_TYPE
 from api.models.metrics import (
-    MAX_HOST_SERIES,
-    MAX_HOSTS_PER_PAGE,
+    MAX_BREAKDOWN_ROWS,
+    MAX_BREAKDOWN_SERIES,
     HostsHistoryResponse,
     HostsResponse,
     MetricsHistoryResponse,
     MetricsRange,
     MetricsResponse,
     ScalingMetrics,
+    TagsHistoryResponse,
+    TagsResponse,
     TrafficSplitResponse,
 )
 from api.routes.common import (
     host_metrics_service_of,
     metrics_service_of,
+    tag_metrics_service_of,
     traffic_split_service_of,
 )
 
@@ -105,7 +108,7 @@ async def get_host_metrics(
     range: Annotated[MetricsRange, Query(alias="range")] = "24h",
     connector_id: str | None = Query(None, description="Only traffic carried by this connector"),
     search: str | None = Query(None, max_length=255, description="Only hosts containing this text"),
-    limit: int = Query(100, ge=1, le=MAX_HOSTS_PER_PAGE),
+    limit: int = Query(100, ge=1, le=MAX_BREAKDOWN_ROWS),
 ) -> HostsResponse:
     """The hosts a project requested in the window, busiest first, with totals and a per-connector split.
 
@@ -123,7 +126,7 @@ async def get_host_metrics_history(
     project_id: str,
     range: Annotated[MetricsRange, Query(alias="range")] = "24h",
     connector_id: str | None = Query(None, description="Only traffic carried by this connector"),
-    top: int = Query(8, ge=1, le=MAX_HOST_SERIES, description="How many hosts get a series of their own"),
+    top: int = Query(8, ge=1, le=MAX_BREAKDOWN_SERIES, description="How many hosts get a series of their own"),
     hosts: str | None = Query(
         None, max_length=4096,
         description="Comma-separated hosts to chart instead of the busiest ones",
@@ -137,3 +140,43 @@ async def get_host_metrics_history(
     return await host_metrics_service_of(request).history(
         project_id, range, connector_id=connector_id, top=top, hosts=hosts.split(",") if hosts else None
     )
+
+
+@router.get("/tags", response_model=TagsResponse)
+async def get_tag_metrics(
+    request: Request,
+    project_id: str,
+    range: Annotated[MetricsRange, Query(alias="range")] = "24h",
+    connector_id: str | None = Query(None, description="Only traffic carried by this connector"),
+    search: str | None = Query(None, max_length=255, description="Only tags containing this text"),
+    limit: int = Query(100, ge=1, le=MAX_BREAKDOWN_ROWS),
+) -> TagsResponse:
+    """The proxy tags a project's traffic went through in the window, busiest first, with totals and a per-connector
+    split.
+
+    A request through a proxy counts on each of its tags, so a proxy with two tags counts in both and the tags' totals
+    can add up to more than the project's; an untagged proxy counts in none. A tag edit counts from the next routing
+    snapshot, within seconds. ``totals.tag_count`` is how many tags matched, of which at most ``limit`` are returned.
+    """
+    return await tag_metrics_service_of(request).of_project(
+        project_id, range, connector_id=connector_id, search=search, limit=limit
+    )
+
+
+@router.get("/tags/history", response_model=TagsHistoryResponse)
+async def get_tag_metrics_history(
+    request: Request,
+    project_id: str,
+    range: Annotated[MetricsRange, Query(alias="range")] = "24h",
+    connector_id: str | None = Query(None, description="Only traffic carried by this connector"),
+    top: int = Query(8, ge=1, le=MAX_BREAKDOWN_SERIES, description="How many tags get a series of their own"),
+    tag: Annotated[
+        list[str] | None, Query(description="A tag to chart instead of the busiest ones; repeat it for several")
+    ] = None,
+) -> TagsHistoryResponse:
+    """The busiest tags of the window over time: ``top`` tags (or each ``tag`` named) get a series, busiest first.
+
+    Every other tag is folded into one last series under ``overflow_tag`` (empty, which no tag is), and each series
+    carries every bucket of the window, with zeros where the tag was quiet, so they stack without gaps.
+    """
+    return await tag_metrics_service_of(request).history(project_id, range, connector_id=connector_id, top=top, tags=tag)

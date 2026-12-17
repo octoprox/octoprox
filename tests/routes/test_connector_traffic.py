@@ -308,4 +308,4 @@ async def _save_aged_history(session_factory: SessionFactory, connector_id: str)
 
 async def _write_window(redis_client: RedisClient, connector_id: str, delta: MetricDelta) -> None:
     """The connector's metrics window as gateways leave it in Redis, not flushed yet."""
-    await redis_client.client.hset(CONNECTOR_METRICS_KEY.format(connector_id=connector_id), mapping=delta.to_dict())
+    await redis_client.client.hset(CONNECTOR_METRICS_KEY.format(id=connector_id), mapping=delta.to_dict())

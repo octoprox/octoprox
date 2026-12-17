@@ -42,6 +42,7 @@ from api.db.models import (
     OAuthClientModel,
     ProjectMetricsModel,
     ProxyMetricsModel,
+    TagMetricsModel,
     TunnelPeerMetricsModel,
     UserModel,
 )
@@ -74,13 +75,14 @@ from tests.waits import until
 # Metrics flush entries, by the IDs their job stream gave them.
 FIRST, SECOND = "1760000000000-0", "1760000060000-0"
 
-# The six history tables, each with the counter its tests add up.
+# The seven history tables, each with the counter its tests add up.
 HISTORY: tuple[tuple[Any, Any], ...] = (
     (ProjectMetricsModel, ProjectMetricsModel.request_count),
     (ProxyMetricsModel, ProxyMetricsModel.request_count),
     (ConnectorMetricsModel, ConnectorMetricsModel.request_count),
     (TunnelPeerMetricsModel, TunnelPeerMetricsModel.request_count),
     (HostMetricsModel, HostMetricsModel.request_count),
+    (TagMetricsModel, TagMetricsModel.request_count),
     (FailureMetricsModel, FailureMetricsModel.failure_count),
 )
 
@@ -242,6 +244,7 @@ class TestFlush:
                 projects={project.id: requests(3, latency_ms=40.0)},
                 connectors={connector.id: requests(4)},
                 hosts={(project.id, connector.id, "example.com"): requests(5)},
+                tags={(project.id, connector.id, "eu"): requests(7), (project.id, connector.id, "team:ops"): requests(7)},
                 failures={refused: FailureCount(6)},
             ),
         )
@@ -253,6 +256,7 @@ class TestFlush:
         assert await summed(sessions, ProjectMetricsModel.avg_latency_ms) == pytest.approx(40.0)
         assert await summed(sessions, ConnectorMetricsModel.bytes_received) == 80
         assert await summed(sessions, HostMetricsModel.request_count) == 5
+        assert await summed(sessions, TagMetricsModel.request_count) == 14
         assert await summed(sessions, FailureMetricsModel.failure_count) == 6
         assert await totals(sessions, PROXY_WINDOWS, proxy.id) == {proxy.id: 2}
         assert await totals(sessions, PROJECT_WINDOWS, project.id) == {project.id: 3}
@@ -331,6 +335,7 @@ class TestFlush:
                 connectors={"gone-connector": requests(3)},
                 tunnel_peers={"gone-device": TunnelPeerMetricDelta(request_count=4)},
                 hosts={("gone-project", "gone-connector", "example.com"): requests(5)},
+                tags={("gone-project", "gone-connector", "eu"): requests(5)},
                 failures={("gone-project", None, "no_proxy_available", None): FailureCount(6)},
             ),
         )
@@ -669,7 +674,7 @@ async def waiting_for_locks(sessions: async_sessionmaker[AsyncSession]) -> int:
 
 @dataclass
 class Series:
-    """A project with one connector and one proxy: what the six history tables keep series of."""
+    """A project with one connector and one proxy: what the seven history tables keep series of."""
 
     project: Project
     connector: Connector
@@ -690,6 +695,7 @@ class Series:
             ConnectorMetricsModel(connector_id=self.connector.id, **counts),
             TunnelPeerMetricsModel(peer_id="device", protocol="wireguard", project_id=self.project.id, **counts),
             HostMetricsModel(project_id=self.project.id, connector_id=self.connector.id, host="example.com", **counts),
+            TagMetricsModel(project_id=self.project.id, connector_id=self.connector.id, tag="eu", **counts),
             FailureMetricsModel(
                 project_id=self.project.id, kind="no_proxy_available", timestamp=at, failure_count=2, granularity=granularity
             ),

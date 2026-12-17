@@ -81,6 +81,7 @@ if TYPE_CHECKING:
     from api.services.releases import ReleaseService
     from api.services.system import SystemService
     from api.services.system_settings import SystemSettingsService
+    from api.services.tags import TagMetricsService
     from api.services.traffic_split import TrafficSplitService
     from api.services.users import UserService
     from api.sso import SsoFlow
@@ -305,6 +306,11 @@ def traffic_split_service_of(request: Request) -> TrafficSplitService:
 def host_metrics_service_of(request: Request) -> HostMetricsService:
     """Where a project's traffic went, by destination host and connector (the Hosts page)."""
     return api_runtime_of(request).host_metrics_service
+
+
+def tag_metrics_service_of(request: Request) -> TagMetricsService:
+    """A project's traffic by proxy tag and connector (stats by tag)."""
+    return api_runtime_of(request).tag_metrics_service
 
 
 def failure_log_service_of(request: Request) -> FailureLogService:

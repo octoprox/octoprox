@@ -72,6 +72,8 @@ from api.db.redis import (
     SIGHTING_STREAM_KEY,
     SITE_REQUEST_WINDOWS,
     STICKY_BINDING_KEY,
+    TAG_METRICS_KEY,
+    TAG_WINDOWS,
     TRAFFIC_BLOCKED_KEY,
     TRAFFIC_PENDING_KEY,
     TUNNEL_PEER_METRICS_KEY,
@@ -179,6 +181,7 @@ EVERY_KIND = MetricWindows(
     connectors={"conn": StepMetricDelta.summed(_requests(4))},
     tunnel_peers={"dev:1": DEVICE},
     hosts={HOST: _requests(2)},
+    tags={("proj", "conn", "team:ops"): _requests(2)},
     failures={COUNT: FailureCount(2), REFUSED: FailureCount(1)},
     site_requests={
         SITE_REQUESTS: RequestCount(3, blocked=2, good=1),
@@ -212,7 +215,7 @@ class TestMetricsTake:
         staged = await redis_client.client.hgetall(_staging("1-0"))
         assert set(staged) == {key for _kind, key, _window in EVERY_KIND.keyed()}
         # Each window as metering left it, its write time included.
-        p1 = json.loads(staged[PROXY_METRICS_KEY.format(proxy_id="p1")])
+        p1 = json.loads(staged[PROXY_METRICS_KEY.format(id="p1")])
         assert (p1["request_count"], p1["latency_sum_ms"], "updated_at" in p1) == ("3", "300", True)
 
     async def test_the_live_windows_and_their_index_members_are_gone(self, redis_client: RedisClient) -> None:
@@ -226,7 +229,7 @@ class TestMetricsTake:
             assert await redis_client.client.scard(kind.index) == 0, kind.name
 
     async def test_a_member_whose_window_is_gone_leaves_its_index(self, redis_client: RedisClient) -> None:
-        gone = PROXY_METRICS_KEY.format(proxy_id="gone")
+        gone = PROXY_METRICS_KEY.format(id="gone")
         await redis_client.client.sadd(_index("proxy"), gone)
         await _meter(redis_client, MetricWindows(proxies={"p1": _requests(1)}))
 
@@ -244,7 +247,7 @@ class TestMetricsTake:
 
         await _meter(redis_client, MetricWindows(proxies={"p1": _requests(1)}))
 
-        assert await redis_client.client.smembers(_index("proxy")) == {PROXY_METRICS_KEY.format(proxy_id="p1")}
+        assert await redis_client.client.smembers(_index("proxy")) == {PROXY_METRICS_KEY.format(id="p1")}
         assert (await redis_client.take_metric_windows("2-0")).proxies == {"p1": _requests(1)}
 
     async def test_a_take_under_the_same_id_keeps_what_it_staged_and_takes_only_new_windows(
@@ -258,7 +261,7 @@ class TestMetricsTake:
         again = await redis_client.take_metric_windows("1-0")
 
         assert again.proxies == {"p1": _requests(3), "p2": _requests(2)}
-        assert await redis_client.client.smembers(_index("proxy")) == {PROXY_METRICS_KEY.format(proxy_id="p1")}
+        assert await redis_client.client.smembers(_index("proxy")) == {PROXY_METRICS_KEY.format(id="p1")}
         assert (await redis_client.take_metric_windows("2-0")).proxies == {"p1": _requests(1)}
 
     async def test_two_takes_at_once_under_two_ids_take_each_window_once(self, redis_client: RedisClient) -> None:
@@ -284,7 +287,7 @@ class TestMetricsTake:
         await redis_client.put_back_metric_windows("1-0")
 
         assert not await redis_client.client.exists(_staging("1-0"))
-        live = await redis_client.client.hgetall(PROXY_METRICS_KEY.format(proxy_id="p1"))
+        live = await redis_client.client.hgetall(PROXY_METRICS_KEY.format(id="p1"))
         assert (live["request_count"], live["latency_sum_ms"]) == ("4", "300.5")
         p1 = MetricDelta.summed(EVERY_KIND.proxies["p1"], later)
         assert await redis_client.take_metric_windows("2-0") == MetricWindows(
@@ -307,7 +310,7 @@ class TestMetricsTake:
 
         await redis_client.put_back_metric_windows("1-0")
 
-        assert "updated_at" in await redis_client.client.hkeys(PROXY_METRICS_KEY.format(proxy_id="p1"))
+        assert "updated_at" in await redis_client.client.hkeys(PROXY_METRICS_KEY.format(id="p1"))
         assert await redis_client.client.hgetall(FAILURE_WINDOWS.key(COUNT)) == {"failure_count": "2"}
 
     async def test_a_clear_deletes_the_staging_hash_and_leaves_the_live_windows_alone(
@@ -372,15 +375,15 @@ class TestMetricsTake:
 
     async def test_a_staged_window_that_cannot_be_read_is_left_out_and_logged(self, redis_client: RedisClient) -> None:
         unreadable = {
-            PROXY_METRICS_KEY.format(proxy_id="garbled"): "{not json",
-            PROXY_METRICS_KEY.format(proxy_id="lots"): json.dumps({"request_count": "lots"}),
+            PROXY_METRICS_KEY.format(id="garbled"): "{not json",
+            PROXY_METRICS_KEY.format(id="lots"): json.dumps({"request_count": "lots"}),
             KEY_PREFIX + "unheard:of": json.dumps({"request_count": "1"}),
         }
         await redis_client.client.hset(
             _staging("1-0"),
             mapping={
                 **unreadable,
-                PROXY_METRICS_KEY.format(proxy_id="good"): json.dumps({"request_count": "2"}),
+                PROXY_METRICS_KEY.format(id="good"): json.dumps({"request_count": "2"}),
                 # Nothing to write: left out without a word.
                 FAILURE_WINDOWS.key(COUNT): json.dumps({"failure_count": "0"}),
             },
@@ -786,11 +789,23 @@ class TestKeyPrefix:
 
         assert set((await redis_client.take_metric_windows("check")).tunnel_peers) == {"dev:1"}
 
+    async def test_a_tag_window_is_taken_with_its_tag_whole(self, redis_client: RedisClient) -> None:
+        """The tag is the key's last segment, so a colon in it is kept."""
+        await _meter(redis_client, MetricWindows(tags={("p1", "c1", "team:ops"): MetricDelta(request_count=1)}))
+
+        assert (await redis_client.take_metric_windows("check")).tags == {
+            ("p1", "c1", "team:ops"): MetricDelta(request_count=1),
+        }
+
 
 class TestWindowKeys:
     def test_a_host_window_s_key_reads_back_whole(self) -> None:
         """The host is the key's last segment, so an IPv6 literal keeps its colons."""
         assert HOST_WINDOWS.entity(HOST_WINDOWS.key(HOST)) == HOST
+
+    def test_a_tag_window_is_no_host_window(self) -> None:
+        tag = ("proj", "conn", "eu")
+        assert (TAG_WINDOWS.entity(TAG_WINDOWS.key(tag)), HOST_WINDOWS.entity(TAG_WINDOWS.key(tag))) == (tag, None)
 
     @pytest.mark.parametrize(
         "key",
@@ -864,6 +879,7 @@ class TestMeteringBatch:
         device.add_request(True, 10.0)
         device.by_address = 2
         host = ("proj", "conn", "example.com")
+        tag = ("proj", "conn", "eu")
 
         parts = redis_client.metering_batch(
             MetricWindows(
@@ -872,6 +888,7 @@ class TestMeteringBatch:
                 connectors={"conn": _requests(1)},
                 tunnel_peers={"dev": device},
                 hosts={host: _requests(1)},
+                tags={tag: _requests(1)},
             ),
             demand={("proj", 29433600, "r"): 3, ("proj", 29433600, "x"): 0},
             demand_ttl_seconds=600,
@@ -879,11 +896,12 @@ class TestMeteringBatch:
 
         assert await _outcomes(redis_client, parts) == [BatchOutcome.APPLIED]
         assert {kind.name: await redis_client.client.smembers(kind.index) for kind in METRIC_WINDOW_KINDS} == {
-            "proxy": {PROXY_METRICS_KEY.format(proxy_id="p1")},
-            "project": {PROJECT_METRICS_KEY.format(project_id="proj")},
-            "connector": {CONNECTOR_METRICS_KEY.format(connector_id="conn")},
-            "tunnel_peer": {TUNNEL_PEER_METRICS_KEY.format(peer_id="dev")},
-            "host": {HOST_METRICS_KEY.format(project_id="proj", connector_id="conn", host="example.com")},
+            "proxy": {PROXY_METRICS_KEY.format(id="p1")},
+            "project": {PROJECT_METRICS_KEY.format(id="proj")},
+            "connector": {CONNECTOR_METRICS_KEY.format(id="conn")},
+            "tunnel_peer": {TUNNEL_PEER_METRICS_KEY.format(id="dev")},
+            "host": {HOST_METRICS_KEY.format(project_id="proj", connector_id="conn", name="example.com")},
+            "tag": {TAG_METRICS_KEY.format(project_id="proj", connector_id="conn", name="eu")},
             "failure": set(),
             "site_requests": set(),
         }
@@ -896,6 +914,7 @@ class TestMeteringBatch:
             connectors={"conn": StepMetricDelta.summed(_requests(1))},
             tunnel_peers={"dev": device},
             hosts={host: _requests(1)},
+            tags={tag: _requests(1)},
         )
 
     async def test_windows_add_up_in_the_live_ones(self, redis_client: RedisClient) -> None:
@@ -954,7 +973,7 @@ class TestMeteringBatch:
         )
 
         assert [part.items for part in parts] == [501, 500, 203]
-        assert {CONNECTOR_METRICS_KEY.format(connector_id=f"c{i}") for i in range(3)} <= set(parts[0].keys)
+        assert {CONNECTOR_METRICS_KEY.format(id=f"c{i}") for i in range(3)} <= set(parts[0].keys)
         assert await _outcomes(redis_client, parts) == [BatchOutcome.APPLIED] * 3
         assert len((await redis_client.take_metric_windows("check")).proxies) == 1200
         # Asked for once, by the part that carried the connectors' bytes.
@@ -967,7 +986,7 @@ class TestMeteringBatch:
         parts = redis_client.metering_batch(MetricWindows(proxies={"p1": _requests(1)}, connectors=connectors), metered=connectors)
 
         assert [part.items for part in parts] == [600, 1]
-        assert {CONNECTOR_METRICS_KEY.format(connector_id=c) for c in connectors} <= set(parts[0].keys)
+        assert {CONNECTOR_METRICS_KEY.format(id=c) for c in connectors} <= set(parts[0].keys)
 
     def test_demand_needs_its_expiry_and_an_empty_window_is_no_part(self, redis_client: RedisClient) -> None:
         with pytest.raises(ValueError):
@@ -976,7 +995,7 @@ class TestMeteringBatch:
 
     async def test_a_script_that_failed_after_its_mark_is_never_applied_twice(self, redis_client: RedisClient) -> None:
         """Never twice over never lost: what it wrote before failing stays written once, and the rest is dropped."""
-        await redis_client.client.set(PROXY_METRICS_KEY.format(proxy_id="broken"), "not a hash")
+        await redis_client.client.set(PROXY_METRICS_KEY.format(id="broken"), "not a hash")
         parts = redis_client.metering_batch(MetricWindows(proxies={"ok": _requests(1), "broken": _requests(1)}))
 
         with patch("api.db.redis.logger") as log:
@@ -984,7 +1003,7 @@ class TestMeteringBatch:
         assert await _outcomes(redis_client, parts) == [BatchOutcome.REPEATED]
 
         assert log.error.call_args.args == ("Redis batch dropped: its script failed",)
-        assert await redis_client.client.hget(PROXY_METRICS_KEY.format(proxy_id="ok"), "request_count") == "1"
+        assert await redis_client.client.hget(PROXY_METRICS_KEY.format(id="ok"), "request_count") == "1"
 
 
 class TestTrafficRequests:

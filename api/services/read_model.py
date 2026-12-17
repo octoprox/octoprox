@@ -321,11 +321,12 @@ class RuntimeView:
 
     # --- Proxies ----------------------------------------------------------------------------
 
-    async def proxies(self, project_id: str) -> ProxyListView:
-        """Every proxy of a project, disabled connectors' included, in creation order."""
+    async def proxies(self, project_id: str, *, tags: Collection[str] = ()) -> ProxyListView:
+        """Every proxy of a project, disabled connectors' included, in creation order; with ``tags``, only those carrying
+        all of them."""
         now = utc_now()
         async with self._session_factory() as session:
-            rows = await ProxyRepository(session).get_by_project(project_id)
+            rows = await ProxyRepository(session).get_by_project(project_id, tags=tags)
             connectors = {c.id: c for c in await ConnectorRepository(session).get_by_project(project_id)}
             totals = await MetricsRepository(session).get_totals(PROXY_WINDOWS, [p.id for p in rows])
         views, blocked = await asyncio.gather(self._proxy_views(rows, connectors, totals, now), self._blocked_now())
@@ -338,17 +339,24 @@ class RuntimeView:
         return ProxyListView(proxies=views, healthy=healthy)
 
     async def proxy_page(
-        self, project_id: str, connector_id: str | None, after: str | None, limit: int | None
+        self,
+        project_id: str,
+        connector_id: str | None,
+        after: str | None,
+        limit: int | None,
+        *,
+        tags: Collection[str] = (),
     ) -> ProxyPage:
         """The project's proxies, or one of its connectors', in id order: the first ``limit`` after id ``after``, or
-        every one after it with no limit, with how many there are in all."""
+        every one after it with no limit, with how many there are in all; with ``tags``, only those carrying all of
+        them."""
         now = utc_now()
         async with self._session_factory() as session:
             proxies = ProxyRepository(session)
             rows = await proxies.page(
-                after, None if limit is None else limit + 1, connector_id=connector_id, project_id=project_id
+                after, None if limit is None else limit + 1, connector_id=connector_id, project_id=project_id, tags=tags
             )
-            counts = await proxies.count_by_connector(project_id, connector_id=connector_id)
+            counts = await proxies.count_by_connector(project_id, connector_id=connector_id, tags=tags)
             connectors = {c.id: c for c in await ConnectorRepository(session).get_by_project(project_id)}
             more = limit is not None and len(rows) > limit
             rows = rows[:limit] if more else rows

@@ -940,7 +940,10 @@ Proxies are the actual proxy servers managed by Octoprox.
 
 ```bash
 GET /api/v1/projects/{project_id}/proxies
+GET /api/v1/projects/{project_id}/proxies?tag=oxylabs&tag=eu
 ```
+
+Each `tag` given keeps only the proxies carrying it, so several keep the proxies carrying all of them. Tags match exactly, case included.
 
 ### Create Proxy (Static)
 
@@ -954,11 +957,14 @@ Content-Type: application/json
   "port": 3128,
   "protocol": "http",
   "username": "proxy-user",
-  "password": "proxy-pass"
+  "password": "proxy-pass",
+  "tags": ["oxylabs", "eu"]
 }
 ```
 
 **Protocols:** `http`, `https`, `socks4`, `socks5`
+
+Tags are trimmed, and an empty or repeated tag is dropped, here and on [Update Proxy](#update-proxy); case is kept, so `eu` and `EU` are two tags. A request through a proxy counts on each of its tags in [Stats by tag](#stats-by-tag).
 
 ### Upload Proxies (Bulk)
 
@@ -1266,6 +1272,86 @@ The `top` hosts by requests (1-12, default 8), or the `hosts` named (comma-separ
       ]
     },
     { "host": "(other)", "points": [ { "timestamp": "2026-10-09T10:00:00", "request_count": 31, "…": "…" } ] }
+  ]
+}
+```
+
+### Stats by tag
+
+The project's traffic in a window by proxy tag, and by the connector that carried it. A request through a proxy counts on each of its tags, so a proxy with two tags counts in both and the tags' totals can add up to more than the project's; an untagged proxy counts in none. A tag added or removed counts from the next routing snapshot, within seconds. The numbers come from the flushed tag history, so they lag live traffic by up to one flush interval.
+
+```bash
+GET /api/v1/projects/{project_id}/metrics/tags?range=24h&connector_id=…&search=oxy&limit=100
+```
+
+The parameters work as on [Hosts](#hosts), with `search` matching tags. The response has the same shape, with `tags` (each with `tag` in place of `host`) and `totals.tag_count`; there is no `overflow_host` or `enabled`, since every tag is counted.
+
+**Response:**
+```json
+{
+  "range": "24h",
+  "since": "2026-12-16T10:00:00",
+  "limit": 100,
+  "totals": {
+    "tag_count": 2,
+    "request_count": 9300,
+    "success_count": 9120,
+    "failure_count": 180,
+    "avg_latency_ms": 240.5,
+    "bytes_sent": 41000000,
+    "bytes_received": 2100000000
+  },
+  "connectors": [
+    { "connector_id": "…", "name": "Oxylabs ISP", "credential_type": "static_proxy_provider", "enabled": true }
+  ],
+  "tags": [
+    {
+      "tag": "oxylabs",
+      "request_count": 8000,
+      "success_count": 7900,
+      "failure_count": 100,
+      "avg_latency_ms": 231.0,
+      "bytes_sent": 35000000,
+      "bytes_received": 1800000000,
+      "request_share": 86.02,
+      "bytes_share": 85.73,
+      "connectors": [
+        {
+          "connector_id": "…", "name": "Oxylabs ISP", "credential_type": "static_proxy_provider",
+          "request_count": 8000, "success_count": 7900, "failure_count": 100,
+          "avg_latency_ms": 231.0, "bytes_sent": 35000000, "bytes_received": 1800000000
+        }
+      ]
+    }
+  ]
+}
+```
+
+The busiest tags over time, for a chart:
+
+```bash
+GET /api/v1/projects/{project_id}/metrics/tags/history?range=24h&top=8&connector_id=…
+GET /api/v1/projects/{project_id}/metrics/tags/history?range=24h&tag=oxylabs&tag=eu
+```
+
+As on [Hosts](#hosts), with each `tag` named (repeat it, up to 12) in place of `hosts`. Every other tag is folded into one series under `overflow_tag`, which is empty, since no tag is.
+
+**Response:**
+```json
+{
+  "range": "24h",
+  "since": "2026-12-16T10:00:00",
+  "bucket_seconds": 900,
+  "overflow_tag": "",
+  "series": [
+    {
+      "tag": "oxylabs",
+      "points": [
+        { "timestamp": "2026-12-16T10:00:00", "request_count": 120, "success_count": 118, "failure_count": 2,
+          "avg_latency_ms": 225.0, "bytes_sent": 500000, "bytes_received": 26000000 }
+      ]
+    },
+    { "tag": "", "points": [ { "timestamp": "2026-12-16T10:00:00", "request_count": 14, "…": "…" } ] }
   ]
 }
 ```

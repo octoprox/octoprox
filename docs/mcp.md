@@ -9,7 +9,7 @@ description: "Ask Claude, ChatGPT, Cursor or another AI assistant what needs att
 
 <p class="subtitle">Ask your AI assistant what is wrong with your install, why, and what it costs. Editors can also have it make a few safe changes. It acts with your role and never sees a password or other secret.</p>
 
-Octoprox serves the Model Context Protocol (MCP) at `/mcp`, so Claude, ChatGPT, Cursor, VS Code, Codex CLI, Gemini CLI and other assistants that speak MCP can read your install the way the web UI does. They read the same numbers you see: Needs attention lines, failures, traffic and cost per connector, what a site does to each connector, and where an exit IP really is. Octoprox draws no conclusions of its own; the assistant reads the lines and the numbers and explains them.
+Octoprox serves the Model Context Protocol (MCP) at `/mcp`, so Claude, ChatGPT, Cursor, VS Code, Codex CLI, Gemini CLI and other assistants that speak MCP can read your install the way the web UI does. They read the same numbers you see: Needs attention lines, failures, traffic and cost per connector, traffic by proxy tag, what a site does to each connector, and where an exit IP really is. Octoprox draws no conclusions of its own; the assistant reads the lines and the numbers and explains them.
 
 ## What you can ask
 
@@ -58,7 +58,7 @@ To let an assistant look at the install without being able to change it, give it
 2. In its inspector, choose **New token**, **For** **AI assistant (MCP)**, and an expiry.
 3. Paste the setup into the assistant.
 
-A viewer sees the seven reading tools and **Report exits**, and changes no setting. Exit reports steer routing only where a project's [exit reputation]({{ site.baseurl }}/exit-reputation#reporting-exits) is set to avoid. Turning the account off refuses its token until it is turned back on, and its History shows who added it and changed it. A service account cannot [connect an app](#connect-an-app-with-just-the-address) by signing in; only a person can.
+A viewer sees the nine reading tools and **Report exits**, and changes no setting. Exit reports steer routing only where a project's [exit reputation]({{ site.baseurl }}/exit-reputation#reporting-exits) is set to avoid. Turning the account off refuses its token until it is turned back on, and its History shows who added it and changed it. A service account cannot [connect an app](#connect-an-app-with-just-the-address) by signing in; only a person can.
 
 ## Set up your assistant
 
@@ -192,7 +192,7 @@ While `OCTOPROX_MCP_OAUTH_ENABLED` is `false`, connected apps are refused but ke
 
 ## Tools
 
-An assistant sees the tools your role allows: viewers 9, editors and admins all 13. A tool your role does not allow is not listed, and calling it answers `Unknown tool`.
+An assistant sees the tools your role allows: viewers 10, editors and admins all 14. A tool your role does not allow is not listed, and calling it answers `Unknown tool`.
 
 | Tool | Title | What it answers or does | Lowest role |
 |---|---|---|---|
@@ -200,7 +200,8 @@ An assistant sees the tools your role allows: viewers 9, editors and admins all 
 | `octoprox_diagnose_project` | Diagnose a project | Why a project fails or is slow: its Needs attention lines, failures by kind, vendor status and connector, load and pool, each connector's state, and the range beside the one before it | viewer |
 | `octoprox_failures` | Failure examples | Failure examples, newest first, with the vendor's status and words, narrowed by kind, connector, host or place | viewer |
 | `octoprox_connectors` | Connectors and cost | A project's connectors: state, weight, traffic against its limit, expected and observed share, successes, bytes and cost; for one connector also its location accuracy, IP reuse, history and quarantined proxies | viewer |
-| `octoprox_proxies` | List proxies | A project's or one connector's proxies, 100 a page or as many as asked up to 1,000, or all at once: each one's upstream address (never its credentials), exit IP, location, status, quarantine and counts | viewer |
+| `octoprox_proxies` | List proxies | A project's or one connector's proxies, optionally only those carrying given tags, 100 a page or as many as asked up to 1,000, or all at once: each one's upstream address (never its credentials), tags, exit IP, location, status, quarantine and counts | viewer |
+| `octoprox_tags` | Traffic by tag | A project's [traffic by proxy tag]({{ site.baseurl }}/metrics#stats-by-tag-traffic-by-proxy-tag), busiest first: each tag's requests, successes, failures, latency and bytes, in total and per connector | viewer |
 | `octoprox_site` | One site's traffic | Why one site fails or costs much, and which connector suits it: its traffic per connector, how blocked each one is there and its latest failures | viewer |
 | `octoprox_targets` | Where requests can go | The proxy and SOCKS5 endpoints (on the host of `OCTOPROX_PUBLIC_URL` where no setting names one), the countries, states and cities served, and the username for a place, session and tag, with where it would route and which routes take HTTP/3. Never the password | viewer |
 | `octoprox_ip` | Exit IP lookup | Where each IP database places an exit IP against the vendor's claim, which connectors handed it out, and what sites reported about it | viewer |

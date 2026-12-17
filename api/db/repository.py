@@ -6,7 +6,7 @@
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Any
+from typing import Any, ClassVar, cast
 
 from sqlalchemy import (
     ColumnElement,
@@ -35,12 +35,12 @@ from sqlalchemy.dialects.postgresql import ARRAY, JSONB, aggregate_order_by
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine import Result
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import joinedload, selectinload
+from sqlalchemy.orm import InstrumentedAttribute, joinedload, selectinload
 
 from api.core import utc_now
 from api.core.stats import (
-    HOST_OVERFLOW,
     STEP_COLUMNS,
+    BreakdownKey,
     FailureCountKey,
     MetricDelta,
     TunnelPeerMetricDelta,
@@ -63,6 +63,7 @@ from api.db.models import (
     ProxyModel,
     StepLatencyColumns,
     SystemMetricsModel,
+    TagMetricsModel,
     TunnelPeerMetricsModel,
     UserModel,
     WireGuardPeerModel,
@@ -825,6 +826,11 @@ class ProxyRepository:
         """
         return select(ProxyModel).execution_options(populate_existing=True)
 
+    @staticmethod
+    def _carrying(tags: Collection[str]) -> ColumnElement[bool]:
+        """Rows whose proxy carries every tag of ``tags``, each matched exactly."""
+        return cast("ColumnElement[bool]", ProxyModel.tags.cast(JSONB).contains(sorted(set(tags))))
+
     async def get_all(self) -> list[Proxy]:
         """Get all proxies, in creation order."""
         result = await self._session.execute(
@@ -886,10 +892,16 @@ class ProxyRepository:
         ]
 
     async def page(
-        self, after: str | None, limit: int | None, *, connector_id: str | None = None, project_id: str | None = None
+        self,
+        after: str | None,
+        limit: int | None,
+        *,
+        connector_id: str | None = None,
+        project_id: str | None = None,
+        tags: Collection[str] = (),
     ) -> list[Proxy]:
         """The next ``limit`` proxies after id ``after``, in id order: a connector's, else a project's, else any; with
-        no limit, every one after it.
+        no limit, every one after it. With ``tags``, only those carrying all of them.
 
         Keyset paging, so a pass over a large pool costs a short read per
         page however far it has got.
@@ -903,6 +915,8 @@ class ProxyRepository:
             statement = statement.join(ConnectorModel, ProxyModel.connector_id == ConnectorModel.id).where(
                 ConnectorModel.project_id == project_id
             )
+        if tags:
+            statement = statement.where(self._carrying(tags))
         result = await self._session.execute(statement)
         return [self._to_domain(m) for m in result.scalars().all()]
 
@@ -916,14 +930,17 @@ class ProxyRepository:
         models = result.scalars().all()
         return [self._to_domain(m) for m in models]
 
-    async def get_by_project(self, project_id: str) -> list[Proxy]:
-        """Every proxy of the project's connectors, in creation order."""
-        result = await self._session.execute(
+    async def get_by_project(self, project_id: str, *, tags: Collection[str] = ()) -> list[Proxy]:
+        """Every proxy of the project's connectors, in creation order; with ``tags``, only those carrying all of them."""
+        query = (
             self._select()
             .join(ConnectorModel, ProxyModel.connector_id == ConnectorModel.id)
             .where(ConnectorModel.project_id == project_id)
             .order_by(ProxyModel.created_at, ProxyModel.id)
         )
+        if tags:
+            query = query.where(self._carrying(tags))
+        result = await self._session.execute(query)
         return [self._to_domain(m) for m in result.scalars().all()]
 
     async def get_in_project(self, project_id: str, proxy_id: str, *, for_update: bool = False) -> Proxy | None:
@@ -1074,9 +1091,10 @@ class ProxyRepository:
         return dict(result.all())
 
     async def count_by_connector(
-        self, project_id: str | None = None, *, connector_id: str | None = None
+        self, project_id: str | None = None, *, connector_id: str | None = None, tags: Collection[str] = ()
     ) -> list[ConnectorStatusCount]:
-        """Proxies per connector and status: install-wide, for one project, or for one connector.
+        """Proxies per connector and status: install-wide, for one project, or for one connector; with ``tags``, only
+        those carrying all of them.
 
         The finer cut of the pool counts: callers sum it over whichever connectors they count (the enabled ones, the
         cloud ones), so a disabled or traffic-blocked connector is left out without a second query.
@@ -1090,6 +1108,8 @@ class ProxyRepository:
             query = query.where(ConnectorModel.project_id == project_id)
         if connector_id is not None:
             query = query.where(ProxyModel.connector_id == connector_id)
+        if tags:
+            query = query.where(self._carrying(tags))
         result = await self._session.execute(query)
         return [
             ConnectorStatusCount(project_id=owner, connector_id=connector_id, status=ProxyStatus(status), count=count)
@@ -1214,6 +1234,7 @@ _MetricsModel = (
     | type[ConnectorMetricsModel]
     | type[TunnelPeerMetricsModel]
     | type[HostMetricsModel]
+    | type[TagMetricsModel]
 )
 
 # Where each tunnel protocol keeps its devices: the table a device id is looked
@@ -1920,188 +1941,6 @@ class MetricsRepository:
         )
         return int(result.rowcount or 0)  # type: ignore[attr-defined]
 
-    # Host-level metrics: a project's requests by destination host and connector.
-
-    async def save_host_metrics_snapshots(
-        self, batch: dict[tuple[str, str, str], MetricDelta]
-    ) -> list[tuple[str, str, str]]:
-        """Insert one row per (project, connector, host) of a flush window; returns the keys dropped.
-
-        One lookup of the connectors involved, then a single multi-row insert, and a window whose connector is gone (or
-        in another project) is dropped.
-        """
-        if not batch:
-            return []
-        connector_ids = {connector_id for _project, connector_id, _host in batch}
-        result = await self._session.execute(
-            select(ConnectorModel.id, ConnectorModel.project_id).where(any_of(ConnectorModel.id, connector_ids))
-        )
-        known = {row.id: row.project_id for row in result.all()}
-        now = utc_now()
-        rows: list[dict[str, Any]] = []
-        dropped: list[tuple[str, str, str]] = []
-        for key, delta in batch.items():
-            project_id, connector_id, host = key
-            if known.get(connector_id) != project_id:
-                dropped.append(key)
-                continue
-            rows.append({
-                "project_id": project_id,
-                "connector_id": connector_id,
-                "host": host,
-                "timestamp": now,
-                "request_count": delta.request_count,
-                "success_count": delta.success_count,
-                "failure_count": delta.failure_count,
-                "avg_latency_ms": delta.avg_latency_ms,
-                "bytes_sent": delta.bytes_sent,
-                "bytes_received": delta.bytes_received,
-                "granularity": 60,
-            })
-        if rows:
-            await self._session.execute(insert(HostMetricsModel), rows)
-        return dropped
-
-    @staticmethod
-    def _host_window_filter(
-        project_id: str, since: datetime, connector_id: str | None, search: str | None
-    ) -> list[Any]:
-        model = HostMetricsModel
-        conditions: list[Any] = [model.project_id == project_id, model.timestamp >= since]
-        if connector_id is not None:
-            conditions.append(model.connector_id == connector_id)
-        if search:
-            escaped = search.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-            conditions.append(model.host.ilike(f"%{escaped}%", escape="\\"))
-        return conditions
-
-    async def get_host_totals(
-        self,
-        project_id: str,
-        since: datetime,
-        *,
-        connector_id: str | None = None,
-        search: str | None = None,
-        limit: int = 500,
-    ) -> list[dict[str, Any]]:
-        """The hosts a project requested in the window, busiest first, with their totals: at most ``limit`` of them.
-
-        One connector or a host substring narrows the set, and ``get_host_summary`` says how many there were.
-        """
-        model = HostMetricsModel
-        query = (
-            select(
-                model.host,
-                *_metrics_aggregate_columns(model),
-                func.count(func.distinct(model.connector_id)).label("connector_count"),
-            )
-            .where(*self._host_window_filter(project_id, since, connector_id, search))
-            .group_by(model.host)
-            .order_by(func.sum(model.request_count).desc(), func.sum(model.bytes_received).desc(), model.host)
-            .limit(limit)
-        )
-        result = await self._session.execute(query)
-        return [
-            {**_history_row(None, row), "host": row.host, "connector_count": int(row.connector_count or 0)}
-            for row in result.all()
-        ]
-
-    async def get_host_summary(
-        self,
-        project_id: str,
-        since: datetime,
-        *,
-        connector_id: str | None = None,
-        search: str | None = None,
-    ) -> dict[str, Any]:
-        """How many distinct hosts matched the window and their combined totals."""
-        model = HostMetricsModel
-        query = select(
-            func.count(func.distinct(model.host)).label("host_count"),
-            *_metrics_aggregate_columns(model),
-        ).where(*self._host_window_filter(project_id, since, connector_id, search))
-        row = (await self._session.execute(query)).one()
-        return {**_history_row(None, row), "host_count": int(row.host_count or 0)}
-
-    async def get_host_connector_breakdown(
-        self,
-        project_id: str,
-        since: datetime,
-        hosts: list[str],
-        *,
-        connector_id: str | None = None,
-    ) -> dict[str, list[dict[str, Any]]]:
-        """Each listed host's totals split by the connector that carried the requests."""
-        if not hosts:
-            return {}
-        model = HostMetricsModel
-        query = (
-            select(model.host, model.connector_id, *_metrics_aggregate_columns(model))
-            .where(*self._host_window_filter(project_id, since, connector_id, None))
-            .where(any_of(model.host, hosts))
-            .group_by(model.host, model.connector_id)
-            .order_by(model.host, func.sum(model.request_count).desc())
-        )
-        result = await self._session.execute(query)
-        breakdown: dict[str, list[dict[str, Any]]] = {}
-        for row in result.all():
-            breakdown.setdefault(row.host, []).append({**_history_row(None, row), "connector_id": row.connector_id})
-        return breakdown
-
-    async def get_host_history_aggregated(
-        self,
-        project_id: str,
-        since: datetime,
-        bucket_seconds: int,
-        hosts: list[str],
-        *,
-        connector_id: str | None = None,
-    ) -> list[dict[str, Any]]:
-        """Per-bucket totals for each listed host, oldest first, with every other host folded into ``HOST_OVERFLOW``.
-
-        One query, so the chart stacks the top hosts against the remainder without a second pass.
-        """
-        model = HostMetricsModel
-        bucket_epoch, bucket_ts = _bucket_expressions(model, bucket_seconds)
-        series = (
-            case((any_of(model.host, hosts), model.host), else_=literal(HOST_OVERFLOW)) if hosts
-            else literal(HOST_OVERFLOW)
-        ).label("series")
-        query = (
-            select(bucket_ts, series, *_metrics_aggregate_columns(model))
-            .where(*self._host_window_filter(project_id, since, connector_id, None))
-            .where(model.granularity <= bucket_seconds)
-            .group_by(bucket_epoch, series)
-            .order_by(bucket_epoch.asc())
-        )
-        result = await self._session.execute(query)
-        return [{**_history_row(row.bucket_ts, row), "host": row.series} for row in result.all()]
-
-    async def compact_host_metrics(
-        self,
-        project_id: str,
-        older_than: datetime,
-        source_granularity: int,
-        target_granularity: int,
-    ) -> int:
-        """As ``compact_project_metrics`` does, for the project's host rows: a series per connector and host."""
-        return await self._compact(
-            HostMetricsModel,
-            HostMetricsModel.project_id == project_id,
-            older_than,
-            source_granularity,
-            target_granularity,
-            keys=["project_id", "connector_id", "host"],
-        )
-
-    async def delete_host_metrics_older_than(self, project_id: str, older_than: datetime) -> int:
-        """Delete a project's host history older than the timestamp."""
-        model = HostMetricsModel
-        result = await self._session.execute(
-            delete(model).where(model.project_id == project_id).where(model.timestamp < older_than)
-        )
-        return int(result.rowcount or 0)  # type: ignore[attr-defined]
-
     # Failure counts: a project's failed requests by kind, vendor status and connector.
 
     async def save_failure_metrics_snapshots(self, batch: dict[FailureCountKey, int]) -> list[FailureCountKey]:
@@ -2400,6 +2239,209 @@ _SYSTEM_GAUGES: tuple[str, ...] = (
     "proxies_healthy",
     "proxies_unhealthy",
 )
+
+
+class BreakdownMetricsRepository(MetricsRepository):
+    """A project's traffic history by connector and one name per row, the destination host or the proxy tag; rows read
+    back carry it as ``name``."""
+
+    model: ClassVar[type[HostMetricsModel] | type[TagMetricsModel]]
+    # The column of ``model`` holding a row's name.
+    column: ClassVar[str]
+
+    @classmethod
+    def _name(cls) -> InstrumentedAttribute[str]:
+        return cast("InstrumentedAttribute[str]", getattr(cls.model, cls.column))
+
+    async def save_snapshots(self, batch: Mapping[BreakdownKey, MetricDelta]) -> list[BreakdownKey]:
+        """Insert one row per (project, connector, name) of a flush window; returns the keys dropped.
+
+        One lookup of the connectors involved, then a single multi-row insert, and a window whose connector is gone (or
+        in another project) is dropped.
+        """
+        if not batch:
+            return []
+        connector_ids = {connector_id for _project, connector_id, _name in batch}
+        result = await self._session.execute(
+            select(ConnectorModel.id, ConnectorModel.project_id).where(any_of(ConnectorModel.id, connector_ids))
+        )
+        known = {row.id: row.project_id for row in result.all()}
+        now = utc_now()
+        rows: list[dict[str, Any]] = []
+        dropped: list[BreakdownKey] = []
+        for key, delta in batch.items():
+            project_id, connector_id, name = key
+            if known.get(connector_id) != project_id:
+                dropped.append(key)
+                continue
+            rows.append({
+                "project_id": project_id,
+                "connector_id": connector_id,
+                self.column: name,
+                "timestamp": now,
+                "request_count": delta.request_count,
+                "success_count": delta.success_count,
+                "failure_count": delta.failure_count,
+                "avg_latency_ms": delta.avg_latency_ms,
+                "bytes_sent": delta.bytes_sent,
+                "bytes_received": delta.bytes_received,
+                "granularity": 60,
+            })
+        if rows:
+            await self._session.execute(insert(self.model), rows)
+        return dropped
+
+    def _window_filter(
+        self, project_id: str, since: datetime, connector_id: str | None, search: str | None
+    ) -> list[Any]:
+        model = self.model
+        conditions: list[Any] = [model.project_id == project_id, model.timestamp >= since]
+        if connector_id is not None:
+            conditions.append(model.connector_id == connector_id)
+        if search:
+            escaped = search.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            conditions.append(self._name().ilike(f"%{escaped}%", escape="\\"))
+        return conditions
+
+    async def totals(
+        self,
+        project_id: str,
+        since: datetime,
+        *,
+        connector_id: str | None = None,
+        search: str | None = None,
+        limit: int = 500,
+    ) -> list[dict[str, Any]]:
+        """The names a project's traffic went under in the window, busiest first, with their totals: at most ``limit``.
+
+        One connector or a name substring narrows the set, and ``summary`` says how many there were.
+        """
+        model, name = self.model, self._name()
+        query = (
+            select(
+                name.label("name"),
+                *_metrics_aggregate_columns(model),
+                func.count(func.distinct(model.connector_id)).label("connector_count"),
+            )
+            .where(*self._window_filter(project_id, since, connector_id, search))
+            .group_by(name)
+            .order_by(func.sum(model.request_count).desc(), func.sum(model.bytes_received).desc(), name)
+            .limit(limit)
+        )
+        result = await self._session.execute(query)
+        return [
+            {**_history_row(None, row), "name": row.name, "connector_count": int(row.connector_count or 0)}
+            for row in result.all()
+        ]
+
+    async def summary(
+        self,
+        project_id: str,
+        since: datetime,
+        *,
+        connector_id: str | None = None,
+        search: str | None = None,
+    ) -> dict[str, Any]:
+        """How many distinct names matched the window (``count``) and their combined totals."""
+        query = select(
+            func.count(func.distinct(self._name())).label("name_count"),
+            *_metrics_aggregate_columns(self.model),
+        ).where(*self._window_filter(project_id, since, connector_id, search))
+        row = (await self._session.execute(query)).one()
+        return {**_history_row(None, row), "count": int(row.name_count or 0)}
+
+    async def connector_breakdown(
+        self,
+        project_id: str,
+        since: datetime,
+        names: list[str],
+        *,
+        connector_id: str | None = None,
+    ) -> dict[str, list[dict[str, Any]]]:
+        """Each listed name's totals split by the connector that carried the requests."""
+        if not names:
+            return {}
+        model, name = self.model, self._name()
+        query = (
+            select(name.label("name"), model.connector_id, *_metrics_aggregate_columns(model))
+            .where(*self._window_filter(project_id, since, connector_id, None))
+            .where(any_of(name, names))
+            .group_by(name, model.connector_id)
+            .order_by(name, func.sum(model.request_count).desc())
+        )
+        result = await self._session.execute(query)
+        breakdown: dict[str, list[dict[str, Any]]] = {}
+        for row in result.all():
+            breakdown.setdefault(row.name, []).append({**_history_row(None, row), "connector_id": row.connector_id})
+        return breakdown
+
+    async def history(
+        self,
+        project_id: str,
+        since: datetime,
+        bucket_seconds: int,
+        names: list[str],
+        *,
+        overflow: str,
+        connector_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Per-bucket totals for each listed name, oldest first, with every other name folded into ``overflow``.
+
+        One query, so the chart stacks the top names against the remainder without a second pass.
+        """
+        model, name = self.model, self._name()
+        bucket_epoch, bucket_ts = _bucket_expressions(model, bucket_seconds)
+        series = (
+            case((any_of(name, names), name), else_=literal(overflow)) if names else literal(overflow)
+        ).label("series")
+        query = (
+            select(bucket_ts, series, *_metrics_aggregate_columns(model))
+            .where(*self._window_filter(project_id, since, connector_id, None))
+            .where(model.granularity <= bucket_seconds)
+            .group_by(bucket_epoch, series)
+            .order_by(bucket_epoch.asc())
+        )
+        result = await self._session.execute(query)
+        return [{**_history_row(row.bucket_ts, row), "name": row.series} for row in result.all()]
+
+    async def compact(
+        self,
+        project_id: str,
+        older_than: datetime,
+        source_granularity: int,
+        target_granularity: int,
+    ) -> int:
+        """As ``compact_project_metrics`` does, for the project's rows: a series per connector and name."""
+        return await self._compact(
+            self.model,
+            self.model.project_id == project_id,
+            older_than,
+            source_granularity,
+            target_granularity,
+            keys=["project_id", "connector_id", self.column],
+        )
+
+    async def delete_older_than(self, project_id: str, older_than: datetime) -> int:
+        """Delete a project's rows older than the timestamp."""
+        model = self.model
+        result = await self._session.execute(
+            delete(model).where(model.project_id == project_id).where(model.timestamp < older_than)
+        )
+        return int(result.rowcount or 0)  # type: ignore[attr-defined]
+
+
+class HostMetricsRepository(BreakdownMetricsRepository):
+    """A project's requests by destination host and connector (the Hosts page)."""
+
+    model = HostMetricsModel
+    column = "host"
+
+
+class TagMetricsRepository(BreakdownMetricsRepository):
+    """A project's requests by proxy tag and connector (stats by tag)."""
+
+    model = TagMetricsModel
+    column = "tag"
 
 
 class SystemMetricsRepository:

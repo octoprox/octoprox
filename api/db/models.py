@@ -481,6 +481,38 @@ class HostMetricsModel(Base):
     granularity: Mapped[int] = mapped_column(Integer, default=60, nullable=False)
 
 
+class TagMetricsModel(Base):
+    """Historical per-tag metrics: a project's requests by proxy tag and connector.
+
+    Each completed request through a proxy counts against each of its tags under the connector that carried it, and rows
+    cascade with the connector and the project.
+    """
+
+    __tablename__ = "tag_metrics"
+    __table_args__ = (
+        Index("ix_tag_metrics_project_ts", "project_id", "timestamp"),
+        Index("ix_tag_metrics_project_granularity_ts", "project_id", "granularity", "timestamp"),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    project_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("projects.id", ondelete="CASCADE"), nullable=False
+    )
+    connector_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("connectors.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    tag: Mapped[str] = mapped_column(Text, nullable=False)
+    timestamp: Mapped[datetime] = mapped_column(DateTime, default=utc_now)
+
+    request_count: Mapped[int] = mapped_column(Integer, default=0)
+    success_count: Mapped[int] = mapped_column(Integer, default=0)
+    failure_count: Mapped[int] = mapped_column(Integer, default=0)
+    avg_latency_ms: Mapped[float] = mapped_column(Float, default=0.0)
+    bytes_sent: Mapped[int] = mapped_column(BigInteger, default=0)
+    bytes_received: Mapped[int] = mapped_column(BigInteger, default=0)
+    granularity: Mapped[int] = mapped_column(Integer, default=60, nullable=False)
+
+
 class FailureMetricsModel(Base):
     """Historical failure counts for the Failures page: failed requests by project, kind, vendor status and connector.
 

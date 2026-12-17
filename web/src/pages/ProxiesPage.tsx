@@ -23,7 +23,8 @@ import { EntityHistory } from '../components/audit/EntityHistory'
 import { RichSelect, RichSelectOption } from '../components/RichSelect'
 import { ProxyReputationSection } from '../components/geo/ExitIpReputation'
 import { formatBytes, formatDate, formatDateTime } from '../utils/format'
-import { Button, Input, Select, Label, Alert, Inspector, InspectorSection, StatGrid, KeyValue, ConfirmDialog, CopyButton, QueryContent, Tabs } from '../components/ui'
+import { Button, Input, Select, Label, Alert, ChipInput, Inspector, InspectorSection, StatGrid, KeyValue, ConfirmDialog, CopyButton, QueryContent, Segmented, Tabs } from '../components/ui'
+import { ProxyTagsView } from './ProxyTagsView'
 
 /** The panels that stay out of the address: forms to fill, not things to point a colleague at. */
 type LocalPanel = 'new' | 'upload' | null
@@ -34,21 +35,33 @@ const PROTOCOLS = ['http', 'https', 'socks4', 'socks5']
 type ProxyView = 'details' | 'history'
 const PROXY_VIEWS: readonly ProxyView[] = ['details', 'history']
 const STATUS_CHOICES = ['', ...PROXY_STATUSES]
+/** What the page shows: the proxies, or their traffic by tag. */
+const PAGE_VIEWS = ['list', 'tag'] as const
+const PAGE_VIEW_OPTIONS: { value: (typeof PAGE_VIEWS)[number]; label: string }[] = [
+  { value: 'list', label: 'List' },
+  { value: 'tag', label: 'By tag' },
+]
 
-/** One key for the Status and Connector filters, to tell the table's own changes from the address's. */
-const filtersKey = (status: string, connector: string) => `${status}|${connector}`
+/** One key for the Status, Connector and Tags filters, to tell the table's own changes from the address's. */
+const filtersKey = (status: string, connector: string, tag: string) => `${status}|${connector}|${tag}`
+
+/** ``tags`` with the comma- or line-separated tags typed in ``input`` added, each trimmed and kept once, as the API keeps them. */
+const addTags = (tags: string[], input: string) => [...new Set([...tags, ...input.split(/[,\n]/).map((t) => t.trim()).filter(Boolean)])]
+const sameTags = (a: string[], b: string[]) => a.length === b.length && a.every((tag, i) => tag === b[i])
 
 export default function ProxiesPage() {
   const queryClient = useQueryClient()
   const { selectedProjectId } = useProject()
   const { canMutate } = useAuth()
   const toast = useToast()
-  // The open proxy, its tab and the Status and Connector filters are in the address, so a link opens them.
+  // The open proxy, its tab and the Status, Connector and Tags filters are in the address, so a link opens them.
   const [params, setUrl] = useUrlParams()
   const openId = params.get('open')
   const [view, setView, viewReveal] = useUrlTab(PROXY_VIEWS, 'details', 'view')
   const [statusFilter] = useUrlChoice('status', STATUS_CHOICES, '')
   const connectorFilter = params.get('connector') ?? ''
+  const tagFilter = params.get('tag') ?? ''
+  const [by, setBy] = useUrlChoice('by', PAGE_VIEWS, 'list')
   const [local, setLocal] = useState<LocalPanel>(null)
   const [pendingDelete, setPendingDelete] = useState<Proxy[] | null>(null)
   const openPanel = (id: string | null) => setUrl({ open: id, view: null })
@@ -59,7 +72,7 @@ export default function ProxiesPage() {
   const proxiesQuery = useQuery({
     queryKey: ['proxies', selectedProjectId],
     queryFn: () => fetchProjectProxies(selectedProjectId!),
-    enabled: !!selectedProjectId,
+    enabled: !!selectedProjectId && by === 'list',
     refetchInterval: 10000, // statuses and counters move
   })
   const { data } = proxiesQuery
@@ -118,22 +131,23 @@ export default function ProxiesPage() {
   const initialFilters = useMemo<ColumnFiltersState>(() => [
     ...(statusFilter ? [{ id: 'status', value: statusFilter }] : []),
     ...(connectorFilter ? [{ id: 'connector', value: connectorFilter }] : []),
-  ], [statusFilter, connectorFilter])
-  const tableFilters = useRef(filtersKey(statusFilter, connectorFilter))
+    ...(tagFilter ? [{ id: 'tags', value: tagFilter }] : []),
+  ], [statusFilter, connectorFilter, tagFilter])
+  const tableFilters = useRef(filtersKey(statusFilter, connectorFilter, tagFilter))
   const [tableKey, setTableKey] = useState(0)
   useEffect(() => {
-    const linked = filtersKey(statusFilter, connectorFilter)
+    const linked = filtersKey(statusFilter, connectorFilter, tagFilter)
     if (linked === tableFilters.current) return
     tableFilters.current = linked
     setTableKey((k) => k + 1)
-  }, [statusFilter, connectorFilter])
+  }, [statusFilter, connectorFilter, tagFilter])
   const onFiltersChange = useCallback((filters: ColumnFiltersState) => {
     const value = (id: string) => String(filters.find((f) => f.id === id)?.value ?? '')
-    tableFilters.current = filtersKey(value('status'), value('connector'))
-    setUrl({ status: value('status'), connector: value('connector') })
+    tableFilters.current = filtersKey(value('status'), value('connector'), value('tags'))
+    setUrl({ status: value('status'), connector: value('connector'), tag: value('tags') })
   }, [setUrl])
 
-  // The statuses and connectors in the rows, plus a link's when none of its rows is left, so the select names it.
+  // The statuses, connectors and tags in the rows, plus a link's when none of its rows is left, so the select names it.
   const statusOptions = useMemo(() => {
     const present = new Set(proxies.map(displayStatus))
     if (statusFilter) present.add(statusFilter)
@@ -146,6 +160,11 @@ export default function ProxiesPage() {
     }
     return [...names].map(([value, label]) => ({ value, label })).sort((a, b) => a.label.localeCompare(b.label))
   }, [proxies, connectorFilter, connectorsData])
+  const tagOptions = useMemo(() => {
+    const present = new Set(proxies.flatMap((p) => p.tags))
+    if (tagFilter) present.add(tagFilter)
+    return [...present].sort((a, b) => a.localeCompare(b)).map((t) => ({ value: t, label: t }))
+  }, [proxies, tagFilter])
 
   const columns: ColumnDef<DataTableFeatures, Proxy>[] = useMemo(() => [
     ...(canMutate ? [createSelectionColumn<Proxy>()] : []),
@@ -179,6 +198,20 @@ export default function ProxiesPage() {
       filterFn: 'equalsString',
       meta: { filterVariant: 'select' as const, filterOptions: connectorOptions },
       cell: ({ row }) => <span className="text-fg-muted truncate block">{row.original.connector_name || '-'}</span>,
+    },
+    {
+      // A proxy shows under a tag when it carries it, whatever its other tags.
+      id: 'tags',
+      accessorFn: (row: Proxy) => row.tags.join(', '),
+      header: 'Tags',
+      size: 140,
+      enableSorting: false,
+      filterFn: (row, _columnId, value) => row.original.tags.includes(String(value)),
+      meta: { filterVariant: 'select' as const, filterOptions: tagOptions },
+      cell: ({ getValue }) => {
+        const tags = getValue<string>()
+        return tags ? <span className="text-xs text-fg-muted truncate block" title={tags}>{tags}</span> : <span className="text-fg-subtle">-</span>
+      },
     },
     {
       id: 'country',
@@ -265,7 +298,7 @@ export default function ProxiesPage() {
         </div>
       ),
     }] as ColumnDef<DataTableFeatures, Proxy>[] : []),
-  ], [canMutate, unquarantineMutation, statusOptions, connectorOptions])
+  ], [canMutate, unquarantineMutation, statusOptions, connectorOptions, tagOptions])
 
   // A linked proxy shows once the list holds it, or the link is dropped; meanwhile no add or upload panel shows.
   const shownLocal = openId ? null : local
@@ -274,8 +307,8 @@ export default function ProxiesPage() {
   // panel itself, so the table keeps host, status and the per-proxy numbers.
   const columnVisibility = useMemo<ColumnVisibilityState>(
     () => (panelOpen
-      ? { protocol: false, connector: false, traffic: false, actions: false }
-      : { protocol: true, connector: true, traffic: true, actions: true }),
+      ? { protocol: false, connector: false, tags: false, traffic: false, actions: false }
+      : { protocol: true, connector: true, tags: true, traffic: true, actions: true }),
     [panelOpen]
   )
 
@@ -290,6 +323,17 @@ export default function ProxiesPage() {
       <button onClick={clear} className="text-primary hover:brightness-110">Clear</button>
     </>
   ), [])
+
+  // Leaving By tag drops its range, metric and search; going there closes the open proxy.
+  const switcher = (
+    <Segmented
+      options={PAGE_VIEW_OPTIONS}
+      value={by}
+      onChange={(next) => setBy(next, next === 'list' ? { range: null, metric: null, search: null } : { open: null, view: null })}
+      label="Show"
+    />
+  )
+  if (by === 'tag') return <ProxyTagsView switcher={switcher} />
 
   let panelNode: React.ReactNode = null
   if (openProxy) {
@@ -331,22 +375,27 @@ export default function ProxiesPage() {
     <Page
       title="Proxies"
       count={data?.total}
-      actions={canMutate ? (
+      actions={
         <>
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={() => openLocal('upload')}
-            disabled={staticConnectors.length === 0}
-            title={staticConnectors.length === 0 ? 'Create a Static Proxy Provider connector first' : 'Upload proxies from CSV'}
-          >
-            <Upload className="w-3.5 h-3.5" /> Upload CSV
-          </Button>
-          <Button size="sm" onClick={() => openLocal('new')} disabled={staticConnectors.length === 0} title={staticConnectors.length === 0 ? 'Create a Static Proxy Provider connector first' : undefined}>
-            <Plus className="w-3.5 h-3.5" /> Add proxy
-          </Button>
+          {switcher}
+          {canMutate && (
+            <>
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => openLocal('upload')}
+                disabled={staticConnectors.length === 0}
+                title={staticConnectors.length === 0 ? 'Create a Static Proxy Provider connector first' : 'Upload proxies from CSV'}
+              >
+                <Upload className="w-3.5 h-3.5" /> Upload CSV
+              </Button>
+              <Button size="sm" onClick={() => openLocal('new')} disabled={staticConnectors.length === 0} title={staticConnectors.length === 0 ? 'Create a Static Proxy Provider connector first' : undefined}>
+                <Plus className="w-3.5 h-3.5" /> Add proxy
+              </Button>
+            </>
+          )}
         </>
-      ) : undefined}
+      }
       panel={panelNode}
     >
       <QueryContent query={proxiesQuery} what="the proxies">
@@ -355,7 +404,7 @@ export default function ProxiesPage() {
           columns={columns}
           data={proxies}
           defaultPageSize={20}
-          emptyMessage={statusFilter || connectorFilter
+          emptyMessage={statusFilter || connectorFilter || tagFilter
             ? 'No proxies match these filters.'
             : 'No proxies yet. Connectors provision cloud and provider proxies automatically; static proxies can be added or uploaded here.'}
           enableRowSelection={canMutate}
@@ -408,9 +457,10 @@ function ProxyPanel({ proxy, connectorType, staticConnectors, canMutate, view, o
   // The state and city fields edit the hand-set pin only, each on its own; a place the databases resolved is shown as a placeholder.
   const pinnedState = proxy.state_source === 'manual' ? proxy.state_code || '' : ''
   const pinnedCity = proxy.city_source === 'manual' ? proxy.city || '' : ''
-  const [form, setForm] = useState({ host: proxy.host, port: String(proxy.port), protocol: proxy.protocol, connector_id: proxy.connector_id, username: proxy.username || '', password: proxy.password || '', country: proxy.country || '', state: pinnedState, city: pinnedCity })
+  const [form, setForm] = useState({ host: proxy.host, port: String(proxy.port), protocol: proxy.protocol, connector_id: proxy.connector_id, username: proxy.username || '', password: proxy.password || '', tags: proxy.tags, country: proxy.country || '', state: pinnedState, city: pinnedCity })
   const moving = form.connector_id !== proxy.connector_id
-  const dirty = form.host !== proxy.host || form.port !== String(proxy.port) || form.protocol !== proxy.protocol || moving || form.username !== (proxy.username || '') || form.password !== (proxy.password || '') || form.country !== (proxy.country || '') || form.state !== pinnedState || form.city !== pinnedCity
+  const retagged = !sameTags(form.tags, proxy.tags)
+  const dirty = retagged || form.host !== proxy.host || form.port !== String(proxy.port) || form.protocol !== proxy.protocol || moving || form.username !== (proxy.username || '') || form.password !== (proxy.password || '') || form.country !== (proxy.country || '') || form.state !== pinnedState || form.city !== pinnedCity
 
   const updateMutation = useMutation({
     mutationFn: (d: ProxyUpdate) => updateProjectProxy(selectedProjectId!, proxy.id, d),
@@ -485,7 +535,7 @@ function ProxyPanel({ proxy, connectorType, staticConnectors, canMutate, view, o
       </InspectorSection>
 
       <InspectorSection title="Configuration">
-        <form id="proxy-form" onSubmit={(e) => { e.preventDefault(); updateMutation.mutate({ host: form.host, port: parseInt(form.port), protocol: form.protocol, username: form.username || undefined, password: form.password || undefined, ...(moving ? { connector_id: form.connector_id } : {}), ...(isStatic && form.country !== (proxy.country || '') ? { country: form.country } : {}), ...(isStatic && form.state !== pinnedState ? { state: form.state } : {}), ...(isStatic && form.city !== pinnedCity ? { city: form.city } : {}) }) }} className="space-y-3">
+        <form id="proxy-form" onSubmit={(e) => { e.preventDefault(); updateMutation.mutate({ host: form.host, port: parseInt(form.port), protocol: form.protocol, username: form.username || undefined, password: form.password || undefined, ...(moving ? { connector_id: form.connector_id } : {}), ...(retagged ? { tags: form.tags } : {}), ...(isStatic && form.country !== (proxy.country || '') ? { country: form.country } : {}), ...(isStatic && form.state !== pinnedState ? { state: form.state } : {}), ...(isStatic && form.city !== pinnedCity ? { city: form.city } : {}) }) }} className="space-y-3">
           <div>
             <Label className="text-xs">Connector</Label>
             {movable ? (
@@ -533,6 +583,23 @@ function ProxyPanel({ proxy, connectorType, staticConnectors, canMutate, view, o
               <Input type="password" value={form.password} onChange={(e) => setForm({ ...form, password: e.target.value })} placeholder="Optional" disabled={!canMutate || !isStatic} autoComplete="new-password" />
             </div>
           </div>
+          {canMutate && isStatic ? (
+            <div>
+              <ChipInput
+                label="Tags"
+                values={form.tags}
+                onAdd={(input) => setForm((f) => ({ ...f, tags: addTags(f.tags, input) }))}
+                onRemove={(index) => setForm((f) => ({ ...f, tags: f.tags.filter((_, i) => i !== index) }))}
+                placeholder="Type a tag and press Enter…"
+              />
+              <p className="text-xs text-fg-subtle mt-1">Filter the list by tag, and see traffic and failures per tag.</p>
+            </div>
+          ) : proxy.tags.length > 0 && (
+            <div>
+              <Label className="text-xs">Tags</Label>
+              <p className="text-sm text-fg-muted">{proxy.tags.join(', ')}</p>
+            </div>
+          )}
           {isStatic ? (
             <div>
               <Label className="text-xs">Exit country</Label>
@@ -625,7 +692,7 @@ function ProxyPanel({ proxy, connectorType, staticConnectors, canMutate, view, o
 function NewProxyPanel({ connectors, onClose, onCreated }: { connectors: { id: string; name: string }[]; onClose: () => void; onCreated: () => void }) {
   const { selectedProjectId } = useProject()
   const { presets } = useProviders()
-  const [form, setForm] = useState({ host: '', port: '', protocol: 'http', connector_id: connectors[0]?.id ?? '', username: '', password: '', country: '', state: '', city: '' })
+  const [form, setForm] = useState({ host: '', port: '', protocol: 'http', connector_id: connectors[0]?.id ?? '', username: '', password: '', tags: [] as string[], country: '', state: '', city: '' })
   const [error, setError] = useState<string | null>(null)
   const countryOptions: RichSelectOption[] = [
     { value: '', label: 'Detect automatically', description: 'One request goes through the proxy after it is added' },
@@ -655,7 +722,7 @@ function NewProxyPanel({ connectors, onClose, onCreated }: { connectors: { id: s
         onSubmit={(e) => {
           e.preventDefault()
           setError(null)
-          createMutation.mutate({ host: form.host, port: parseInt(form.port), protocol: form.protocol, connector_id: form.connector_id, username: form.username || undefined, password: form.password || undefined, country: form.country || undefined, state: form.state || undefined, city: form.city || undefined })
+          createMutation.mutate({ host: form.host, port: parseInt(form.port), protocol: form.protocol, connector_id: form.connector_id, username: form.username || undefined, password: form.password || undefined, tags: form.tags.length > 0 ? form.tags : undefined, country: form.country || undefined, state: form.state || undefined, city: form.city || undefined })
         }}
       >
         {error && <Alert>{error}</Alert>}
@@ -696,6 +763,13 @@ function NewProxyPanel({ connectors, onClose, onCreated }: { connectors: { id: s
             <Input value={form.city} onChange={(e) => setForm({ ...form, city: e.target.value })} placeholder="Optional, e.g. New York" />
           </div>
         </div>
+        <ChipInput
+          label="Tags"
+          values={form.tags}
+          onAdd={(input) => setForm((f) => ({ ...f, tags: addTags(f.tags, input) }))}
+          onRemove={(index) => setForm((f) => ({ ...f, tags: f.tags.filter((_, i) => i !== index) }))}
+          placeholder="Optional, e.g. oxylabs"
+        />
         <InspectorSection title="Authentication">
           <div className="grid grid-cols-2 gap-3">
             <div>

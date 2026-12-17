@@ -61,6 +61,8 @@ from api.models.geo import (
     LookupResponse,
 )
 from api.models.metrics import (
+    BreakdownTraffic,
+    ConnectorTraffic,
     ConnectorTrafficShare,
     HostMetrics,
     HostsResponse,
@@ -70,6 +72,8 @@ from api.models.metrics import (
     PoolMetrics,
     ReputationSiteOption,
     StrategyMetrics,
+    TagsResponse,
+    TagsTotals,
     TrafficSplitResponse,
     WindowTotals,
 )
@@ -242,6 +246,20 @@ ProxyCursor = Annotated[
         max_length=255,
         description="The next_after of the page before: the page starts after that proxy",
     ),
+]
+# Proxy tags, each matched whole as REST's ?tag= matches them.
+ProxyTags = Annotated[
+    list[Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=255)]],
+    Field(
+        min_length=1,
+        max_length=20,
+        description="1-20 tags, each matched whole and in its case: only proxies carrying every one",
+    ),
+]
+TagSearch = Annotated[
+    str,
+    StringConstraints(strip_whitespace=True, min_length=1, max_length=255),
+    Field(description="Part of a tag, in any case"),
 ]
 MaxProxies = Annotated[
     int,
@@ -433,6 +451,7 @@ class McpProxy(ProxyResponse):
     """A proxy as REST shows it, without its upstream address, credentials or location record."""
 
     connector_name: ThirdPartyText | None = None
+    tags: list[ThirdPartyText] = Field(default_factory=list)
     host: Annotated[SkipJsonSchema[str], Field(exclude=True)] = ""
     port: Annotated[SkipJsonSchema[int], Field(exclude=True)] = 0
     username: Annotated[SkipJsonSchema[str | None], Field(exclude=True)] = None
@@ -940,6 +959,41 @@ class SiteReport(BaseModel):
         )
 
 
+class McpConnectorTraffic(ConnectorTraffic):
+    """One connector's part of a tag's traffic over the range."""
+
+    name: ThirdPartyText | None = None
+
+
+class McpTagMetrics(BreakdownTraffic):
+    """A proxy tag's traffic over the range, in total and per connector."""
+
+    tag: ThirdPartyText
+    connectors: list[McpConnectorTraffic]
+
+
+class TagsReport(BaseModel):
+    """A project's traffic by proxy tag over a range, busiest first."""
+
+    range: str
+    totals: TagsTotals = Field(
+        description=(
+            "Over every tag that matched, listed or not, and how many matched. A request counts on each tag of its "
+            "proxy, so the tags can add up to more than the project's traffic"
+        )
+    )
+    tags: list[McpTagMetrics]
+
+    @classmethod
+    def of(cls, tags: TagsResponse) -> TagsReport:
+        """The tags through their view."""
+        return cls(
+            range=tags.range,
+            totals=tags.totals,
+            tags=[McpTagMetrics.model_validate(tag.model_dump()) for tag in tags.tags],
+        )
+
+
 class Unmuted(BaseModel):
     """Whether an unmute removed a mute, and the project's Needs attention after it."""
 
@@ -957,7 +1011,9 @@ class Unmuted(BaseModel):
 class ProxiesPage(BaseModel):
     """A page of a project's or a connector's proxies in id order, and how many there are in all."""
 
-    total: int = Field(description="Every proxy of the project or the connector, on this page or not")
+    total: int = Field(
+        description="Every proxy of the project or the connector carrying the tags asked for, on this page or not"
+    )
     listed: int = Field(description="The proxies on this page")
     next_after: str | None = Field(
         description="Pass it as after to read the next page; null on the last page"

@@ -229,6 +229,40 @@ class TestProxyEndpoints:
         assert response.status_code == 200
         assert (response.json()["status"], response.json()["tags"]) == ("healthy", ["edited"])
 
+    def test_tags_are_trimmed_and_kept_once_on_create_and_edit(
+        self, authenticated_client: TestClient, created_project: dict[str, Any], created_connector: dict[str, Any],
+        sample_proxy_data: dict[str, Any],
+    ) -> None:
+        proxies = f"/api/v1/projects/{created_project['id']}/proxies"
+
+        created = authenticated_client.post(
+            proxies, json={**sample_proxy_data, "connector_id": created_connector["id"], "tags": [" ops", "ops ", "", "EU"]}
+        ).json()
+        edited = authenticated_client.patch(f"{proxies}/{created['id']}", json={"tags": ["  ", "eu", "EU ", "eu"]}).json()
+
+        assert created["tags"] == ["ops", "EU"]
+        # Case is kept: "eu" and "EU" are two tags.
+        assert edited["tags"] == ["eu", "EU"]
+
+    def test_the_list_narrows_to_the_proxies_carrying_every_tag_given(
+        self, authenticated_client: TestClient, created_project: dict[str, Any], created_connector: dict[str, Any],
+    ) -> None:
+        both = _add_proxy(authenticated_client, created_connector["id"], ProxyStatus.HEALTHY, tags=["oxylabs", "eu"])
+        one = _add_proxy(authenticated_client, created_connector["id"], ProxyStatus.HEALTHY, tags=["oxylabs"])
+        _add_proxy(authenticated_client, created_connector["id"], ProxyStatus.HEALTHY)
+        proxies = f"/api/v1/projects/{created_project['id']}/proxies"
+
+        def listed(query: str) -> list[str]:
+            response = authenticated_client.get(f"{proxies}?{query}")
+            assert response.status_code == 200
+            return [proxy["id"] for proxy in response.json()["proxies"]]
+
+        assert listed("tag=oxylabs") == [both.id, one.id]
+        assert listed("tag=oxylabs&tag=eu") == [both.id]
+        assert listed("tag=%20eu%20") == [both.id]
+        assert listed("tag=Oxylabs") == []
+        assert len(listed("tag=")) == 3
+
     def test_create_proxy_with_country(
         self,
         authenticated_client: TestClient,
@@ -895,4 +929,4 @@ async def _flush_totals(session_factory: SessionFactory, proxy_id: str, delta: M
 
 async def _write_window(redis_client: RedisClient, proxy_id: str, delta: MetricDelta) -> None:
     """The proxy's metrics window as gateways leave it in Redis, not flushed yet."""
-    await redis_client.client.hset(PROXY_METRICS_KEY.format(proxy_id=proxy_id), mapping=delta.to_dict())
+    await redis_client.client.hset(PROXY_METRICS_KEY.format(id=proxy_id), mapping=delta.to_dict())

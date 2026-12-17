@@ -83,6 +83,7 @@ class BackupPayload(BaseModel):
     project_metrics: list[dict[str, Any]] = Field(default_factory=list)
     connector_metrics: list[dict[str, Any]] = Field(default_factory=list)
     host_metrics: list[dict[str, Any]] = Field(default_factory=list)
+    tag_metrics: list[dict[str, Any]] = Field(default_factory=list)
     failure_metrics: list[dict[str, Any]] = Field(default_factory=list)
     alerts: list[dict[str, Any]] = Field(default_factory=list)
     provider_descriptors: list[dict[str, Any]] = Field(default_factory=list)
@@ -154,6 +155,7 @@ class ImportSummary(BaseModel):
     project_metrics: int = 0
     connector_metrics: int = 0
     host_metrics: int = 0
+    tag_metrics: int = 0
     failure_metrics: int = 0
     alerts: int = 0
     provider_descriptors: int = 0

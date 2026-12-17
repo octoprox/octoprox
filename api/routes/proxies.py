@@ -8,7 +8,7 @@ from :class:`~api.services.read_model.RuntimeView`, and Detect (``/locate``) thr
 
 from typing import Annotated
 
-from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
+from fastapi import APIRouter, File, Form, HTTPException, Query, Request, UploadFile
 
 from api.core.auth import RequireEditorDep
 from api.models.proxy import (
@@ -17,6 +17,7 @@ from api.models.proxy import (
     ProxyResponse,
     ProxyUpdate,
     ProxyUploadResponse,
+    clean_tags,
 )
 from api.routes.common import (
     actor_of,
@@ -38,15 +39,21 @@ async def _describe(request: Request, project_id: str, proxy_id: str) -> ProxyRe
 
 
 @router.get("", response_model=ProxyListResponse)
-async def list_proxies(request: Request, project_id: str) -> ProxyListResponse:
+async def list_proxies(
+    request: Request,
+    project_id: str,
+    tag: Annotated[
+        list[str] | None, Query(description="Only proxies carrying this tag; repeat it to require several")
+    ] = None,
+) -> ProxyListResponse:
     """Every proxy of the project, disabled connectors' included, in the stored order ``(created_at, id)``, the same
-    on every api.
+    on every api; each ``tag`` given narrows the list to the proxies carrying all of them (exact match).
 
     ``healthy`` counts what requests can be routed to: healthy and not
     quarantined, on an enabled connector its traffic limit does not hold back.
     """
     await require_project(request, project_id)
-    return ProxyListResponse.of(await runtime_view_of(request).proxies(project_id))
+    return ProxyListResponse.of(await runtime_view_of(request).proxies(project_id, tags=clean_tags(tag or [])))
 
 
 @router.post("", response_model=ProxyResponse, status_code=201)

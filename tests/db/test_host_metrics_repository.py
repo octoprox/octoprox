@@ -5,6 +5,7 @@
 
 from datetime import datetime, timedelta
 
+import pytest
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -14,12 +15,17 @@ from api.db.models import HostMetricsModel
 from api.db.repository import (
     ConnectorRepository,
     CredentialRepository,
-    MetricsRepository,
+    HostMetricsRepository,
     ProjectRepository,
 )
 from api.models.connector import Connector
 from api.models.credential import Credential, CredentialType
 from api.models.project import Project
+
+
+@pytest.fixture
+def hosts(db_session: AsyncSession) -> HostMetricsRepository:
+    return HostMetricsRepository(db_session)
 
 
 async def _project_with_connectors(
@@ -71,7 +77,7 @@ async def _row_count(session: AsyncSession, project_id: str, granularity: int | 
 class TestSaveHostMetricsSnapshots:
     async def test_bulk_insert_keeps_known_connectors_and_drops_orphans(
         self,
-        metrics_repo: MetricsRepository,
+        hosts: HostMetricsRepository,
         project_repo: ProjectRepository,
         credential_repo: CredentialRepository,
         connector_repo: ConnectorRepository,
@@ -85,7 +91,7 @@ class TestSaveHostMetricsSnapshots:
             (project.id, "gone-connector", "x.example.com"): MetricDelta(request_count=1, success_count=1),
             ("other-project", a.id, "y.example.com"): MetricDelta(request_count=1, success_count=1),
         }
-        dropped = await metrics_repo.save_host_metrics_snapshots(batch)
+        dropped = await hosts.save_snapshots(batch)
         await db_session.commit()
 
         assert set(dropped) == {("other-project", a.id, "y.example.com"), (project.id, "gone-connector", "x.example.com")}
@@ -102,8 +108,8 @@ class TestSaveHostMetricsSnapshots:
         # Nothing succeeded: no latency, and a row that weighs nothing in an average.
         assert by_connector[b.id].avg_latency_ms == 0.0
 
-    async def test_empty_batch_is_a_no_op(self, metrics_repo: MetricsRepository) -> None:
-        assert await metrics_repo.save_host_metrics_snapshots({}) == []
+    async def test_empty_batch_is_a_no_op(self, hosts: HostMetricsRepository) -> None:
+        assert await hosts.save_snapshots({}) == []
 
 
 class TestHostWindowQueries:
@@ -127,7 +133,7 @@ class TestHostWindowQueries:
 
     async def test_totals_summary_and_breakdown(
         self,
-        metrics_repo: MetricsRepository,
+        hosts: HostMetricsRepository,
         project_repo: ProjectRepository,
         credential_repo: CredentialRepository,
         connector_repo: ConnectorRepository,
@@ -136,8 +142,8 @@ class TestHostWindowQueries:
         project, (a, b), now = await self._seed(project_repo, credential_repo, connector_repo, db_session)
         since = now - timedelta(hours=1)
 
-        rows = await metrics_repo.get_host_totals(project.id, since)
-        assert [r["host"] for r in rows] == ["shop.example.com", "news.example.org"]
+        rows = await hosts.totals(project.id, since)
+        assert [r["name"] for r in rows] == ["shop.example.com", "news.example.org"]
         shop = rows[0]
         assert shop["request_count"] == 6 and shop["failure_count"] == 1
         assert shop["bytes_sent"] == 150 and shop["bytes_received"] == 450
@@ -145,20 +151,20 @@ class TestHostWindowQueries:
         # Weighted by successful requests: (3*100 + 2*400) / 5
         assert shop["avg_latency_ms"] == (300 + 800) / 5
 
-        summary = await metrics_repo.get_host_summary(project.id, since)
-        assert summary["host_count"] == 2
+        summary = await hosts.summary(project.id, since)
+        assert summary["count"] == 2
         assert summary["request_count"] == 8
         assert summary["bytes_received"] == 1440
 
-        breakdown = await metrics_repo.get_host_connector_breakdown(project.id, since, ["shop.example.com"])
+        breakdown = await hosts.connector_breakdown(project.id, since, ["shop.example.com"])
         parts = breakdown["shop.example.com"]
         assert [p["connector_id"] for p in parts] == [a.id, b.id]
         assert parts[1]["avg_latency_ms"] == 400.0
-        assert await metrics_repo.get_host_connector_breakdown(project.id, since, []) == {}
+        assert await hosts.connector_breakdown(project.id, since, []) == {}
 
     async def test_connector_filter_search_and_limit(
         self,
-        metrics_repo: MetricsRepository,
+        hosts: HostMetricsRepository,
         project_repo: ProjectRepository,
         credential_repo: CredentialRepository,
         connector_repo: ConnectorRepository,
@@ -167,21 +173,21 @@ class TestHostWindowQueries:
         project, (a, b), now = await self._seed(project_repo, credential_repo, connector_repo, db_session)
         since = now - timedelta(hours=1)
 
-        only_b = await metrics_repo.get_host_totals(project.id, since, connector_id=b.id)
-        assert [(r["host"], r["request_count"]) for r in only_b] == [("shop.example.com", 2)]
+        only_b = await hosts.totals(project.id, since, connector_id=b.id)
+        assert [(r["name"], r["request_count"]) for r in only_b] == [("shop.example.com", 2)]
 
         # Case-insensitive substring; the SQL wildcards in the needle are literal.
-        assert [r["host"] for r in await metrics_repo.get_host_totals(project.id, since, search="NEWS")] == ["news.example.org"]
-        assert await metrics_repo.get_host_totals(project.id, since, search="%") == []
-        assert await metrics_repo.get_host_totals(project.id, since, search="e_a") == []
+        assert [r["name"] for r in await hosts.totals(project.id, since, search="NEWS")] == ["news.example.org"]
+        assert await hosts.totals(project.id, since, search="%") == []
+        assert await hosts.totals(project.id, since, search="e_a") == []
 
-        assert len(await metrics_repo.get_host_totals(project.id, since, limit=1)) == 1
-        summary = await metrics_repo.get_host_summary(project.id, since, search="example")
-        assert summary["host_count"] == 2
+        assert len(await hosts.totals(project.id, since, limit=1)) == 1
+        summary = await hosts.summary(project.id, since, search="example")
+        assert summary["count"] == 2
 
     async def test_history_folds_the_rest_into_the_overflow_series(
         self,
-        metrics_repo: MetricsRepository,
+        hosts: HostMetricsRepository,
         project_repo: ProjectRepository,
         credential_repo: CredentialRepository,
         connector_repo: ConnectorRepository,
@@ -190,8 +196,8 @@ class TestHostWindowQueries:
         project, (a, b), now = await self._seed(project_repo, credential_repo, connector_repo, db_session)
         since = now - timedelta(hours=1)
 
-        rows = await metrics_repo.get_host_history_aggregated(project.id, since, 3600, ["shop.example.com"])
-        by_series = {r["host"]: r for r in rows}
+        rows = await hosts.history(project.id, since, 3600, ["shop.example.com"], overflow=HOST_OVERFLOW)
+        by_series = {r["name"]: r for r in rows}
         assert set(by_series) == {"shop.example.com", HOST_OVERFLOW}
         assert by_series["shop.example.com"]["request_count"] == 6
         assert by_series[HOST_OVERFLOW]["request_count"] == 2
@@ -201,19 +207,19 @@ class TestHostWindowQueries:
         assert timestamps == sorted(timestamps)
 
         # No chosen hosts: everything is the overflow series.
-        rows = await metrics_repo.get_host_history_aggregated(project.id, since, 3600, [])
-        assert [r["host"] for r in rows] == [HOST_OVERFLOW]
+        rows = await hosts.history(project.id, since, 3600, [], overflow=HOST_OVERFLOW)
+        assert [r["name"] for r in rows] == [HOST_OVERFLOW]
         assert rows[0]["request_count"] == 8
 
         # The connector filter applies to the series too.
-        rows = await metrics_repo.get_host_history_aggregated(project.id, since, 3600, ["shop.example.com"], connector_id=b.id)
-        assert [(r["host"], r["request_count"]) for r in rows] == [("shop.example.com", 2)]
+        rows = await hosts.history(project.id, since, 3600, ["shop.example.com"], overflow=HOST_OVERFLOW, connector_id=b.id)
+        assert [(r["name"], r["request_count"]) for r in rows] == [("shop.example.com", 2)]
 
 
 class TestHostCompactionAndRetention:
     async def test_compaction_keeps_per_host_per_connector_sums(
         self,
-        metrics_repo: MetricsRepository,
+        hosts: HostMetricsRepository,
         project_repo: ProjectRepository,
         credential_repo: CredentialRepository,
         connector_repo: ConnectorRepository,
@@ -232,7 +238,7 @@ class TestHostCompactionAndRetention:
         await db_session.commit()
         assert await _row_count(db_session, project.id) == 91
 
-        compacted = await metrics_repo.compact_host_metrics(
+        compacted = await hosts.compact(
             project_id=project.id, older_than=utc_now() - timedelta(hours=24),
             source_granularity=60, target_granularity=3600,
         )
@@ -253,23 +259,23 @@ class TestHostCompactionAndRetention:
         assert shop_a.timestamp == base
 
         # The window sums are unchanged by compaction.
-        totals = await metrics_repo.get_host_totals(project.id, utc_now() - timedelta(days=3))
-        assert {r["host"]: r["request_count"] for r in totals} == {"shop.example.com": 97, "news.example.org": 30}
+        totals = await hosts.totals(project.id, utc_now() - timedelta(days=3))
+        assert {r["name"]: r["request_count"] for r in totals} == {"shop.example.com": 97, "news.example.org": 30}
 
     async def test_compaction_with_nothing_old_returns_zero(
         self,
-        metrics_repo: MetricsRepository,
+        hosts: HostMetricsRepository,
         project_repo: ProjectRepository,
         credential_repo: CredentialRepository,
         connector_repo: ConnectorRepository,
         db_session: AsyncSession,
     ) -> None:
         project, _ = await _project_with_connectors(project_repo, credential_repo, connector_repo, db_session)
-        assert await metrics_repo.compact_host_metrics(project.id, utc_now(), 60, 3600) == 0
+        assert await hosts.compact(project.id, utc_now(), 60, 3600) == 0
 
     async def test_retention_deletes_only_the_project_and_only_old_rows(
         self,
-        metrics_repo: MetricsRepository,
+        hosts: HostMetricsRepository,
         project_repo: ProjectRepository,
         credential_repo: CredentialRepository,
         connector_repo: ConnectorRepository,
@@ -283,7 +289,7 @@ class TestHostCompactionAndRetention:
         await _insert(db_session, other.id, c.id, "shop.example.com", old)
         await db_session.commit()
 
-        deleted = await metrics_repo.delete_host_metrics_older_than(project.id, utc_now() - timedelta(days=90))
+        deleted = await hosts.delete_older_than(project.id, utc_now() - timedelta(days=90))
         await db_session.commit()
         assert deleted == 1
         assert await _row_count(db_session, project.id) == 1
@@ -291,7 +297,7 @@ class TestHostCompactionAndRetention:
 
     async def test_rows_cascade_with_their_connector(
         self,
-        metrics_repo: MetricsRepository,
+        hosts: HostMetricsRepository,
         project_repo: ProjectRepository,
         credential_repo: CredentialRepository,
         connector_repo: ConnectorRepository,
@@ -304,5 +310,5 @@ class TestHostCompactionAndRetention:
         await db_session.commit()
         await connector_repo.delete(a.id)
         await db_session.commit()
-        rows = await metrics_repo.get_host_totals(project.id, now - timedelta(hours=1))
-        assert [(r["host"], r["connector_count"]) for r in rows] == [("shop.example.com", 1)]
+        rows = await hosts.totals(project.id, now - timedelta(hours=1))
+        assert [(r["name"], r["connector_count"]) for r in rows] == [("shop.example.com", 1)]

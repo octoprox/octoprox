@@ -21,7 +21,13 @@ from api.db.audit_repository import AuditRepository, SystemSettingsRepository
 from api.db.auth_repository import ApiTokenRepository, OAuthClientRepository
 from api.db.geo_repository import ObservationRepository
 from api.db.redis import PROJECT_WINDOWS, PROXY_WINDOWS, TUNNEL_PEER_WINDOWS
-from api.db.repository import MetricsRepository, ProjectRepository, ProxyRepository
+from api.db.repository import (
+    HostMetricsRepository,
+    MetricsRepository,
+    ProjectRepository,
+    ProxyRepository,
+    TagMetricsRepository,
+)
 from api.db.reputation_repository import ExitReputationRepository
 from api.jobs.job import Job, JobBatch
 from api.reputation.record import ConnectorSiteKey, ReputationChanges
@@ -95,6 +101,7 @@ class MetricsFlushJob(Job):
                 connector_count=len(windows.connectors),
                 tunnel_peer_count=len(windows.tunnel_peers),
                 host_count=len(windows.hosts),
+                tag_count=len(windows.tags),
                 failure_count_rows=len(windows.failures),
                 site_request_count=len(windows.site_requests),
                 # A slow take is Redis or a busy event loop, a slow write Postgres.
@@ -154,12 +161,20 @@ class MetricsFlushJob(Job):
                 logger.warning("Dropping metrics of tunnel devices that no longer exist", peer_ids=dropped)
             await repo.upsert_totals(TUNNEL_PEER_WINDOWS, _kept(windows.tunnel_peers, dropped))
 
-            dropped_hosts = await repo.save_host_metrics_snapshots(windows.hosts)
+            dropped_hosts = await HostMetricsRepository(session).save_snapshots(windows.hosts)
             if dropped_hosts:
                 logger.warning(
                     "Dropping host metrics of connectors that no longer exist",
                     connector_ids=sorted({connector_id for _project, connector_id, _host in dropped_hosts}),
                     row_count=len(dropped_hosts),
+                )
+
+            dropped_tags = await TagMetricsRepository(session).save_snapshots(windows.tags)
+            if dropped_tags:
+                logger.warning(
+                    "Dropping tag metrics of connectors that no longer exist",
+                    connector_ids=sorted({connector_id for _project, connector_id, _tag in dropped_tags}),
+                    row_count=len(dropped_tags),
                 )
 
             failures = {key: count.failure_count for key, count in windows.failures.items()}
@@ -311,7 +326,8 @@ class CompactionJob(Job):
                     repo.compact_proxy_metrics,
                     repo.compact_connector_metrics,
                     repo.compact_tunnel_peer_metrics,
-                    repo.compact_host_metrics,
+                    HostMetricsRepository(session).compact,
+                    TagMetricsRepository(session).compact,
                     repo.compact_failure_metrics,
                 ):
                     folded += await compact(project_id, now - age, source, target)
@@ -331,7 +347,8 @@ class CompactionJob(Job):
                 repo.delete_proxy_metrics_for_project_older_than,
                 repo.delete_connector_metrics_for_project_older_than,
                 repo.delete_tunnel_peer_metrics_older_than,
-                repo.delete_host_metrics_older_than,
+                HostMetricsRepository(session).delete_older_than,
+                TagMetricsRepository(session).delete_older_than,
                 repo.delete_failure_metrics_older_than,
             ):
                 deleted += await delete(project.id, cutoff)

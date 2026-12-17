@@ -40,7 +40,7 @@ class TestToolVisibility:
         listed = asking.mcp.result("tools/list")
 
         assert [tool["name"] for tool in listed["tools"]] == SEEN[asking.role]
-        assert len(listed["tools"]) == (9 if asking.role == "viewer" else 13)
+        assert len(listed["tools"]) == (10 if asking.role == "viewer" else 14)
         if asking.mcp.protocol == MODERN:
             assert (listed["ttlMs"], listed["cacheScope"]) == (300_000, "private")
 
