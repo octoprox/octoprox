@@ -10,6 +10,23 @@
 #   changes  what changed, for the people who use Octoprox; `docs` is a page
 #            on octoprox.com that explains it, such as connecting#exit-headers
 
+- version: 7.2.0
+  date: 2026-12-17
+  title: Traffic by proxy tag and tag editing
+  changes:
+    - text: "The Proxies page has a new By tag view. It lists your proxy tags busiest first for a time range, splits each tag by connector, and charts the busiest tags over time. Click a tag to open the proxy list filtered to it."
+      docs: metrics#stats-by-tag-traffic-by-proxy-tag
+    - text: "Cloud and provider proxies already carry tags for their cloud and region or their vendor and product, so their traffic shows by tag with no setup. A proxy with two tags counts in both, and a tag edit counts from that point on."
+      docs: metrics#stats-by-tag-traffic-by-proxy-tag
+    - text: "You can add and remove tags in a proxy's panel on the Proxies page. The proxy list has a Tags column and filter, and a link keeps the filter."
+    - text: "The API can set tags when it creates or updates a proxy. It can also list only the proxies carrying given tags. Tags are trimmed, empty and repeated tags are dropped, and case counts, so `eu` and `EU` are two tags."
+      docs: api#create-proxy-static
+    - text: "New API endpoints return a project's traffic by tag and per connector, plus the busiest tags over time for a chart."
+      docs: api#stats-by-tag
+    - text: "AI assistants have a new Traffic by tag tool. The List proxies tool shows each proxy's tags and can list only the proxies with given tags. Viewers now see ten tools and editors fourteen."
+      docs: mcp#tools
+    - text: "Backups now include traffic by tag history."
+
 - version: 7.1.3
   date: 2026-12-16
   title: Own vendor association per HTTP/3 connection
