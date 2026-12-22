@@ -31,6 +31,7 @@ from api.geo.models import (
     META_DISCOVERED_IP,
     META_ENDPOINT_COUNTRY,
     META_GEO_COUNTRY,
+    META_SESSION_ID,
     IpObservation,
     ObservationSource,
 )
@@ -43,7 +44,7 @@ from api.models.project import Project
 from api.models.provider import ProviderRecord
 from api.models.proxy import Proxy, ProxyStatus
 from api.providers.registry import ProviderRegistry
-from api.providers.sdk.strategies import META_SESSION_ID, META_TYPE_KEYS, META_TYPE_TAGS
+from api.providers.sdk.strategies import META_TYPE_KEYS, META_TYPE_TAGS
 from api.providers.store import ProviderStore
 from api.roles.refresh import DefinitionsRefresher
 from api.services.proxies import ProxyService

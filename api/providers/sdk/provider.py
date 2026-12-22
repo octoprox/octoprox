@@ -10,7 +10,13 @@ import random
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 
-from api.geo.models import META_GEO_CITY, META_GEO_COUNTRY, META_GEO_STATE, META_SESSION_GENERATION
+from api.geo.models import (
+    META_GEO_CITY,
+    META_GEO_COUNTRY,
+    META_GEO_STATE,
+    META_SESSION_GENERATION,
+    META_SESSION_ID,
+)
 from api.models.connector import Connector, ProxyTarget
 from api.models.credential import Credential
 from api.models.location import LocationTarget, normalize_country_list
@@ -35,7 +41,6 @@ from api.providers.sdk.sources import (
 )
 from api.providers.sdk.strategies import (
     META_EXIT_SAMPLE_PERCENT,
-    META_SESSION_ID,
     META_SESSION_SECONDS,
     DynamicSessionStrategy,
     ListModeStrategy,

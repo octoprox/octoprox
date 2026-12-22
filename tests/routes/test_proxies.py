@@ -29,9 +29,8 @@ from api.db.redis import (
 )
 from api.db.repository import MetricsRepository
 from api.db.session import SessionFactory
-from api.geo.models import META_GEO_COUNTRY
+from api.geo.models import META_GEO_COUNTRY, META_SESSION_ID
 from api.models.proxy import Proxy, ProxyProtocol, ProxyStatus
-from api.providers.sdk.strategies import META_SESSION_ID
 from tests.conftest import api_runtime, on_app_loop, queued_jobs
 
 # A vendor session pool of two slots per country listing no country: a provider that syncs.

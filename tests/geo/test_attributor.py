@@ -28,6 +28,7 @@ from api.geo.models import (
     META_LOCATION_CHECKED_AT,
     META_LOCATION_CONFLICT,
     META_LOCATION_VERDICT,
+    META_SESSION_ID,
     META_VENDOR_COUNTRY,
     ConflictRule,
     ContradictedAction,
@@ -49,7 +50,6 @@ from api.models.location import LocationTarget
 from api.models.project import Project
 from api.models.proxy import Proxy, ProxyProtocol
 from api.providers.sdk.sources import IpDiscoverer
-from api.providers.sdk.strategies import META_SESSION_ID
 from tests.geo.doubles import BatchStore, Retired, Sightings
 from tests.geo.test_readers import MAXMIND_RECORD, write_mmdb
 

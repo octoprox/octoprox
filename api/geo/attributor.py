@@ -20,6 +20,7 @@ from api.geo.models import (
     META_LOCATION_CHECKED_AT,
     META_LOCATION_CONFLICT,
     META_LOCATION_VERDICT,
+    META_SESSION_ID,
     META_VENDOR_COUNTRY,
     ContradictedAction,
     LocationCandidate,
@@ -34,7 +35,6 @@ from api.models.credential import CredentialType
 from api.models.location import LocationTarget
 from api.models.project import Project
 from api.models.proxy import Proxy
-from api.providers.sdk.strategies import META_SESSION_ID
 
 logger = structlog.get_logger()
 

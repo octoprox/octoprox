@@ -37,6 +37,7 @@ from api.geo.models import (
     META_GEO_COUNTRY,
     META_LOCATION_CHECKED_AT,
     META_LOCATION_VERDICT,
+    META_SESSION_ID,
     ContradictedAction,
     ExitJudgement,
     GeoSettings,
@@ -63,7 +64,6 @@ from api.jobs.runner import JobRunner
 from api.models.connector import Connector
 from api.models.project import Project
 from api.models.proxy import Proxy
-from api.providers.sdk.strategies import META_SESSION_ID
 from api.services.proxies import ProxyService
 from tests.conftest import queued_job_keys
 from tests.geo.test_readers import write_mmdb

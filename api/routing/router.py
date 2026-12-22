@@ -22,13 +22,12 @@ import structlog
 from api.core import utc_now
 from api.core.logging import error_text
 from api.feed.sections import resolve_credentials
-from api.geo.models import LocationRules, eligible_under
+from api.geo.models import META_SESSION_ID, LocationRules, eligible_under
 from api.models.connect import ConnectPlace, ConnectRoute
 from api.models.connector import DEFAULT_ROUTING_WEIGHT, DEFAULT_TRAFFIC_LIMIT_STATUS, RoutingConfig
 from api.models.location import LocationTarget
 from api.models.project import Project
 from api.models.proxy import Proxy, ProxyStatus
-from api.providers.sdk.strategies import META_SESSION_ID
 from api.reputation.site import site_of
 from api.reputation.weight import ConnectorReputation, ReputationRule
 from api.routing.exclusions import LocalExclusions

@@ -22,13 +22,17 @@ from typing import TYPE_CHECKING, ClassVar
 from urllib.parse import quote
 
 from api.core.stats import FailureKind
-from api.geo.models import META_LOCATION_VERDICT, ContradictedAction, LocationVerdict
+from api.geo.models import (
+    META_LOCATION_VERDICT,
+    META_SESSION_ID,
+    ContradictedAction,
+    LocationVerdict,
+)
 from api.models.attention import AttentionWhen, Severity
 from api.models.connector import BYTES_PER_GB, TrafficLimitAction, TrafficPeriod
 from api.models.exit_reputation import place_label
 from api.models.location import LocationTarget
 from api.models.proxy import ProxyStatus
-from api.providers.sdk.strategies import META_SESSION_ID
 
 if TYPE_CHECKING:
     from api.attention.data import FailureCount, ProjectData

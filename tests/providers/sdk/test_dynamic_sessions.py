@@ -13,6 +13,7 @@ from api.geo.models import (
     META_GEO_COUNTRY,
     META_GEO_STATE,
     META_SESSION_GENERATION,
+    META_SESSION_ID,
 )
 from api.models.location import LocationTarget
 from api.models.proxy import Proxy, ProxyProtocol, ProxyStatus
@@ -22,7 +23,6 @@ from api.providers.sdk.provider import DescriptorProvider, SdkRuntime
 from api.providers.sdk.session_ids import SessionIdGenerator
 from api.providers.sdk.strategies import (
     META_EXIT_SAMPLE_PERCENT,
-    META_SESSION_ID,
     META_SESSION_SECONDS,
     META_TYPE_KEYS,
     META_TYPE_TAGS,

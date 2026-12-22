@@ -16,6 +16,7 @@ from api.geo.models import (
     META_DISCOVERED_IP,
     META_DYNAMIC_SESSIONS,
     META_GEO_COUNTRY,
+    META_SESSION_ID,
     META_VENDOR_CITY,
 )
 from api.models.location import META_MANUAL_LOCATION
@@ -26,7 +27,6 @@ from api.providers.sdk.egress import EgressPolicy
 from api.providers.sdk.strategies import (
     META_PROVIDER,
     META_PROXY_TYPE,
-    META_SESSION_ID,
     META_TYPE_KEYS,
     META_TYPE_TAGS,
 )

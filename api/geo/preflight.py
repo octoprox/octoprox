@@ -29,6 +29,7 @@ from api.geo.attributor import ProxyAttributor
 from api.geo.models import (
     META_GEO_CITY,
     META_GEO_STATE,
+    META_SESSION_ID,
     ContradictedAction,
     IpObservation,
     LocationCandidate,
@@ -44,7 +45,6 @@ from api.models.proxy import Proxy
 from api.providers.sdk.descriptor import DEFAULT_EXIT_SAMPLE_PERCENT
 from api.providers.sdk.strategies import (
     META_EXIT_SAMPLE_PERCENT,
-    META_SESSION_ID,
     META_SESSION_SECONDS,
 )
 from api.strategies.sticky import STICKY_BINDING_TTL_SECONDS
