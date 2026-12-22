@@ -102,6 +102,14 @@ export function ProviderAccuracyPanel({ projectId, projectFilter = '', onProject
       cell: ({ row }) => {
         const e = row.original.exit_stats
         if (!e) return <span className="text-fg-subtle">-</span>
+        if (e.pool) {
+          return (
+            <span className="tabular-nums" title={`${e.pool.ips.toLocaleString()} held by its proxies now, ${e.unique_in_window.toLocaleString()} first seen in the window, ${e.unique_total.toLocaleString()} ever`}>
+              {e.pool.ips.toLocaleString()}
+              <span className="text-fg-subtle"> now</span>
+            </span>
+          )
+        }
         const coverage = coverageLabel(e.coverage ?? row.original.coverage)
         return (
           <span className="tabular-nums" title={`${e.unique_in_window.toLocaleString()} first seen in the window, ${e.unique_total.toLocaleString()} ever${coverage ? `. ${coverage.title}` : ''}`}>
@@ -116,6 +124,11 @@ export function ProviderAccuracyPanel({ projectId, projectFilter = '', onProject
       id: 'reuse', header: () => <HeaderWithTip label="Reused" tip={TIPS.reused} />, size: 100, meta: { align: 'right' as const },
       cell: ({ row }) => {
         const e = row.original.exit_stats
+        if (e?.pool) {
+          return e.pool.duplicated > 0
+            ? <span className="tabular-nums text-warning" title={`${e.pool.duplicated.toLocaleString()} exit IPs more than one proxy holds at once`}>{e.pool.duplicated.toLocaleString()} duplicate{e.pool.duplicated === 1 ? '' : 's'}</span>
+            : <span className="text-fg-subtle" title="Fixed exits: each proxy keeps its own IP, so there is nothing to reuse">-</span>
+        }
         if (!e || e.unique_total === 0) return <span className="text-fg-subtle">-</span>
         const pct = Math.round((e.reused / e.unique_total) * 1000) / 10
         return <span className="tabular-nums" title={`${e.reused.toLocaleString()} IPs handed out more than once; the most reused ${e.max_sightings} times`}>{pct}%</span>
@@ -160,7 +173,7 @@ export function ProviderAccuracyPanel({ projectId, projectFilter = '', onProject
     <div className="space-y-3">
       <div className="flex items-center justify-between gap-3 flex-wrap">
         <p className="text-xs text-fg-muted max-w-2xl">
-          Of the distinct exit IPs each connector handed out in the window, how many the vendor made a location claim for and how many of those claims attribution confirmed, each IP counted once with its latest verdict; the same for the states and cities requests asked for. Also how many distinct exits the connector handed out (first seen in the window / ever) and how often it reuses them. Rates below 100% are normal for residential pools whose ranges databases have not caught up with; a rate that keeps falling is a vendor problem.
+          Of the distinct exit IPs each connector handed out in the window, how many the vendor made a location claim for and how many of those claims attribution confirmed, each IP counted once with its latest verdict; the same for the states and cities requests asked for. Also how many distinct exits the connector handed out (first seen in the window / ever) and how often it reuses them. A connector of fixed exits (static, list, port or cloud) is shown as its proxies stand now: the IPs they hold, judged whatever the window, and under Reused only IPs two of its proxies hold at once. Rates below 100% are normal for residential pools whose ranges databases have not caught up with; a rate that keeps falling is a vendor problem.
         </p>
         <div className="flex items-center gap-2">
           {!projectId && (

@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import itertools
 from collections import Counter
-from collections.abc import Awaitable, Callable, Iterable, Mapping
+from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, cast
@@ -51,9 +51,11 @@ from api.db.models import (
     GeoSettingsModel,
     IpObservationModel,
     ProjectModel,
+    ProxyModel,
 )
 from api.geo.models import (
     JUDGEMENT_SOURCE,
+    META_DISCOVERED_IP,
     ExitJudgement,
     GeoDatabaseFormat,
     GeoDatabaseKind,
@@ -63,6 +65,7 @@ from api.geo.models import (
     GeoVendor,
     IpObservation,
 )
+from api.models.proxy import ProxyStatus
 
 logger = structlog.get_logger()
 
@@ -594,9 +597,14 @@ class ObservationRepository:
         return await self._exact_total(self._filtered(select(literal_column("1")).select_from(IpObservationModel), **filters))
 
     async def exit_accuracy(
-        self, *, connector_ids: list[str] | None = None, since: datetime | None = None
+        self,
+        *,
+        connector_ids: list[str] | None = None,
+        since: datetime | None = None,
+        pooled: Collection[str] = (),
     ) -> list[dict[str, Any]]:
-        """Per connector: distinct exits seen in the window and how their vendor claims were judged, per level.
+        """Per connector: distinct exits seen in the window and how their vendor claims were judged, per level; for the
+        ``pooled`` connectors (fixed exits), the exits their rows hold now instead, however long ago each was seen.
 
         Each exit counts once, with the verdict of its latest observation. The window is read once, since on a busy
         project each read is mostly disk: every exit counts towards its connector's totals row, and a contradicted
@@ -648,8 +656,23 @@ class ObservationRepository:
         )
         if connector_ids is not None:
             query = query.where(any_of(m.connector_id, connector_ids))
-        if since is not None:
-            query = query.where(m.last_seen >= since)
+        windowed = m.last_seen >= since if since is not None else true()
+        if pooled:
+            held_now = (
+                select(literal_column("1"))
+                .where(
+                    ProxyModel.connector_id == m.connector_id,
+                    ProxyModel.metadata_[META_DISCOVERED_IP].as_string() == m.ip,
+                    ProxyModel.status.not_in([ProxyStatus.DRAINING.value, ProxyStatus.TERMINATING.value]),
+                )
+                .exists()
+            )
+            fixed = sorted(pooled)
+            query = query.where(
+                or_(and_(any_of(m.connector_id, fixed), held_now), and_(none_of(m.connector_id, fixed), windowed))
+            )
+        elif since is not None:
+            query = query.where(windowed)
         found = (await self._session.execute(query)).all()
         rows = {
             row.connector_id: {

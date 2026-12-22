@@ -633,6 +633,8 @@ export interface ConnectorAccuracy {
   city: LevelAccuracy
   breakdown: ClaimBreakdown[]
   coverage: ExitCoverage | null
+  /** A connector of fixed exits: the exits counted are those its proxies hold now, not those seen in the window. */
+  held_now?: boolean
 }
 
 export interface GeoAccuracyResponse {
@@ -650,11 +652,23 @@ export interface ExitCoverage {
   sampled_percent: number
 }
 
+/** A connector of fixed exits as its proxies stand now: each keeps one exit IP, so reuse says nothing about it. */
+export interface ExitPool {
+  /** Distinct exit IPs its proxies hold. */
+  ips: number
+  /** Of those, the IPs more than one of its proxies holds at once. */
+  duplicated: number
+  /** Proxies no check has seen an exit of yet. */
+  unchecked: number
+}
+
 export interface ConnectorExits {
   connector_id: string
   connector_name: string | null
   project_id: string | null
   coverage: ExitCoverage | null
+  /** Set for a connector of fixed exits (no dynamic gateway or session slot among its proxies). */
+  pool?: ExitPool | null
   unique_total: number
   unique_in_window: number
   sightings: number

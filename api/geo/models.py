@@ -559,6 +559,8 @@ META_DISCOVERED_IP = "discovered_ip"  # the exit IP the row was last seen exitin
 # "true" on the single gateway row of a dynamic-sessions connector: its session
 # id and country are rendered per request, not provisioned per slot.
 META_DYNAMIC_SESSIONS = "dynamic_sessions"
+# A pooled session slot's vendor session: the slot's exit moves whenever the session does.
+META_SESSION_ID = "session_id"
 # On a request rendered for a client session that preflight moved off a refused
 # exit: how many times it moved.
 META_SESSION_GENERATION = "session_generation"

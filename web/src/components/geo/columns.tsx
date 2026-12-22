@@ -116,8 +116,8 @@ export const TIPS = {
       Below 100% is normal for residential pools whose ranges databases have not caught up with; a falling rate is a vendor problem.
     </>
   ),
-  uniqueExits: 'Distinct exit IPs this connector handed out: first seen within the selected window / ever.',
-  reused: 'Share of the connector\'s distinct exit IPs that were handed out more than once. High for pools that recycle a small set of exits.',
+  uniqueExits: 'Distinct exit IPs this connector handed out: first seen within the selected window / ever. For fixed exits (static, list, port or cloud), the IPs its proxies hold now.',
+  reused: 'Share of the connector\'s distinct exit IPs that were handed out more than once. High for pools that recycle a small set of exits. For fixed exits, the IPs two of its proxies hold at once, if any.',
   whereWrong: 'Contradicted exits per level, with the most frequent claimed and observed pair. Open the details for the full list.',
   sharingExits: 'Distinct exit IPs this connector handed out that were seen within the selected window, including ones first seen before it.',
   sharingReused: 'Share of these exits the connector handed out more than once, counting every hand-out ever, not only those in the window.',

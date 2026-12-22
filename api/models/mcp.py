@@ -875,7 +875,8 @@ class ConnectorsReport(BaseModel):
         default=None, description="One connector: how its exits judged the vendor's claims"
     )
     exits: ExitsResponse | None = Field(
-        default=None, description="One connector: its distinct exit IPs and their reuse"
+        default=None,
+        description="One connector: its distinct exit IPs and their reuse; for fixed exits, pool: the IPs held now",
     )
     history: MetricsHistoryResponse | None = Field(
         default=None,

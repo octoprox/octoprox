@@ -616,6 +616,31 @@ class TestBatchReads:
         assert await proxy_repo.dynamic_connectors([dynamic.id, pool.id, mixed.id, empty.id, "unknown"]) == {dynamic.id}
         assert await proxy_repo.dynamic_connectors([]) == set()
 
+    async def test_fixed_pools_count_the_exit_ips_rows_hold_now(
+        self, proxy_repo: ProxyRepository, db_session: AsyncSession
+    ) -> None:
+        """A pool of fixed exits counts each IP once, flags one two rows hold, and leaves retiring rows out; a connector
+        with a dynamic gateway or a session slot among its rows is not one."""
+        fixed, slots, dynamic, empty = [await _connector(db_session, name) for name in ("Fixed", "Slots", "Dynamic", "Empty")]
+        await proxy_repo.bulk_create([
+            *(Proxy(host=f"10.0.6.{i}", port=1, connector_id=fixed.id, metadata={"discovered_ip": f"10.0.6.{i}"}) for i in range(3)),
+            # The vendor listing one exit twice: two rows on one IP.
+            Proxy(host="10.0.6.0", port=2, connector_id=fixed.id, metadata={"discovered_ip": "10.0.6.0"}),
+            # Not checked yet.
+            Proxy(host="10.0.6.8", port=1, connector_id=fixed.id),
+            # On its way out: neither its IP nor its lack of one counts.
+            Proxy(host="10.0.6.9", port=1, connector_id=fixed.id, status=ProxyStatus.DRAINING, metadata={"discovered_ip": "10.0.6.9"}),
+            Proxy(host="gw", port=1, connector_id=slots.id, metadata={"session_id": "s1", "discovered_ip": "10.0.7.1"}),
+            Proxy(host="10.0.7.2", port=1, connector_id=slots.id, metadata={"discovered_ip": "10.0.7.2"}),
+            Proxy(host="gw", port=1, connector_id=dynamic.id, metadata={"dynamic_sessions": "true"}),
+        ])
+        await db_session.commit()
+
+        pools = await proxy_repo.fixed_pools([fixed.id, slots.id, dynamic.id, empty.id, "unknown"])
+        assert pools == {fixed.id: repository.FixedPool(ips=3, duplicated=1, unchecked=1)}
+        assert await proxy_repo.fixed_pools(None) == pools
+        assert await proxy_repo.fixed_pools([]) == {}
+
     async def test_metadata_values_among_some_read_only_those(
         self, proxy_repo: ProxyRepository, db_session: AsyncSession
     ) -> None:

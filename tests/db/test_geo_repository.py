@@ -26,6 +26,7 @@ from api.db.repository import (
     ConnectorRepository,
     CredentialRepository,
     ProjectRepository,
+    ProxyRepository,
 )
 from api.geo.models import (
     ConflictRule,
@@ -40,6 +41,7 @@ from api.geo.models import (
 from api.models.connector import Connector
 from api.models.credential import Credential, CredentialType
 from api.models.project import Project
+from api.models.proxy import Proxy, ProxyStatus
 
 # What the sweep logs when it rewrote the blob table and gave the disk back.
 RECLAIMED = "IP database storage reclaimed"
@@ -778,6 +780,40 @@ class TestLockOrder:
 
         rows, _, _ = await ObservationRepository(db_session).exit_ips(connector_ids=["conn-1"], limit=10)
         assert {row["ip"]: row["sightings"] for row in rows} == {"10.0.0.1": 2, "10.0.0.2": 2}
+
+
+class TestPooledAccuracy:
+    async def test_a_fixed_pool_counts_the_exits_its_rows_hold_now(self, db_session: AsyncSession) -> None:
+        """A pool of fixed exits is judged by the IPs its rows hold now, however long ago each was seen; a rotating
+        connector keeps the window."""
+        await _connectors(db_session, "conn-1", "conn-2")
+        repo = ObservationRepository(db_session)
+        old, recent = datetime(2026, 9, 1, 8, 0, 0), datetime(2026, 9, 20, 8, 0, 0)
+        sightings = [
+            # Held now, last seen long before the window.
+            _observation(ip="10.2.0.1", observed_at=old, claimed_country="AU", resolved_country="AU", country_conflict=False),
+            # Held now by a draining row only: on its way out.
+            _observation(ip="10.2.0.2", observed_at=recent, claimed_country="AU", resolved_country="AU", country_conflict=False),
+            # Seen in the window, but no row holds it any more.
+            _observation(ip="10.2.0.3", observed_at=recent, claimed_country="AU", resolved_country="US", country_conflict=True),
+            _observation(connector_id="conn-2", ip="10.2.1.1", observed_at=old, claimed_country="AU"),
+            _observation(connector_id="conn-2", ip="10.2.1.2", observed_at=recent, claimed_country="AU"),
+        ]
+        await repo.add_exit_ips(ExitSighting.fold([(o, True) for o in sightings]))
+        await ProxyRepository(db_session).bulk_create([
+            Proxy(host="10.2.0.1", port=1, connector_id="conn-1", metadata={"discovered_ip": "10.2.0.1"}),
+            Proxy(host="10.2.0.2", port=1, connector_id="conn-1", status=ProxyStatus.DRAINING, metadata={"discovered_ip": "10.2.0.2"}),
+            Proxy(host="10.2.1.1", port=1, connector_id="conn-2", metadata={"discovered_ip": "10.2.1.1"}),
+        ])
+        await db_session.commit()
+
+        rows = {r["connector_id"]: r for r in await repo.exit_accuracy(since=datetime(2026, 9, 10), pooled=["conn-1"])}
+        assert rows["conn-1"]["exits"] == 1 and rows["conn-1"]["country"]["confirmed"] == 1
+        assert rows["conn-1"]["breakdown"] == []
+        # conn-2 is not pooled: the window decides, whatever its rows hold.
+        assert rows["conn-2"]["exits"] == 1
+        scoped = await repo.exit_accuracy(connector_ids=["conn-2"], since=datetime(2026, 9, 10), pooled=["conn-1"])
+        assert [r["connector_id"] for r in scoped] == ["conn-2"]
 
 
 class TestPlaceAccuracy:

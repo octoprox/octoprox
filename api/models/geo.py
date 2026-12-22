@@ -184,7 +184,8 @@ class LevelAccuracy(BaseModel):
 
 
 class ConnectorAccuracy(BaseModel):
-    """How a connector's distinct exits, seen in the window, judge the vendor's claims.
+    """How a connector's distinct exits, seen in the window, judge the vendor's claims; for a connector of fixed exits,
+    the exits its proxies hold now.
 
     Each exit counts once with the verdict of its latest observation, at
     every level a claim was made: the country the vendor promised, and the
@@ -195,6 +196,8 @@ class ConnectorAccuracy(BaseModel):
     connector_name: str | None = None
     project_id: str | None = None
     coverage: ExitCoverage | None = None
+    # A connector of fixed exits: the exits counted are those its proxies hold now, not those seen in the window.
+    held_now: bool = False
     exits: int
     country: LevelAccuracy = Field(default_factory=LevelAccuracy)
     state: LevelAccuracy = Field(default_factory=LevelAccuracy)
@@ -207,11 +210,22 @@ class AccuracyResponse(BaseModel):
     connectors: list[ConnectorAccuracy]
 
 
+class ExitPool(BaseModel):
+    """A connector of fixed exits as its proxies stand now: each keeps one exit IP, so the figures that count hand-outs
+    of a rotating pool (reuse) say nothing about it."""
+
+    ips: int  # distinct exit IPs its proxies hold
+    duplicated: int  # of those, the IPs more than one of its proxies holds at once
+    unchecked: int  # proxies no check has seen an exit of yet
+
+
 class ConnectorExits(BaseModel):
     connector_id: str
     connector_name: str | None = None
     project_id: str | None = None
     coverage: ExitCoverage | None = None
+    # Set for a connector of fixed exits (no dynamic gateway or session slot among its proxies).
+    pool: ExitPool | None = None
     unique_total: int
     unique_in_window: int
     sightings: int

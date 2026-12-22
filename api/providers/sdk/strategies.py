@@ -26,6 +26,7 @@ from api.geo.models import (
     META_ENDPOINT_COUNTRY,
     META_ENDPOINT_STATE,
     META_GEO_COUNTRY,
+    META_SESSION_ID,
     META_VENDOR_CITY,
     META_VENDOR_COUNTRY,
     META_VENDOR_STATE,
@@ -52,7 +53,6 @@ logger = structlog.get_logger()
 
 SyncResult = tuple[list[Proxy], list[str]]
 
-META_SESSION_ID = "session_id"
 META_PROXY_TYPE = "proxy_type"
 META_HASHED_IP = "hashed_ip"
 

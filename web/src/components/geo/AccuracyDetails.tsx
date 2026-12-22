@@ -3,9 +3,10 @@
 
 import { useMemo, useState } from 'react'
 import { ClaimBreakdown, ConnectorAccuracy, ConnectorExits, LevelAccuracy, PlaceLevel } from '../../api/client'
-import { Inspector, InspectorSection, Input, KeyValue, Segmented } from '../ui'
+import { Inspector, InspectorSection, Input, Segmented } from '../ui'
 import { cn } from '../../utils/cn'
 import { coverageLabel } from './coverage'
+import { ExitCounts } from './ExitCounts'
 
 export const LEVELS: PlaceLevel[] = ['country', 'state', 'city']
 
@@ -100,11 +101,13 @@ export function AccuracyDetailsInspector({ row, exits, days, projectName, onClos
   const totalWrong = LEVELS.reduce((n, l) => n + levelOf(row, l).contradicted, 0)
   const coverage = coverageLabel(exits?.coverage ?? row.coverage)
   const countsByLevel = LEVELS.map((l) => ({ level: l, wrong: wrongAt(row.breakdown, l).length }))
+  // A pool of fixed exits is judged by the IPs its proxies hold now, whatever the window.
+  const heldNow = !!row.held_now || !!exits?.pool
 
   return (
     <Inspector
       title={row.connector_name ?? row.connector_id}
-      subtitle={`${projectName ? `${projectName} · ` : ''}exit locations, last ${days} day${days === 1 ? '' : 's'}`}
+      subtitle={`${projectName ? `${projectName} · ` : ''}exit locations, ${heldNow ? 'IPs held now' : `last ${days} day${days === 1 ? '' : 's'}`}`}
       onClose={onClose}
     >
       <InspectorSection title="Accuracy by level">
@@ -124,15 +127,14 @@ export function AccuracyDetailsInspector({ row, exits, days, projectName, onClos
           </tbody>
         </table>
         <p className="text-xs text-fg-muted">
-          Every level is judged the same way under the project's source policy and conflict rule: confirmed when the independent sources agree with the claim, contradicted when they say somewhere else, open when none knows the IP at that level or they disagree. Rates are confirmed over confirmed plus contradicted. Each exit IP counts once, with its latest verdict.
+          Every level is judged the same way under the project's source policy and conflict rule: confirmed when the independent sources agree with the claim, contradicted when they say somewhere else, open when none knows the IP at that level or they disagree. Rates are confirmed over confirmed plus contradicted. Each exit IP counts once, with its latest verdict{heldNow ? ': for a connector of fixed exits, each IP its proxies hold now, however long ago it was checked' : ''}.
         </p>
         {coverage && <p className="text-xs text-warning">{coverage.title}</p>}
       </InspectorSection>
 
       {exits && (
         <InspectorSection title="Exits">
-          <KeyValue label="Unique exit IPs" value={<span className="tabular-nums">{exits.unique_in_window.toLocaleString()}<span className="text-fg-subtle font-normal"> / {exits.unique_total.toLocaleString()} ever</span></span>} />
-          {exits.unique_total > 0 && <KeyValue label="Reused IPs" value={`${Math.round((exits.reused / exits.unique_total) * 1000) / 10}%`} />}
+          <ExitCounts exits={exits} days={days} />
         </InspectorSection>
       )}
 
@@ -148,7 +150,7 @@ export function AccuracyDetailsInspector({ row, exits, days, projectName, onClos
         )}
       >
         {row.breakdown.length === 0 ? (
-          <p className="text-xs text-fg-subtle">No contradicted claims in the window.</p>
+          <p className="text-xs text-fg-subtle">{heldNow ? 'No contradicted claims among the IPs held now.' : 'No contradicted claims in the window.'}</p>
         ) : (
           <>
             <Input value={filter} onChange={(e) => setFilter(e.target.value)} placeholder="Filter by claimed or observed place" className="text-xs" />

@@ -50,7 +50,7 @@ export function useAccuracyRows(scope: string | undefined, days: number, { named
         merged.push({
           connector_id: e.connector_id, connector_name: e.connector_name, project_id: e.project_id,
           project_name: e.project_id ? projectNames.get(e.project_id) ?? null : null,
-          exits: e.unique_in_window, country: EMPTY_LEVEL, state: EMPTY_LEVEL, city: EMPTY_LEVEL,
+          exits: e.pool?.ips ?? e.unique_in_window, held_now: !!e.pool, country: EMPTY_LEVEL, state: EMPTY_LEVEL, city: EMPTY_LEVEL,
           breakdown: [], coverage: e.coverage, exit_stats: e,
         })
       }

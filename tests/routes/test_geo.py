@@ -1332,6 +1332,26 @@ class TestObservationsAndStatus:
         exits = authenticated_client.get("/api/v1/geo/exits", params={"connector_id": connector_id}).json()
         assert [(row["connector_name"], row["unique_total"]) for row in exits["connectors"]] == [(names[0], 1)]
 
+    def test_a_fixed_pool_is_shown_as_its_proxies_hold_it_now(
+        self, authenticated_client: TestClient, created_project: dict[str, Any], created_connector: dict[str, Any]
+    ) -> None:
+        connector_id = created_connector["id"]
+        _contradicted_exit(authenticated_client, connector_id, created_project["id"])
+
+        async def held() -> None:
+            async with api_runtime(authenticated_client).session_factory() as session:
+                await ProxyRepository(session).bulk_create([
+                    Proxy(host="203.0.113.7", port=8080, connector_id=connector_id, metadata={"discovered_ip": "203.0.113.7"}),
+                    Proxy(host="203.0.113.8", port=8080, connector_id=connector_id),
+                ])
+                await session.commit()
+
+        on_app_loop(authenticated_client, held)
+        exits = authenticated_client.get("/api/v1/geo/exits", params={"connector_id": connector_id}).json()
+        assert exits["connectors"][0]["pool"] == {"ips": 1, "duplicated": 0, "unchecked": 1}
+        accuracy = authenticated_client.get("/api/v1/geo/accuracy", params={"connector_id": connector_id}).json()
+        assert accuracy["connectors"][0]["held_now"] is True and accuracy["connectors"][0]["country"]["contradicted"] == 1
+
     def test_sharing_compares_a_project_s_connectors(
         self,
         authenticated_client: TestClient,

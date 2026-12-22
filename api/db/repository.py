@@ -70,8 +70,10 @@ from api.db.models import (
 )
 from api.db.redis import PROJECT_WINDOWS, PROXY_WINDOWS, TUNNEL_PEER_WINDOWS, TotalledWindows
 from api.geo.models import (
+    META_DISCOVERED_IP,
     META_DYNAMIC_SESSIONS,
     META_LOCATION_CHECKED_AT,
+    META_SESSION_ID,
     ConflictRule,
     ContradictedAction,
     UnknownAction,
@@ -93,6 +95,15 @@ from api.models.user import User, UserKind, UserRole
 
 # The proxy rows a streamed read builds between awaits (ProxyRepository.streamed): about 15 ms of the event loop each.
 STREAM_PIECE = 1000
+
+
+@dataclass(frozen=True)
+class FixedPool:
+    """The exit IPs a connector of fixed exits holds now: no dynamic gateway or session slot among its rows."""
+
+    ips: int  # distinct exit IPs its rows were last seen exiting from
+    duplicated: int  # of those, the IPs more than one row holds at once
+    unchecked: int  # rows no check has seen an exit of yet
 
 
 @dataclass(frozen=True)
@@ -1162,6 +1173,47 @@ class ProxyRepository:
             .where(ProxyModel.metadata_[META_DYNAMIC_SESSIONS].as_string() == "true")
         )
         return set(result.scalars().all())
+
+    async def fixed_pools(self, connector_ids: Collection[str] | None) -> dict[str, FixedPool]:
+        """The connectors of fixed exits among ``connector_ids`` (every connector when None), each with the exit IPs its
+        rows hold now; a connector with a dynamic gateway or a session slot among its rows, or with none, is absent.
+
+        Retiring rows are left out. One statement: the rows grouped by connector and exit IP, then by connector.
+        """
+        if connector_ids is not None and not connector_ids:
+            return {}
+        ip = ProxyModel.metadata_[META_DISCOVERED_IP].as_string()
+        moving = or_(
+            ProxyModel.metadata_[META_DYNAMIC_SESSIONS].as_string() == "true",
+            ProxyModel.metadata_[META_SESSION_ID].as_string().is_not(None),
+        )
+        per_ip = (
+            select(
+                ProxyModel.connector_id,
+                ip.label("ip"),
+                func.count().label("holders"),
+                func.bool_or(moving).label("moving"),
+            )
+            .where(ProxyModel.status.not_in([ProxyStatus.DRAINING.value, ProxyStatus.TERMINATING.value]))
+            .group_by(ProxyModel.connector_id, ip)
+        )
+        if connector_ids is not None:
+            per_ip = per_ip.where(any_of(ProxyModel.connector_id, sorted(connector_ids)))
+        held = per_ip.subquery("held")
+        result = await self._session.execute(
+            select(
+                held.c.connector_id,
+                func.count(held.c.ip).label("ips"),
+                func.count().filter(and_(held.c.ip.is_not(None), held.c.holders > 1)).label("duplicated"),
+                func.coalesce(func.sum(held.c.holders).filter(held.c.ip.is_(None)), 0).label("unchecked"),
+            )
+            .group_by(held.c.connector_id)
+            .having(func.bool_or(held.c.moving).is_not(True))
+        )
+        return {
+            row.connector_id: FixedPool(ips=int(row.ips), duplicated=int(row.duplicated), unchecked=int(row.unchecked))
+            for row in result.all()
+        }
 
     async def placements(self, proxy_ids: Iterable[str], project_id: str | None = None) -> dict[str, ProxyPlacement]:
         """The connector and status of each of ``proxy_ids`` that exists (in the project, when one is given)."""

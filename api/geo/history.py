@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any
 
 from api.core import as_naive_utc, utc_now
 from api.db.geo_repository import READ_TIMEOUT_MS, ObservationRepository
-from api.db.repository import ConnectorRepository, ProjectRepository
+from api.db.repository import ConnectorRepository, ProjectRepository, ProxyRepository
 from api.models.geo import (
     AccuracyResponse,
     ConnectorAccuracy,
@@ -25,6 +25,7 @@ from api.models.geo import (
     ExitIp,
     ExitIpFilters,
     ExitIpsResponse,
+    ExitPool,
     ExitsResponse,
     LevelAccuracy,
     ObservationFilters,
@@ -91,12 +92,13 @@ class ObservationHistory:
     async def accuracy(
         self, project_id: str | None, connector_id: str | None, days: int
     ) -> AccuracyResponse:
-        """Per connector: of the distinct exits seen in the last ``days`` (1-3650), how the vendor's claims were judged."""
+        """Per connector: of the distinct exits seen in the last ``days`` (1-3650), how the vendor's claims were judged;
+        for a connector of fixed exits, of the exits its proxies hold now."""
         since = utc_now() - timedelta(days=max(1, min(days, 3650)))
         async with self._session_factory() as session:
-            rows = await ObservationRepository(session).exit_accuracy(
-                connector_ids=await _scope(session, project_id, connector_id), since=since
-            )
+            scope = await _scope(session, project_id, connector_id)
+            pools = await ProxyRepository(session).fixed_pools(scope)
+            rows = await ObservationRepository(session).exit_accuracy(connector_ids=scope, since=since, pooled=pools.keys())
             connectors = await _connectors_of(session, (row["connector_id"] for row in rows))
         coverage = await self._coverage(row["connector_id"] for row in rows)
         result: list[ConnectorAccuracy] = []
@@ -108,6 +110,7 @@ class ObservationHistory:
                     connector_name=connector.name if connector else None,
                     project_id=connector.project_id if connector else None,
                     coverage=coverage.get(row["connector_id"]),
+                    held_now=row["connector_id"] in pools,
                     exits=row["exits"],
                     country=LevelAccuracy.from_counts(row["country"]),
                     state=LevelAccuracy.from_counts(row["state"]),
@@ -121,22 +124,26 @@ class ObservationHistory:
     async def exits(
         self, project_id: str | None, connector_id: str | None, days: int
     ) -> ExitsResponse:
-        """Per connector: how many distinct exit IPs it has handed out, and how often they recur, in the last ``days``."""
+        """Per connector: how many distinct exit IPs it has handed out, and how often they recur, in the last ``days``;
+        for a connector of fixed exits, also the IPs its proxies hold now."""
         since = utc_now() - timedelta(days=max(1, min(days, 3650)))
         async with self._session_factory() as session:
             rows = await ObservationRepository(session).exit_summary(
                 connector_ids=await _scope(session, project_id, connector_id), since=since
             )
             connectors = await _connectors_of(session, (row["connector_id"] for row in rows))
+            pools = await ProxyRepository(session).fixed_pools([row["connector_id"] for row in rows])
         coverage = await self._coverage(row["connector_id"] for row in rows)
         result = []
         for row in rows:
             connector = connectors.get(row["connector_id"])
+            pool = pools.get(row["connector_id"])
             result.append(
                 ConnectorExits(
                     connector_name=connector.name if connector else None,
                     project_id=connector.project_id if connector else None,
                     coverage=coverage.get(row["connector_id"]),
+                    pool=ExitPool(ips=pool.ips, duplicated=pool.duplicated, unchecked=pool.unchecked) if pool else None,
                     **row,
                 )
             )

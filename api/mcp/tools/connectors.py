@@ -64,7 +64,9 @@ CONNECTORS = ToolSpec(
         "successes and bytes and what they cost, with the failures by connector. Cost is the connector's price per GB "
         "times its bytes; instance hours and probe traffic are not in it. Name one connector to add how often its "
         "exits confirmed the vendor's claimed location, how often it reuses exit IPs (over whole days), its history "
-        "over the range and its quarantined proxies."
+        "over the range and its quarantined proxies. For a connector of fixed exits (static, list, port or cloud), "
+        "accuracy covers the IPs its proxies hold now and exits.pool counts them; reuse there only counts proxies "
+        "recreated for an IP they had before."
     ),
     timeout_seconds=45,
 )

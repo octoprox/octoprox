@@ -35,7 +35,7 @@ import { ProviderLogo } from '../components/ProviderLogo'
 import { SchemaForm, MultiCountryPicker, defaultValues, evaluateCondition, isCountryField, serializeValues, splitCountries } from '../components/SchemaForm'
 import { relativeTime, formatDateTime, formatDate, formatBytesDecimal, formatMoney, plural } from '../utils/format'
 import { targetTotal, describeTarget, isDynamic, hasError, selectedProxyType, takesUdp, udpPortOfConnector } from '../utils/connectors'
-import { coverageLabel } from '../components/geo/coverage'
+import { ExitCounts } from '../components/geo/ExitCounts'
 import { MismatchSummary, rateClass, ratePercent } from '../components/geo/AccuracyDetails'
 import { RichSelect, RichSelectOption } from '../components/RichSelect'
 import { Button, Input, Label, Badge, Alert, ChipInput, Inspector, Tabs, Segmented, Select, ConfirmDialog, KeyValue, InspectorSection, InfoTip, CopyButton, QueryContent } from '../components/ui'
@@ -1269,17 +1269,18 @@ function ConnectorAccuracySection({ connectorId, projectId }: { connectorId: str
   if ((!row || row.country.claimed === 0) && !exits) return null
   const pct = ratePercent(row?.country.accuracy)
   const rate = (value: number | null) => (value == null ? <span className="text-fg-subtle">open</span> : <span className={rateClass(value)}>{value}%</span>)
+  // A pool of fixed exits is judged by the IPs its proxies hold now, so its figures span no window.
+  const heldNow = !!exits?.pool || !!row?.held_now
   return (
     <InspectorSection
-      title="Exit locations (30 days)"
+      title={heldNow ? 'Exit locations' : 'Exit locations (30 days)'}
       action={
         <GuardedLink to={`/projects/${projectId}/locations?tab=accuracy&open=${connectorId}`} className="inline-flex items-center text-xs text-primary hover:brightness-110 pointer-coarse:min-h-11">
           Details →
         </GuardedLink>
       }
     >
-      {exits && <KeyValue label="Unique exit IPs" value={<span className="tabular-nums" title={coverageLabel(exits.coverage)?.title}>{exits.unique_in_window.toLocaleString()}<span className="text-fg-subtle font-normal"> / {exits.unique_total.toLocaleString()} ever</span>{coverageLabel(exits.coverage) && <span className="ml-1.5 text-[10px] uppercase tracking-wide text-warning">{coverageLabel(exits.coverage)?.text}</span>}</span>} />}
-      {exits && exits.unique_total > 0 && <KeyValue label="Reused IPs" value={`${Math.round((exits.reused / exits.unique_total) * 1000) / 10}%`} />}
+      {exits && <ExitCounts exits={exits} days={30} coverage />}
       {row && row.country.claimed > 0 && <KeyValue label="Exits with a vendor claim" value={row.country.claimed.toLocaleString()} />}
       {row && row.country.claimed > 0 && <KeyValue label="Country confirmed" value={pct == null ? '-' : rate(pct)} />}
       {row && row.state.claimed > 0 && <KeyValue label="State confirmed" value={<span title={`${row.state.confirmed} confirmed, ${row.state.contradicted} contradicted, ${row.state.open} open of ${row.state.claimed} asked`}>{rate(ratePercent(row.state.accuracy))}</span>} />}
